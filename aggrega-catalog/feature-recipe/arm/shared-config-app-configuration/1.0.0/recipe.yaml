@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: FeatureRecipe
+metadata:
+  name: shared-config-app-configuration
+  version: 1.0.0
+  description: >
+    Realizes core/shared-config on Azure Resource Manager through Azure App
+    Configuration; a Release binds it in its Manifest. It renders once per
+    boundary attachment rather than once per component: one key-value named
+    for the boundary, /<boundary>/shared-config, such as /app/shared-config,
+    holding the settings every component in the boundary shares,
+    tier=<infra.tier>, written into the existing App Configuration store
+    infra.configuration_store_id names, through a nested deployment into
+    the store's resource group in the boundary's template; no store is
+    created.
+
+    The key-value is the settings' one copy: a component reads it from the
+    store by that key, under an identity the operator allows to read it, and
+    nothing is written into a component's own configuration. Resource
+    Manager writes it through the store: where the store's Resource Manager
+    authentication mode is Pass-through, which Microsoft recommends, the
+    identity deploying the template needs the App Configuration Data Owner
+    role on the store, and where it is Local, the store's access-key
+    authentication stays enabled.
+
+    The build halts, naming the attachment and the boundary, without
+    infra.configuration_store_id or on one that is no store's resource ID,
+    and on a boundary carrying more than one core/shared-config attachment
+    naming the same store, since each would write the same key-value.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: arm
+  # infra.configuration_store_id is a key of core/shared-config 1.1.0, so this
+  # realization serves that version: a 1.0.0 attachment cannot name a store.
+  implements: core/shared-config:1.1.0
+  # Renders once per boundary attachment: its fragment joins the boundary's
+  # template beside the boundary's components, and its template reads the
+  # boundary's own values under .boundary rather than a component's. No
+  # injectMapping: nothing is delivered into a component's configuration.
+  executionScope: boundary
+  #
+  # DELIBERATE NEAR-DUPLICATE of terraform/shared-config-app-configuration
+  # 1.0.0: the same key-value, key, value and refusals, written for arm, with
+  # the store's resource ID also held to its form here, since the template
+  # reads the store's subscription, resource group and name off it. No
+  # catalog kind holds an assertion or a fragment for several FeatureRecipes
+  # to share, so a change to one is made to both.
+
+  assertions:
+    # The store is the operator's and the key-value goes nowhere else, so an
+    # attachment naming none, or naming something that is no App
+    # Configuration store's resource ID, halts. An attachment's assertions run
+    # for each component on the boundary, so the message names the boundary.
+    store_is_named: >-
+      {{- $store := trim (toString (optional .infra "configuration_store_id" "")) -}}
+      {{- if not $store -}}
+      {{- fail (printf "core/shared-config attachment %q on the boundary %q is bound to arm/shared-config-app-configuration, which writes the boundary's settings into an existing Azure App Configuration store, and the attachment names none: set infra.configuration_store_id to the store's resource ID, such as /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.AppConfiguration/configurationStores/<store>" .metadata.feature_instance .metadata.boundary_path) -}}
+      {{- end -}}
+      {{- if not (regexMatch `(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.AppConfiguration/configurationStores/[^/]+$` $store) -}}
+      {{- fail (printf "core/shared-config attachment %q on the boundary %q sets infra.configuration_store_id to %q, which is no Azure App Configuration store's resource ID: set it to /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.AppConfiguration/configurationStores/<store>" .metadata.feature_instance .metadata.boundary_path $store) -}}
+      {{- end -}}
+
+  # The key-value. Its key is the boundary's, the scope carrying the
+  # attachment, in the form the AWS realizations give their parameter, so a
+  # component reads one name on Azure as on AWS. Its value is the settings as
+  # key=value text, tier=<infra.tier>, in the same shape. No label and no
+  # content type are set, so the key-value carries the store's empty label,
+  # as a plain key-value.
+  #
+  # The store is the operator's, so the key-value is written into it where
+  # it stands: a nested deployment into the store's subscription and resource
+  # group, both read off infra.configuration_store_id, at the API version
+  # 2025-04-01 the catalog's arm Recipes write their nested deployments at,
+  # holding the key-value at 2024-06-01, the newest version of
+  # Microsoft.AppConfiguration the pinned resource schemas cover outside a
+  # preview. The store is never declared: the key-value is named
+  # <store>/<key>, the name Azure Resource Manager gives a child of an
+  # existing parent, and a store missing there fails the nested deployment
+  # rather than being created. Microsoft names a key-value resource by its
+  # key, with the label after a $ where it has one, encoded so that a / is
+  # written ~2F; a boundary's name holds letters, digits, hyphens and
+  # underscores, which the encoding keeps as they are, so the slashes are the
+  # whole of it.
+  #
+  # The nested deployment's symbolic name is the boundary's name and the
+  # store's, each folded into words and joined with an underscore, which no
+  # fold of a component's instance id holds: a boundary-scope fragment reads
+  # no attachment name, and a store's name is unique across Azure, so two
+  # attachments naming two stores take two names.
+  #
+  # The value is written as text, unless it holds a [, when it is written as
+  # the expression [format('{0}', '<value>')], each ' in it doubled, so that
+  # Azure Resource Manager reads no call written in the tier and the
+  # key-value holds the characters written.
+  #
+  # A boundary's attachments carry no record of the FeatureRecipe each is
+  # bound to, so the check opening the fragment counts every
+  # core/shared-config attachment on the boundary naming this store: two would
+  # write the same key-value, which holds one value, and the build halts
+  # rather than leave the second write to fail when the template deploys.
+  artifacts:
+    shared-config.yaml: |
+      {{- $store := trim (toString (optional .infra "configuration_store_id" "")) -}}
+      {{- $sameStore := list -}}
+      {{- range $a := (default list .boundary.feature_attachments) -}}
+      {{- if and (eq (first (splitList ":" (toString (optional $a "type" "")))) "core/shared-config") (eq (trim (toString (optional (default dict (optional $a "infra" dict)) "configuration_store_id" ""))) $store) -}}
+      {{- $sameStore = append $sameStore $a -}}
+      {{- end -}}
+      {{- end -}}
+      {{- if gt (len $sameStore) 1 -}}
+      {{- fail (printf "the boundary %q carries more than one core/shared-config attachment naming the App Configuration store %q, and each writes the key-value /%s/shared-config into it, which holds one value: attach core/shared-config once on the boundary for that store" .boundary.boundary_name $store .boundary.boundary_name) -}}
+      {{- end -}}
+      {{- $parts := splitList "/" $store -}}
+      {{- $symbol := printf "%s_%s" (capitalizedWords .boundary.boundary_name) (capitalizedWords (index $parts 8)) -}}
+      {{- if gt (len $symbol) 50 -}}
+      {{- fail (printf "the boundary %q names the nested deployment writing its settings into the App Configuration store %q %s, after the boundary and the store, and a deployment's name holds 64 characters at most, this name and the suffix the template adds: give the boundary a shorter name, or name a store whose name is shorter" .boundary.boundary_name $store $symbol) -}}
+      {{- end -}}
+      {{- $key := printf "/%s/shared-config" .boundary.boundary_name -}}
+      {{- $value := printf "tier=%s" (toString .infra.tier) -}}
+      {{- if contains "[" $value }}{{ $value = printf "[format('{0}', '%s')]" (replace "'" "''" $value) }}{{ end -}}
+      {{- $keyValue := dict "type" "Microsoft.AppConfiguration/configurationStores/keyValues" "apiVersion" "2024-06-01" "name" (printf "%s/%s" (index $parts 8) (replace "/" "~2F" $key)) "properties" (dict "value" $value) -}}
+      {{- $template := dict "$schema" "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#" "contentVersion" "1.0.0.0" "resources" (list $keyValue) -}}
+      {{- $nested := dict "type" "Microsoft.Resources/deployments" "apiVersion" "2025-04-01" "name" (printf "[format('%s-{0}', uniqueString(deployment().name))]" $symbol) "subscriptionId" (index $parts 2) "resourceGroup" (index $parts 4) "properties" (dict "mode" "Incremental" "expressionEvaluationOptions" (dict "scope" "inner") "template" $template) }}
+      resources:
+        {{ $symbol }}: {{ toJson $nested }}
