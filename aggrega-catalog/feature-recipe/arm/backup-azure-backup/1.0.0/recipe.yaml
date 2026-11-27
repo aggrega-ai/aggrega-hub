@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: FeatureRecipe
+metadata:
+  name: backup-azure-backup
+  version: 1.0.0
+  description: >
+    Realizes core/backup on Azure Resource Manager through Azure Backup: has
+    the attached PostgreSQL flexible server backed up into the existing Azure
+    Data Protection backup vault infra.vault_id names, writing a backup
+    policy and a backup instance into that vault, in its resource group and
+    subscription. No vault, role assignment or identity is created.
+
+    Azure Backup takes one full backup a week, at the day and time
+    infra.schedule names in UTC, or on Sunday at 05:00 UTC where it is unset,
+    keeps each in the vault infra.retention_days days, at most 3650, and
+    restores it as files. The server keeps its own automated backups beside
+    these.
+
+    The operator grants the vault's system-assigned identity the PostgreSQL
+    Flexible Server Long Term Retention Backup Role on the server, or on the
+    resource group the template deploys it to, and Reader on that resource
+    group, before the template deploys, and keeps the vault in the server's
+    region.
+    Azure Backup protects a server holding at most 1 TB of data.
+
+    The build halts, naming the attachment, without infra.vault_id, on a host
+    other than a PostgreSQL flexible server whose Recipe declares
+    db_identifier — a MySQL flexible server by name, as Azure has paused new
+    protection of one — on a schedule other than one time on one day a week,
+    on a retention over 3650 days, on infra.point_in_time_recovery true, on
+    infra.role_arn, a store connection, infra.volume,
+    infra.credentials_secret, infra.run_as_user or infra.run_as_group; the
+    server's Recipe halts on two such attachments on one server.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: arm
+  # infra.vault_id is a key of core/backup 1.1.0, so this realization serves
+  # that version: a 1.0.0 attachment cannot name a vault.
+  implements: core/backup:1.1.0
+  # executionScope omitted -> component: renders once per attached component.
+  #
+  # The vault is the operator's, so the policy and the backup instance are
+  # written into it where it stands: a nested deployment into the vault's
+  # subscription and resource group, both read off infra.vault_id, with the
+  # vault named from its last segment. The vault is never declared: its
+  # children are named <vault>/<child>, the name Azure Resource Manager gives
+  # a child of an existing parent, and a vault missing there fails
+  # the nested deployment rather than being created. The host's server is
+  # found by the name its Recipe declares as its local db_identifier, which an
+  # attached FeatureRecipe reads beneath its own locals: its resource ID is
+  # resourceId('Microsoft.DBforPostgreSQL/flexibleServers', <name>), composed
+  # where the host deploys, in the template's own resource group, and passed
+  # into the nested deployment. The build resolves no ID, location or vault.
+  #
+  # The host's Recipe wraps its module as one nested deployment whose
+  # symbolic name is the instance id folded into words, as the arm provider
+  # names a sourced template. The nested deployment here depends on it, so
+  # Azure Resource Manager writes the backup instance once the server exists,
+  # and reads the server's location from the server itself when it does.
+  #
+  # Names. The backup instance is named after the host component and the
+  # attachment, joined with a hyphen and the attachment's underscores folded
+  # to hyphens, such as orders-db-vault-backup: the server's name is unique
+  # across Azure, so no two servers' instances meet in one vault. The policy
+  # takes the same name followed by eight hexadecimal digits of the SHA-256 of
+  # its schedule and retention. Microsoft documents that an existing backup
+  # policy cannot be updated, only replaced by a new one assigned to the
+  # backup instance, so a changed schedule or retention writes a policy of
+  # another name and points the instance at it; the earlier policy stays in
+  # the vault, since the nested deployment is incremental, until the
+  # operator deletes it.
+  # Azure takes 1 to 75 letters, digits and hyphens for either name, so a
+  # longer one halts, naming it. The nested deployment's symbolic name is the
+  # host's fold and the attachment's, joined with an underscore, which no
+  # fold of an instance id holds.
+  #
+  # Azure Backup protects a server in one vault, under one backup instance.
+  # An assertion here reads the host's attachments by their types alone, not
+  # their infra, so the server's Recipe, which reads them, halts on a second
+  # core/backup attachment naming a vault, as it halts beside storage Azure
+  # Backup does not protect.
+  locals:
+    vault_id: '{{ trim (toString (optional .infra "vault_id" "")) }}'
+    vault_parts: '{{ regexFind `(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.DataProtection/backupVaults/[^/]+$` .locals.vault_id }}'
+    vault_subscription: '{{ with .locals.vault_parts }}{{ index (splitList "/" .) 2 }}{{ end }}'
+    vault_resource_group: '{{ with .locals.vault_parts }}{{ index (splitList "/" .) 4 }}{{ end }}'
+    vault_name: '{{ with .locals.vault_parts }}{{ index (splitList "/" .) 8 }}{{ end }}'
+    instance_name: '{{ printf "%s-%s" .context.instance_id (.attachment_name | replace "_" "-") }}'
+    symbol: '{{ printf "%s_%s" (capitalizedWords .context.instance_id) (capitalizedWords .attachment_name) }}'
+    # The schedule's translation, from the five cron fields of infra.schedule
+    # into the repeating interval Azure Backup reads: the start of one week's
+    # backup, R/<date>T<hh>:<mm>:00+00:00/P1W, repeating every week from that
+    # date, in UTC. Azure Backup keeps one backup a week of a PostgreSQL
+    # flexible server, a later one in the same week failing, so the
+    # expression names one minute, one hour and one day of the week, as a
+    # number from 0 to 7 (0 and 7 Sunday) or a name, every day of the month
+    # and every month; a list, a range, a step or * in the minute, hour or
+    # day-of-week field, and any day of the month or month, is refused,
+    # naming the field, with a value prefixed refuse:. The date is the day of
+    # that week in the week of Sunday 7 January 2024. Unset, the backup runs
+    # on Sunday at 05:00 UTC.
+    backup_interval: >-
+      {{- $s := trim (toString (optional .infra "schedule" "")) -}}
+      {{- $out := "R/2024-01-07T05:00:00+00:00/P1W" -}}
+      {{- if $s -}}
+      {{- $f := regexSplit `\s+` $s -1 -}}
+      {{- $dow := lower (index $f 4) -}}
+      {{- range $i, $n := list "sun" "mon" "tue" "wed" "thu" "fri" "sat" }}{{ if eq $dow $n }}{{ $dow = toString $i }}{{ end }}{{ end -}}
+      {{- if eq $dow "7" }}{{ $dow = "0" }}{{ end -}}
+      {{- if not (and (regexMatch `^[0-9]{1,2}$` (index $f 0)) (lt (atoi (index $f 0)) 60)) -}}
+      {{- $out = printf "refuse:its minute field %q is not one minute of the hour, and Azure Backup starts a PostgreSQL flexible server's weekly backup at one time: name one minute from 0 to 59, such as 30" (index $f 0) -}}
+      {{- else if not (and (regexMatch `^[0-9]{1,2}$` (index $f 1)) (lt (atoi (index $f 1)) 24)) -}}
+      {{- $out = printf "refuse:its hour field %q is not one hour of the day, and Azure Backup starts a PostgreSQL flexible server's weekly backup at one time: name one hour from 0 to 23, such as 2" (index $f 1) -}}
+      {{- else if not (and (has (index $f 2) (list "*" "?")) (has (index $f 3) (list "*" "?"))) -}}
+      {{- $out = "refuse:it restricts the day of the month or the month, and Azure Backup backs a PostgreSQL flexible server up every week: write * for both" -}}
+      {{- else if not (regexMatch `^[0-6]$` $dow) -}}
+      {{- $out = printf "refuse:its day-of-week field %q names no single day, and Azure Backup keeps one backup a week of a PostgreSQL flexible server, a later one in the same week failing: name one day, from 0 for Sunday to 6 for Saturday, or by name" (index $f 4) -}}
+      {{- else -}}
+      {{- $out = printf "R/2024-01-%02dT%02d:%02d:00+00:00/P1W" (add 7 (atoi $dow)) (atoi (index $f 1)) (atoi (index $f 0)) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- $out -}}
+    policy_name: '{{ printf "%s-%s" .locals.instance_name (trunc 8 (sha256sum (printf "%s|P%dD" .locals.backup_interval (int .infra.retention_days)))) }}'
+
+  assertions:
+    # The vault is the operator's and the backups go nowhere else, so an
+    # attachment naming none, or naming something that is no backup vault's
+    # resource ID, halts here.
+    vault_is_named: >-
+      {{- $v := trim (toString (optional .infra "vault_id" "")) -}}
+      {{- if not $v -}}
+      {{- fail (printf "core/backup attachment %q on %q is bound to arm/backup-azure-backup, which keeps the backups in an existing Azure Data Protection backup vault, and the attachment names none: set infra.vault_id on the attachment in the Release to the vault's resource ID, such as /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.DataProtection/backupVaults/<vault>" .metadata.feature_instance .metadata.instance_id) -}}
+      {{- end -}}
+      {{- if not (regexMatch `(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.DataProtection/backupVaults/[^/]+$` $v) -}}
+      {{- fail (printf "core/backup attachment %q on %q sets infra.vault_id to %q, which is no Azure Data Protection backup vault's resource ID: set it to /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.DataProtection/backupVaults/<vault>" .metadata.feature_instance .metadata.instance_id $v) -}}
+      {{- end -}}
+    # Azure Backup protects, of the stateful servers this catalog runs on
+    # arm, an Azure Database for PostgreSQL flexible server, whose vaulted
+    # backup Microsoft documents as generally available. Its protection of a
+    # MySQL flexible server is a preview Microsoft has paused, asking that no
+    # new backups be configured, so that host is refused by name; every other
+    # host is refused naming its type. The host's type reaches this check as
+    # the Aggregate wrote it, so it is compared with any version it was
+    # authored with set aside. The server is named through the local
+    # db_identifier its Recipe declares, so a PostgreSQL host whose Recipe
+    # declares none halts too.
+    host_is_a_postgres_flexible_server: >-
+      {{- $type := first (splitList ":" .metadata.component) -}}
+      {{- if eq $type "core/datastore/mysql" -}}
+      {{- fail (printf "core/backup attachment %q on %q is bound to arm/backup-azure-backup, and %q is a MySQL flexible server, whose protection by Azure Backup is a preview Microsoft has paused, asking that no new backups be configured: bind this attachment in the Manifest to arm/backup-native, without infra.vault_id, to keep the server's own automated backups" .metadata.feature_instance .metadata.instance_id .metadata.instance_id) -}}
+      {{- end -}}
+      {{- if ne $type "core/datastore/postgres" -}}
+      {{- fail (printf "core/backup attachment %q on %q is bound to arm/backup-azure-backup, which has Azure Backup protect an Azure Database for PostgreSQL flexible server, and %q is a %s, which this realization does not protect: bind this attachment in the Manifest to a FeatureRecipe for the realization %q has" .metadata.feature_instance .metadata.instance_id .metadata.instance_id $type .metadata.instance_id) -}}
+      {{- end -}}
+      {{- if not (toString (optional .locals "db_identifier" "")) -}}
+      {{- fail (printf "core/backup attachment %q on %q is bound to arm/backup-azure-backup, which finds the flexible server it protects by the name the server's Recipe declares as its local db_identifier, and the Recipe realizing %q declares none: map core/datastore/postgres in the Manifest to arm/postgres-flexible-server 1.1.0 or later, which declares it" .metadata.feature_instance .metadata.instance_id .metadata.instance_id) -}}
+      {{- end -}}
+    # Microsoft documents backups of a PostgreSQL flexible server kept in the
+    # vault for up to 10 years, 3650 days, and states no shortest retention.
+    retention_is_one_the_vault_keeps: >-
+      {{- if gt (int .infra.retention_days) 3650 -}}
+      {{- fail (printf "core/backup attachment %q on %q keeps each backup for %v days, and Azure Backup keeps a PostgreSQL flexible server's backup for 10 years, 3650 days, at most: set infra.retention_days to 3650 or fewer" .metadata.feature_instance .metadata.instance_id .infra.retention_days) -}}
+      {{- end -}}
+    # Azure Backup's vaulted backup of a PostgreSQL flexible server is a full
+    # backup taken once a week and restored as files, with no log of the
+    # changes between backups, so it restores to the moment of a backup:
+    # infra.point_in_time_recovery left out or false is what it gives, and
+    # true halts rather than being ignored. The server keeps its own
+    # point-in-time recovery, over its own automated backups, beside these.
+    no_point_in_time_recovery: >-
+      {{- if eq (toString (optional .infra "point_in_time_recovery" "")) "true" -}}
+      {{- fail (printf "core/backup attachment %q on %q sets infra.point_in_time_recovery to true, and Azure Backup keeps a full backup of a PostgreSQL flexible server once a week, restored as files to the moment it was taken: remove infra.point_in_time_recovery from the attachment, or set it to false; the server's own automated backups keep point-in-time recovery for every server" .metadata.feature_instance .metadata.instance_id) -}}
+      {{- end -}}
+    # infra.role_arn is the IAM role AWS Backup assumes; Azure Backup acts
+    # under the vault's own identity, so the role would reach no emitted byte.
+    no_role_arn: >-
+      {{- with trim (toString (optional .infra "role_arn" "")) -}}
+      {{- fail (printf "core/backup attachment %q on %q sets infra.role_arn to %q, and this attachment is bound to arm/backup-azure-backup, which acts under the backup vault's own identity and assumes no role: remove infra.role_arn from the attachment" $.metadata.feature_instance $.metadata.instance_id .) -}}
+      {{- end -}}
+    # Azure Backup keeps every backup in the vault and reads no Secret.
+    no_credentials_secret: >-
+      {{- with toString (optional .infra "credentials_secret" "") -}}
+      {{- fail (printf "core/backup attachment %q on %q sets infra.credentials_secret to %q, and Azure Backup keeps each backup in the vault infra.vault_id names and reads no Secret: remove infra.credentials_secret from the attachment" $.metadata.feature_instance $.metadata.instance_id .) -}}
+      {{- end -}}
+    # Azure Backup keeps every backup in the vault and on no volume.
+    volume_refused: >-
+      {{- if optional .infra "volume" dict -}}
+      {{- fail (printf "core/backup attachment %q on %q sets infra.volume, and this attachment is bound to arm/backup-azure-backup: Azure Backup keeps backups only in the vault infra.vault_id names, never on a volume; remove infra.volume from the attachment" .metadata.feature_instance .metadata.instance_id) -}}
+      {{- end -}}
+    # Azure Backup takes each backup itself and runs no job in a cluster.
+    run_as_refused: >-
+      {{- range $k := list "run_as_user" "run_as_group" -}}
+      {{- if ge (int64 (optional $.infra $k -1)) 0 -}}
+      {{- fail (printf "core/backup attachment %q on %q sets infra.%s, the user or group a backup product's own jobs run as, and this attachment is bound to arm/backup-azure-backup: Azure Backup takes each backup itself and runs no job an attachment can set a user for; remove infra.%s from the attachment" $.metadata.feature_instance $.metadata.instance_id $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    # Azure Backup keeps every backup in the vault and writes none to a
+    # bucket. A component carries every connection of every core/backup
+    # attachment on it under the Feature's socket, so any such connection on
+    # the host halts here.
+    no_store_connection: >-
+      {{- range $alias, $c := (optional (optional . "uses" dict) "store" dict) -}}
+      {{- if eq (toString (optional $c "origin_feature" "")) "core/backup" -}}
+      {{- fail (printf "core/backup attachment %q on %q: a core/backup attachment on %q wires the store connection %q, to %q, and Azure Backup keeps each backup in the vault infra.vault_id names and writes none to a bucket: remove the store connection from the attachment in the Release" $.metadata.feature_instance $.metadata.instance_id $.metadata.instance_id $alias (toString (optional $c "target" ""))) -}}
+      {{- end -}}
+      {{- end -}}
+
+  # The fragment the provider assembles into the host's template: one
+  # nested deployment into the vault's resource group, at the API version
+  # 2025-04-01 the catalog's arm Recipes write their nested deployments at,
+  # holding the policy and the backup instance at 2026-07-01, the newest
+  # version of Microsoft.DataProtection the pinned resource schemas cover
+  # outside a preview. Its template evaluates its expressions in its own
+  # scope, so the policy's resource ID names the vault's subscription and
+  # resource group, and takes the server's resource ID and location as
+  # parameters evaluated where the host deploys; the location is read from
+  # the server at Microsoft.DBforPostgreSQL 2026-10-01.
+  #
+  # The policy, as Microsoft documents a PostgreSQL flexible server's: one
+  # rule taking a full backup into the vault store on the weekly schedule
+  # above, its backups tagged Default, and the Default retention rule
+  # deleting each after infra.retention_days days. Its properties reach the
+  # nested template as the object parameter policy: the resource schemas
+  # Microsoft publishes close the base of the policy's rule types to the
+  # properties every subtype shares, so a policy written in place is refused
+  # by a check holding a template to those schemas, while Resource Manager
+  # takes it, and a template's object parameter is held to its type alone.
+  # The backup instance names the server, as its data source and its data
+  # source set, and the policy; it names no identity, so Azure Backup uses
+  # the vault's system-assigned identity.
+  artifacts:
+    backup.yaml: |
+      {{- if hasPrefix "refuse:" .locals.backup_interval }}
+      {{- fail (printf "core/backup attachment %q on %q is scheduled %q, and %s" .attachment_name .context.instance_id (trim (toString .infra.schedule)) (trimPrefix "refuse:" .locals.backup_interval)) }}
+      {{- end }}
+      {{- range $n := list .locals.instance_name .locals.policy_name }}
+      {{- if not (regexMatch `^[A-Za-z0-9-]{1,75}$` $n) }}
+      {{- fail (printf "core/backup attachment %q on %q names its backup policy and backup instance after the component and the attachment, %q, and Azure takes 1 to 75 letters, digits and hyphens for either: give the component or the attachment a shorter name" $.attachment_name $.context.instance_id $n) }}
+      {{- end }}
+      {{- end }}
+      {{- if gt (len .locals.symbol) 50 }}
+      {{- fail (printf "core/backup attachment %q on %q names its nested deployment %s, after the component and the attachment, and a deployment's name holds 64 characters at most, this name and the suffix the template adds: give the component or the attachment a shorter name" .attachment_name .context.instance_id .locals.symbol) }}
+      {{- end }}
+      {{- $type := "Microsoft.DBforPostgreSQL/flexibleServers" }}
+      {{- $vault := .locals.vault_name }}
+      {{- $policyId := printf "[resourceId('Microsoft.DataProtection/backupVaults/backupPolicies', '%s', '%s')]" $vault .locals.policy_name }}
+      {{- $store := dict "objectType" "DataStoreInfoBase" "dataStoreType" "VaultStore" }}
+      {{- $backupRule := dict "name" "BackupWeekly" "objectType" "AzureBackupRule" "backupParameters" (dict "objectType" "AzureBackupParams" "backupType" "Full") "dataStore" $store "trigger" (dict "objectType" "ScheduleBasedTriggerContext" "schedule" (dict "repeatingTimeIntervals" (list .locals.backup_interval) "timeZone" "UTC") "taggingCriteria" (list (dict "isDefault" true "taggingPriority" 99 "tagInfo" (dict "tagName" "Default")))) }}
+      {{- $retentionRule := dict "name" "Default" "objectType" "AzureRetentionRule" "isDefault" true "lifecycles" (list (dict "deleteAfter" (dict "objectType" "AbsoluteDeleteOption" "duration" (printf "P%dD" (int .infra.retention_days))) "sourceDataStore" $store "targetDataStoreCopySettings" (list))) }}
+      {{- $policyProperties := dict "objectType" "BackupPolicy" "datasourceTypes" (list $type) "policyRules" (list $backupRule $retentionRule) }}
+      {{- $policy := dict "type" "Microsoft.DataProtection/backupVaults/backupPolicies" "apiVersion" "2026-07-01" "name" (printf "%s/%s" $vault .locals.policy_name) "properties" "[parameters('policy')]" }}
+      {{- $source := dict "resourceID" "[parameters('serverId')]" "resourceUri" "" "resourceName" .locals.db_identifier "resourceType" $type "datasourceType" $type "resourceLocation" "[parameters('serverLocation')]" }}
+      {{- $instance := dict "type" "Microsoft.DataProtection/backupVaults/backupInstances" "apiVersion" "2026-07-01" "name" (printf "%s/%s" $vault .locals.instance_name) "dependsOn" (list $policyId) "properties" (dict "objectType" "BackupInstance" "dataSourceInfo" (merge (dict "objectType" "Datasource") $source) "dataSourceSetInfo" (merge (dict "objectType" "DatasourceSet") $source) "policyInfo" (dict "policyId" $policyId)) }}
+      {{- $template := dict "$schema" "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#" "contentVersion" "1.0.0.0" "parameters" (dict "policy" (dict "type" "object") "serverId" (dict "type" "string") "serverLocation" (dict "type" "string")) "resources" (list $policy $instance) }}
+      {{- $server := printf "resourceId('%s', '%s')" $type .locals.db_identifier }}
+      {{- $parameters := dict "policy" (dict "value" $policyProperties) "serverId" (dict "value" (printf "[%s]" $server)) "serverLocation" (dict "value" (printf "[reference(%s, '2026-10-01', 'Full').location]" $server)) }}
+      {{- $nested := dict "type" "Microsoft.Resources/deployments" "apiVersion" "2025-04-01" "name" (printf "[format('%s-{0}', uniqueString(deployment().name))]" .locals.symbol) "subscriptionId" .locals.vault_subscription "resourceGroup" .locals.vault_resource_group "dependsOn" (list (capitalizedWords .context.instance_id)) "properties" (dict "mode" "Incremental" "expressionEvaluationOptions" (dict "scope" "inner") "parameters" $parameters "template" $template) }}
+      resources:
+        {{ .locals.symbol }}: {{ toJson $nested }}
