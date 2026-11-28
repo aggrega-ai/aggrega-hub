@@ -17,14 +17,15 @@ metadata:
     infra.schedule names in UTC, or on Sunday at 05:00 UTC where it is unset,
     keeps each in the vault infra.retention_days days, at most 3650, and
     restores it as files. The server keeps its own automated backups beside
-    these.
+    these. A changed schedule or retention writes a new policy, named by
+    their hash, and leaves the earlier one in the vault for the operator to
+    delete.
 
     The operator grants the vault's system-assigned identity the PostgreSQL
-    Flexible Server Long Term Retention Backup Role on the server, or on the
-    resource group the template deploys it to, and Reader on that resource
-    group, before the template deploys, and keeps the vault in the server's
-    region.
-    Azure Backup protects a server holding at most 1 TB of data.
+    Flexible Server Long Term Retention Backup Role on the server, or on its
+    resource group, and Reader on that resource group, before the template
+    deploys, and keeps the vault in the server's region. Azure Backup
+    protects a server holding at most 1 TB of data.
 
     The build halts, naming the attachment, without infra.vault_id, on a host
     other than a PostgreSQL flexible server whose Recipe declares
@@ -33,7 +34,8 @@ metadata:
     on a retention over 3650 days, on infra.point_in_time_recovery true, on
     infra.role_arn, a store connection, infra.volume,
     infra.credentials_secret, infra.run_as_user or infra.run_as_group; the
-    server's Recipe halts on two such attachments on one server.
+    server's Recipe halts on two such attachments, and on one beside Premium
+    SSD v2 storage, which Azure Backup does not protect.
   maintainers:
     - name: Massimiliano Ferrero
       email: m.ferrero@cognitio.it
@@ -80,13 +82,25 @@ spec:
   # fold of an instance id holds.
   #
   # Azure Backup protects a server in one vault, under one backup instance.
-  # An assertion here reads the host's attachments by their types alone, not
-  # their infra, so the server's Recipe, which reads them, halts on a second
-  # core/backup attachment naming a vault, as it halts beside storage Azure
-  # Backup does not protect.
+  # An assertion here can read the host's attachments by their types alone,
+  # not their infra, so the server's Recipe, which reads them, halts on a
+  # second core/backup attachment naming a vault, as it halts beside storage
+  # Azure Backup does not protect.
+  #
+  # DELIBERATE NEAR-DUPLICATE: this realization and
+  # terraform/backup-azure-backup mirror each other's checks where the
+  # vendors allow, the schedule translation and the names among them; the
+  # nested deployment's name is this target's own, and each host check reads
+  # the locals its own target's flexible server Recipe declares. No catalog
+  # kind holds an assertion or a local for several FeatureRecipes to share,
+  # so a change to one is made to the other where its vendor allows.
   locals:
     vault_id: '{{ trim (toString (optional .infra "vault_id" "")) }}'
-    vault_parts: '{{ regexFind `(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.DataProtection/backupVaults/[^/]+$` .locals.vault_id }}'
+    # The vault's subscription, resource group and name are read by position
+    # off infra.vault_id, which the check vault_is_named below holds to a
+    # backup vault's resource ID, each part as Azure names it, before the
+    # fragment renders; a value of another shape reads as none.
+    vault_parts: '{{ if eq (len (splitList "/" .locals.vault_id)) 9 }}{{ .locals.vault_id }}{{ end }}'
     vault_subscription: '{{ with .locals.vault_parts }}{{ index (splitList "/" .) 2 }}{{ end }}'
     vault_resource_group: '{{ with .locals.vault_parts }}{{ index (splitList "/" .) 4 }}{{ end }}'
     vault_name: '{{ with .locals.vault_parts }}{{ index (splitList "/" .) 8 }}{{ end }}'
@@ -130,14 +144,21 @@ spec:
   assertions:
     # The vault is the operator's and the backups go nowhere else, so an
     # attachment naming none, or naming something that is no backup vault's
-    # resource ID, halts here.
+    # resource ID, halts here. The ID is read as Azure names each part: a
+    # subscription ID; a resource group of 1 to 90 letters, digits,
+    # underscores, hyphens, periods and parentheses, not ending in a period;
+    # and a vault of 2 to 50 letters, digits and hyphens, beginning with a
+    # letter. The fragment writes the three parts into the nested deployment,
+    # the vault's name within the policy's resourceId expression, so none
+    # holds a bracket or a quote, which Resource Manager would read as an
+    # expression or as the end of a quoted string within one.
     vault_is_named: >-
       {{- $v := trim (toString (optional .infra "vault_id" "")) -}}
       {{- if not $v -}}
       {{- fail (printf "core/backup attachment %q on %q is bound to arm/backup-azure-backup, which keeps the backups in an existing Azure Data Protection backup vault, and the attachment names none: set infra.vault_id on the attachment in the Release to the vault's resource ID, such as /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.DataProtection/backupVaults/<vault>" .metadata.feature_instance .metadata.instance_id) -}}
       {{- end -}}
-      {{- if not (regexMatch `(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.DataProtection/backupVaults/[^/]+$` $v) -}}
-      {{- fail (printf "core/backup attachment %q on %q sets infra.vault_id to %q, which is no Azure Data Protection backup vault's resource ID: set it to /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.DataProtection/backupVaults/<vault>" .metadata.feature_instance .metadata.instance_id $v) -}}
+      {{- if not (regexMatch `(?i)^/subscriptions/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/resourceGroups/[\p{L}\p{Nd}_.()-]{0,89}[\p{L}\p{Nd}_()-]/providers/Microsoft\.DataProtection/backupVaults/[a-z][a-z0-9-]{1,49}$` $v) -}}
+      {{- fail (printf "core/backup attachment %q on %q sets infra.vault_id to %q, which is no Azure Data Protection backup vault's resource ID: set it to /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.DataProtection/backupVaults/<vault>, where <subscription> is the subscription's ID, <group> the resource group's name and <vault> the vault's, 2 to 50 letters, digits and hyphens beginning with a letter" .metadata.feature_instance .metadata.instance_id $v) -}}
       {{- end -}}
     # Azure Backup protects, of the stateful servers this catalog runs on
     # arm, an Azure Database for PostgreSQL flexible server, whose vaulted
@@ -202,10 +223,12 @@ spec:
     # Azure Backup keeps every backup in the vault and writes none to a
     # bucket. A component carries every connection of every core/backup
     # attachment on it under the Feature's socket, so any such connection on
-    # the host halts here.
+    # the host halts here. A connection names the Feature it came from as its
+    # attachment's type was written, core/backup:1.1.0 among them, so the type
+    # is compared with any version set aside.
     no_store_connection: >-
       {{- range $alias, $c := (optional (optional . "uses" dict) "store" dict) -}}
-      {{- if eq (toString (optional $c "origin_feature" "")) "core/backup" -}}
+      {{- if eq (first (splitList ":" (toString (optional $c "origin_feature" "")))) "core/backup" -}}
       {{- fail (printf "core/backup attachment %q on %q: a core/backup attachment on %q wires the store connection %q, to %q, and Azure Backup keeps each backup in the vault infra.vault_id names and writes none to a bucket: remove the store connection from the attachment in the Release" $.metadata.feature_instance $.metadata.instance_id $.metadata.instance_id $alias (toString (optional $c "target" ""))) -}}
       {{- end -}}
       {{- end -}}
@@ -228,8 +251,11 @@ spec:
   # nested template as the object parameter policy: the resource schemas
   # Microsoft publishes close the base of the policy's rule types to the
   # properties every subtype shares, so a policy written in place is refused
-  # by a check holding a template to those schemas, while Resource Manager
-  # takes it, and a template's object parameter is held to its type alone.
+  # by a check holding a template to those schemas, though it is the body
+  # Microsoft documents, and a template's object parameter is held to its
+  # type alone. No check, then, holds the policy's body to Microsoft's
+  # schema: a change to it is checked against the policy Microsoft documents
+  # for a PostgreSQL flexible server, field by field.
   # The backup instance names the server, as its data source and its data
   # source set, and the policy; it names no identity, so Azure Backup uses
   # the vault's system-assigned identity.
