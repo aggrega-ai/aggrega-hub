@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: FeatureRecipe
+metadata:
+  name: shared-config-parameter-manager
+  version: 1.0.0
+  description: >
+    Realizes core/shared-config on terraform through Google Cloud Parameter
+    Manager; a Release binds it in its Manifest. It renders once per boundary
+    attachment rather than once per component: one global parameter named for
+    the boundary, <boundary>-shared-config, such as app-shared-config, with
+    one version holding the settings every component in the boundary shares,
+    tier=<infra.tier>. The parameter is written in a module of the
+    attachment's own in the boundary's root configuration, so it is applied
+    with the boundary's components.
+
+    The parameter lands in the project the Release's Google provider
+    configuration names: the FeatureRecipe sets no project, since it renders
+    once for the boundary and reads no component's project. A component reads
+    the parameter from Parameter Manager by that name, under an identity the
+    operator allows to read it, and nothing is written into a component's own
+    configuration.
+
+    The build halts, naming the attachment and the boundary, on
+    infra.configuration_store_id, since the settings go into Parameter Manager
+    and into no App Configuration store, and on a boundary carrying more than
+    one core/shared-config attachment that names no App Configuration store,
+    since each would write the same parameter.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  # An attachment of core/shared-config 1.1.0, whose
+  # infra.configuration_store_id is refused below by name.
+  implements: core/shared-config:1.1.0
+  # Renders once per boundary attachment: its artifact is a module of the
+  # attachment's own, named after the attachment, beside the boundary's
+  # components in one root configuration, and its template reads the
+  # boundary's own values under .boundary rather than a component's. No
+  # injectMapping: nothing is delivered into a component's configuration.
+  executionScope: boundary
+
+  # A deliberate near-duplicate of terraform/shared-config-ssm-parameter and
+  # terraform/shared-config-app-configuration: each realizes the same Feature
+  # in its own store, and one template cannot span three providers, so the
+  # refusal, the counting check and the value's shape are written out here
+  # as there, an independent cross-check that the three agree.
+  assertions:
+    # infra.configuration_store_id names an Azure App Configuration store,
+    # for a realization that writes the settings into it. This one writes
+    # them into Parameter Manager, so the store would reach no emitted byte.
+    # Any value halts, an empty one included: an attachment carrying the key
+    # asks for a store. An attachment's assertions run for each component on
+    # the boundary, so the message names the boundary.
+    no_configuration_store_id: >-
+      {{- if hasKey .infra "configuration_store_id" -}}
+      {{- fail (printf "core/shared-config attachment %q on the boundary %q sets infra.configuration_store_id to %q, and this attachment is bound to terraform/shared-config-parameter-manager, which writes the boundary's settings into Google Cloud Parameter Manager and into no App Configuration store: remove infra.configuration_store_id from the attachment, or bind it in the Manifest to a FeatureRecipe that writes the settings into that store" .metadata.feature_instance .metadata.boundary_path (toString .infra.configuration_store_id)) -}}
+      {{- end -}}
+
+  # The parameter. Its ID is the boundary's, the scope carrying the
+  # attachment, followed by -shared-config: a Parameter Manager parameter ID
+  # holds no slash, so the /<boundary>/shared-config name the other targets
+  # use is written with a hyphen. A boundary's attachments carry no record of
+  # the FeatureRecipe each is bound to, so the check opening the template
+  # counts every core/shared-config attachment on the boundary that names no
+  # App Configuration store, as an attachment bound here names none: two such
+  # attachments would write the same parameter, which holds one ID, and the
+  # build halts rather than leave the second write to fail when the boundary
+  # is applied.
+  #
+  # The parameter is global, with no location, and sets no project, so the
+  # provider's configured project holds it. Its one version carries the
+  # settings as key=value text, tier=<infra.tier>, the shape the other
+  # realizations write; infra.tier is a label of the boundary. The version's
+  # data is held in Terraform state.
+  #
+  # Not checked against the provider here: the characters a parameter ID
+  # admits beyond letters, digits and hyphens, so a boundary name outside
+  # that set fails when the boundary is applied; and whether a changed
+  # parameter_data replaces the version v1 or fails against it. The version's
+  # parameter is the parameter's id, the form the provider's own example for
+  # a version uses.
+  #
+  # Each string is quoted with toJson, so a " or a backslash in it stays
+  # text, and ${ and %{ are written $${ and %%{, so Terraform reads them as
+  # the characters written rather than as an interpolation or a directive.
+  #
+  # required_providers pins hashicorp/google by the constraint string the
+  # catalog conventions' "One Google provider constraint for every Google
+  # body" section states.
+  artifacts:
+    main.tf: |
+      {{- $configured := list -}}
+      {{- range $a := (default list .boundary.feature_attachments) -}}
+      {{- if and (eq (first (splitList ":" (toString (optional $a "type" "")))) "core/shared-config") (not (hasKey (default dict (optional $a "infra" dict)) "configuration_store_id")) -}}
+      {{- $configured = append $configured $a -}}
+      {{- end -}}
+      {{- end -}}
+      {{- if gt (len $configured) 1 -}}
+      {{- fail (printf "the boundary %q carries more than one core/shared-config attachment naming no App Configuration store, and each bound to terraform/shared-config-parameter-manager writes the parameter %s-shared-config, which holds one value: attach core/shared-config once on the boundary" .boundary.boundary_name .boundary.boundary_name) -}}
+      {{- end -}}
+      terraform {
+        required_providers {
+          google = {
+            source  = "hashicorp/google"
+            version = "~> 8.8"
+          }
+        }
+      }
+
+      resource "google_parameter_manager_parameter" "shared_config" {
+        parameter_id = {{ printf "%s-shared-config" .boundary.boundary_name | toJson | replace "${" "$${" | replace "%{" "%%{" }}
+      }
+
+      resource "google_parameter_manager_parameter_version" "shared_config" {
+        parameter            = google_parameter_manager_parameter.shared_config.id
+        parameter_version_id = "v1"
+        parameter_data       = {{ printf "tier=%s" (toString .infra.tier) | toJson | replace "${" "$${" | replace "%{" "%%{" }}
+      }
