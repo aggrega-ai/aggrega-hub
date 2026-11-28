@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: server-ecs
+  version: 1.3.0
+  description: >
+    The generic long-running server primitive as one Amazon ECS service on
+    Fargate, running infra.replicas tasks of the Release's image, rendered
+    from the catalog's shared Amazon ECS fragment, which the provider
+    assembles into the boundary's stack. Reach for it where the target is an
+    AWS account with an ECS cluster and a VPC; reach for helm/server on a
+    Kubernetes cluster.
+
+    The cluster, subnets, security groups and execution role come from the
+    operator, under infra.overrides, and each is required; a task role, a
+    public IP, a load balancer target group and a log group are optional.
+    Only an AWS::ECS::TaskDefinition and an AWS::ECS::Service are emitted —
+    no cluster, role, security group, log group or load balancer, each of
+    which the operator already runs.
+
+    Attaching core/public-ingress, bound to cloudformation/public-ingress-ecs,
+    publishes the server at the attachment's host name on the operator's
+    Application Load Balancer: that FeatureRecipe renders a target group and a
+    listener rule on the listener infra.overrides.ListenerArn names, and this
+    Recipe registers the service with the target group. It declares the locals
+    that FeatureRecipe reads.
+
+    Each env entry an inject block dictates becomes a container variable of that
+    name, written whole; each core/referenced-secret attachment, and each key of
+    a core/referenced-secret-set one, is a variable Amazon ECS reads from that
+    key of the AWS Secrets Manager secret it names. File, arg and other entries
+    are refused by name. The task runs at the smallest Fargate size meeting
+    infra.compute, so the Component's defaults run at 0.25 vCPU and 512 MiB. AWS
+    App Runner is not used: it is closed to new customers.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: cloudformation
+  implements: core/compute/server:1.1.0
+
+  # This Recipe reads from infra.overrides:
+  #   Cluster          - string (the service's Cluster), required
+  #   Subnets          - []string (the service's AwsvpcConfiguration.Subnets), required
+  #   SecurityGroups   - []string (the service's AwsvpcConfiguration.SecurityGroups), required
+  #   ExecutionRoleArn - string (the task definition's ExecutionRoleArn), required
+  #   TaskRoleArn      - string (the task definition's TaskRoleArn)
+  #   AssignPublicIp   - string (AwsvpcConfiguration.AssignPublicIp, ENABLED or DISABLED; default DISABLED)
+  #   TargetGroupArn   - string (the service's LoadBalancers[].TargetGroupArn)
+  #   awslogs-group    - string (the container's LogConfiguration option awslogs-group)
+  #   ListenerArn      - string (the AWS::ElasticLoadBalancingV2::ListenerRule's ListenerArn), with core/public-ingress
+  #   VpcId            - string (the AWS::ElasticLoadBalancingV2::TargetGroup's VpcId), with core/public-ingress
+  #   Priority         - integer (the ListenerRule's Priority), with core/public-ingress
+  #   CertificateArn   - string (the AWS::ElasticLoadBalancingV2::ListenerCertificate's Certificates[].CertificateArn), with core/public-ingress
+  #
+  # Each key marked "with core/public-ingress" is read into this Recipe's
+  # local of the same name, which cloudformation/public-ingress-ecs reads and
+  # writes to the property named in brackets; every other key is read by
+  # EcsFargateFragment's Service fragment.
+  #
+  # The key names are the CloudFormation property names rather than a separate
+  # Aggrega spelling, because each is passed through to the resource unchanged
+  # and the property name is what a reader matches against the resource
+  # documentation, as the CloudFormation RDS and ElastiCache Recipes name
+  # theirs; awslogs-group is the log driver option's own name. AssignPublicIp
+  # takes the property's own values, ENABLED and DISABLED. These are the keys
+  # cloudformation/worker-ecs reads, under the same names, with TargetGroupArn
+  # and the public-ingress keys added.
+  #
+  # Cluster, Subnets, SecurityGroups and ExecutionRoleArn are required and none
+  # has a default: the cluster, the network and the role ECS pulls the image and
+  # writes logs with are provisioned outside this Release, no
+  # account-independent value exists for any of them, and this Recipe never
+  # chooses a network or a role for the operator. The cluster is named by its
+  # name or its ARN. The execution role is what Amazon ECS pulls a private image
+  # and writes the container's logs with; it is required whichever the image is,
+  # so a Release that later names a private image or a log group changes no
+  # role. AssignPublicIp ENABLED gives each task a public IP address, which a
+  # task in a public subnet needs to pull its image and reach the internet with
+  # no NAT gateway; it is DISABLED unless the Release enables it.
+  #
+  # TargetGroupArn registers each task's container port, infra.port, with a
+  # target group of the operator's load balancer; the load balancer, its
+  # listener and the group's health check are the operator's. No container
+  # health check is declared, because Amazon ECS runs one as a command inside
+  # an image this Recipe does not name. awslogs-group
+  # names a log group that already exists, in the Region the stack deploys to,
+  # to which the container's output is written under the stream prefix of the
+  # component's name; the execution role must be allowed to write to it.
+  #
+  # The fragment sets no ServiceName, so CloudFormation names the service, as
+  # the CloudFormation RDS Recipes leave the instance's name to it. The task
+  # definition's Family is the component's name.
+  #
+  # Public ingress. A core/public-ingress attachment on the component, bound
+  # to cloudformation/public-ingress-ecs, publishes the server at the
+  # attachment's host name on the operator's Application Load Balancer: that
+  # FeatureRecipe renders, in this component's stack, a target group of
+  # target type ip in the VPC VpcId names, a listener rule on the listener
+  # ListenerArn names, at Priority, routing the host to the target group,
+  # and, where CertificateArn is set, that certificate added to the listener.
+  # No load balancer, listener or security group is created: each is the
+  # operator's, and the tasks' security groups must admit the load
+  # balancer's requests to infra.port. What the service itself configures is
+  # written by EcsFargateFragment, which reads the attachment among the
+  # component's attachments: the service registers its tasks' port with that
+  # target group, which replaces TargetGroupArn, so TargetGroupArn beside the
+  # attachment halts, naming both, and it depends on the listener rule. A
+  # service publishes through one attachment, since the public-ingress keys name one
+  # listener rule, so a second halts too. The local native_ingress names what
+  # this Recipe configures; the FeatureRecipe halts on a host declaring
+  # another value or none. Of the attachment's keys, the FeatureRecipe reads
+  # and checks infra.host and values.path, which its listener rule routes,
+  # and refuses by name the keys that name Kubernetes objects; this Recipe
+  # reads none of them.
+  #
+  # The public-ingress keys are pointers to the operator's load balancer, which
+  # the FeatureRecipe reads through this Recipe's locals of the same names:
+  # ListenerArn, the ARN of an HTTP or HTTPS listener of an Application Load
+  # Balancer, VpcId, the VPC the tasks run in, and Priority, a whole number from
+  # 1 to 50000 unique on the listener, are required with the attachment, and the
+  # FeatureRecipe halts, naming this component, on any of them missing:
+  # ListenerArn because the rule has nothing else to attach to, and Priority
+  # because the AWS::ElasticLoadBalancingV2::ListenerRule type requires one.
+  # CertificateArn, an AWS Certificate Manager certificate covering the host, is
+  # added to an HTTPS listener's certificates, which serves the host by its
+  # name, and while it is unset the listener serves the certificates it already
+  # holds. The listener keeps the certificate only while the attachment does:
+  # removing the attachment, changing CertificateArn or deleting the stack
+  # removes it from the listener's certificates, whoever added it, every other
+  # service the listener serves included, so name only a certificate the
+  # listener does not already hold and no other Release adds. Each key is read
+  # as the CloudFormation property it sets is spelled, as the keys above are.
+  # Without a core/public-ingress attachment nothing reads the public-ingress
+  # keys, so each halts the build by name; each is checked for its form below.
+  #
+  # Each env entry's value is written whole, so a neighbour's address
+  # arrives as an Fn::GetAtt in the same stack and as an Fn::ImportValue
+  # from another.
+  #
+  # Referenced secrets. Each core/referenced-secret attachment on the component
+  # is one more variable of the container, named by the key the attachment
+  # publishes, and each core/referenced-secret-set attachment one more for each
+  # key its entries list, which Amazon ECS reads from that key of the AWS
+  # Secrets Manager secret the attachment names when it starts a task, so the
+  # value is never written into the template. EcsFargateFragment refuses by name
+  # a name that is no secret's ARN, a key no variable name can be, and a
+  # variable another source delivers. The execution role reads the secret, so
+  # the operator allows it secretsmanager:GetSecretValue on it; no IAM policy is
+  # emitted for it.
+  #
+  # Every Component value and infra key is honoured or refused by name, in
+  # EcsFargateFragment#/artifacts/Service:
+  #   honoured — infra.image (required), infra.port as the container's port,
+  #     infra.replicas as the service's DesiredCount, infra.compute.cpu and
+  #     infra.compute.memory as the Fargate size that fragment chooses from its
+  #     task-size table, the overrides above, env entries, a core/public-ingress
+  #     attachment, and each core/referenced-secret and
+  #     core/referenced-secret-set attachment, as set out above.
+  #   refused — infra.published_port, a port published on the host with Docker
+  #     Compose, which an ECS service has no host to publish on; a compute
+  #     quantity that fragment cannot read, and a pair larger than the largest
+  #     Fargate task; a component name ECS does not take for a task definition
+  #     family; an edge's file, arg or custom-mechanism entry; TargetGroupArn
+  #     beside a core/public-ingress attachment, and a second such attachment;
+  #     and a core/referenced-secret or core/referenced-secret-set attachment
+  #     naming no Secrets Manager secret, or delivering a key no variable name
+  #     can be or a variable another source delivers. The public-ingress keys
+  #     without the attachment, or of another form, are refused in the
+  #     assertions below.
+  #
+  # The component packages no upstream product, so this Recipe declares none of
+  # the locals EcsFargateFragment reads: no default image, so the Release names
+  # the one it runs; the port is infra.port; no own value and no socket is
+  # delivered by default, since the Component has none; and no probe and no GPU.
+  # Its own locals below are read by an attached FeatureRecipe, not by
+  # EcsFargateFragment.
+  #
+  # The fragment is imported at 1.1.0 or later, the version that reads
+  # core/public-ingress and core/referenced-secret: a catalog or registry
+  # holding only an earlier version halts the build naming the library rather
+  # than binding a fragment that would ignore the attachment.
+
+  # What a FeatureRecipe attached to the server reads beneath its own locals.
+  locals:
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's registration with the target group the attachment's
+    # FeatureRecipe renders, written by EcsFargateFragment. The FeatureRecipe
+    # binding such an attachment compares this value with its own, and halts
+    # on a host declaring another or none, which would leave its target group
+    # with no service registered.
+    native_ingress: Amazon ECS load balancer registration
+    # The public-ingress keys, as the Release writes them under
+    # infra.overrides: ListenerArn, VpcId and CertificateArn each empty while
+    # the Release writes none or writes other than a string, and Priority the
+    # whole number written, empty while the Release writes none or other than
+    # a number. The assertions below halt on a value of another form, so no
+    # value the Release writes is dropped here. Each is named after the
+    # infra.overrides key it reads.
+    ListenerArn: '{{ $v := optional (optional .infra "overrides" dict) "ListenerArn" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    VpcId: '{{ $v := optional (optional .infra "overrides" dict) "VpcId" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    Priority: '{{ $v := optional (optional .infra "overrides" dict) "Priority" "" }}{{ if or (kindIs "int" $v) (kindIs "int64" $v) (kindIs "float64" $v) }}{{ int64 $v }}{{ end }}'
+    CertificateArn: '{{ $v := optional (optional .infra "overrides" dict) "CertificateArn" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+
+  # The public-ingress keys are read by the FeatureRecipe a core/public-ingress
+  # attachment binds, so each is checked here, where the Release's
+  # infra.overrides is read: without such an attachment, and in a form the
+  # property it sets does not take. An attachment is found by its Feature's
+  # type, with any version it was authored with set aside. DELIBERATE
+  # NEAR-DUPLICATE of terraform/server-ecs's assertions, under the
+  # CloudFormation spellings: a Recipe's assertions are its own, and no
+  # catalog kind holds one for two Recipes to share, so a change to one is
+  # made to the other.
+  assertions:
+    ingress_keys_need_the_attachment: >-
+      {{- $o := optional .infra "overrides" dict -}}
+      {{- $public := false -}}
+      {{- range $name, $a := (default dict .features) -}}
+      {{- if eq (first (splitList ":" (toString (optional $a "type" "")))) "core/public-ingress" }}{{ $public = true }}{{ end -}}
+      {{- end -}}
+      {{- if not $public -}}
+      {{- range $k := list "ListenerArn" "VpcId" "Priority" "CertificateArn" -}}
+      {{- if hasKey $o $k -}}
+      {{- fail (printf "the component %q sets infra.overrides.%s, which the FeatureRecipe of a core/public-ingress attachment reads to publish the server on the operator's load balancer, and %q carries no core/public-ingress attachment, so nothing would read it: remove infra.overrides.%s from the Release, or attach core/public-ingress to %q" $.metadata.instance_id $k $.metadata.instance_id $k $.metadata.instance_id) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+    ingress_keys_are_well_formed: >-
+      {{- $o := optional .infra "overrides" dict -}}
+      {{- range $k := list "ListenerArn" "VpcId" "CertificateArn" -}}
+      {{- if hasKey $o $k -}}
+      {{- $v := index $o $k -}}
+      {{- if not (and (typeIs "string" $v) $v) -}}
+      {{- fail (printf "infra.overrides.%s of %q is %s, and this realization reads it as a non-empty string: set it in the Release to that string, or remove it" $k $.metadata.instance_id (toJson $v)) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+      {{- if hasKey $o "Priority" -}}
+      {{- $n := index $o "Priority" -}}
+      {{- if not (and (or (kindIs "int" $n) (kindIs "int64" $n) (and (kindIs "float64" $n) (eq (float64 (int64 $n)) $n))) (ge (int64 $n) 1) (le (int64 $n) 50000)) -}}
+      {{- fail (printf "infra.overrides.Priority of %q is %s, and a listener rule's priority is a whole number from 1 to 50000: set it in the Release to one no other rule on the listener holds" $.metadata.instance_id (toJson $n)) -}}
+      {{- end -}}
+      {{- end -}}
+
+  # The component publishes nothing across an edge, so nothing is emitted for
+  # one, and the fragment carries no provides of its own.
+  provides: {}
+
+  artifacts:
+    # The Service fragment: the task definition and the service. Their logical
+    # IDs are derived from the component's name as every earlier version derives
+    # them — instance payments-api names the service PaymentsApi and its task
+    # definition PaymentsApiTaskDefinition — so a stack deployed with any of
+    # them keeps both resources under the IDs it tracks them by when it moves to
+    # this one: CloudFormation carries each across the upgrade as the same
+    # resource, rather than creating a second service beside the running one and
+    # deleting the first.
+    service:
+      $import: EcsFargateFragment:1.1.0#/artifacts/Service
