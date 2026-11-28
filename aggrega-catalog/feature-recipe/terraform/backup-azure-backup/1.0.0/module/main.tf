@@ -1,12 +1,16 @@
 # required_providers pins hashicorp/azurerm so the engine installs a provider
-# whose resource schema this module was written against. The range admits
-# azurerm 4 and 5. This module is written into the root configuration of the
-# PostgreSQL flexible server it backs up, whose Azure Verified Module admits
-# azurerm 4 alone, so the one string the Aggrega catalog conventions give an
-# Azure body, which admits azurerm 5 alone, could not share that root. The
-# range is the one the catalog's Container Apps bodies declare, and the
-# resources and the lookup below take the same arguments in azurerm 4.81.0 and
-# 5.14.0. This file repeats it deliberately, because a vendored module is
+# whose resource schema this module was written against. It is a range rather
+# than an exact version because every Azure module in one root configuration
+# shares one installed provider, and two exact pins that differ fail init.
+# The Aggrega catalog conventions' "One Azure provider constraint for every
+# Azure body" section gives an Azure body one string, which admits azurerm 5
+# alone. This body takes >= 4.18, < 6 instead, the range the catalog's
+# Container Apps bodies declare: it is written into the root configuration of
+# the PostgreSQL flexible server it backs up, whose Azure Verified Module
+# admits azurerm 4 alone, so a body admitting azurerm 5 alone could not share
+# that root. Beside that module the root selects azurerm 4, and the resources
+# and the lookup below take the same arguments in azurerm 4.81.0 and 5.14.0.
+# This file repeats the range deliberately, because a vendored module is
 # copied byte for byte and imports nothing.
 terraform {
   required_providers {
