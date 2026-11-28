@@ -5993,11 +5993,18 @@ A host announces what it configures through three locals:
 - `native_backup` names the backup the host configures from `core/backup`, such as
   "Amazon RDS automated backups".
 - `native_ingress` names the public ingress the host configures from
-  `core/public-ingress`. Its value is checked, not only its presence: each
-  public-ingress FeatureRecipe checks the value its own host family declares, such
-  as "App Service public access, custom domain and certificate binding" or "Cloud
-  Run ingress and invoker", because presence alone would admit a host of another
-  family.
+  `core/public-ingress`. Its value is checked, not only its presence, because
+  presence alone would admit a host of another family. Each host declares one value
+  and each public-ingress FeatureRecipe accepts only its own:
+  - `App Service public access, custom domain and certificate binding` (App
+    Service) and `Container Apps external ingress, custom domain and certificate
+    binding` (Container Apps) are the two values `terraform/public-ingress-native`
+    accepts. On `arm` only those two hosts declare the local, and
+    `arm/public-ingress-native` binds on its presence.
+  - `Cloud Run ingress and invoker` is the value `terraform/public-ingress-cloud-run`
+    accepts.
+  - `Amazon ECS load balancer registration` is the value `terraform/public-ingress-ecs`
+    and `cloudformation/public-ingress-ecs` accept.
 - `native_policy` names the policy an Azure API Management host writes, which the
   policy-element FeatureRecipes on `arm` read in place of rendering a policy of
   their own.
