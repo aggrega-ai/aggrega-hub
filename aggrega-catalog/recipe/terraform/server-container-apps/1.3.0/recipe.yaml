@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: server-container-apps
+  version: 1.3.0
+  description: >
+    The generic long-running server primitive as one Azure Container Apps app
+    running the Release's image on infra.port, on the catalog's shared
+    Container Apps body. Reach for it in an Azure subscription with a
+    Container Apps environment; for terraform/server-ecs or
+    cloudformation/server-ecs in an AWS account, terraform/server-cloud-run
+    on Google Cloud, and helm/server on Kubernetes.
+
+    Its ingress is internal, reachable only from inside its environment,
+    unless core/public-ingress is attached, bound to
+    terraform/public-ingress-native: the ingress is then external, and the
+    attachment's infra.host is bound as a custom domain served with the
+    environment certificate
+    infra.overrides.container_app_environment_certificate_id names. The
+    environment and resource group are the operator's, each required under
+    infra.overrides; user-assigned identities and a private registry are
+    optional. Only the app and its custom domain are emitted — no
+    environment, network, identity, registry, Key Vault, certificate or log
+    workspace, each the operator's.
+
+    Each env entry an inject block dictates becomes a container variable,
+    written whole, each file entry a secret mounted alone at its path, and
+    each core/referenced-secret attachment a variable read from the Key Vault
+    secret it names. None may name a variable Container Apps sets itself; arg
+    and other entries are refused by name. The app runs exactly
+    infra.replicas replicas at the smallest Consumption size meeting
+    infra.compute, so the Component's defaults run at 0.25 vCPU and 0.5 GiB.
+
+    Its body takes hashicorp/azurerm 4.18 and later below 6, so a Release
+    holding version 1.1.0 upgrades in place.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/compute/server:1.1.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it. The App body declares
+  # hashicorp/azurerm as ">= 4.18, < 6", the range of
+  # terraform/server-container-apps 1.1.0, which the catalog conventions' "One
+  # Azure provider constraint for every Azure body" section keeps for a shared
+  # body that re-versions a published one. A root takes the highest version
+  # every constraint in it admits: with
+  # terraform/postgres-flexible-server 1.0.0, whose module declares "~> 4.12",
+  # the root takes azurerm 4; with azure-api-management 1.0.0, which pins 5.9.0
+  # exactly, azurerm 5.9.0; with bodies admitting azurerm 5 only, the newest
+  # azurerm 5.
+  #
+  # It shares a terraform boundary with terraform/postgres-flexible-server
+  # 1.0.0, azure-api-management 1.0.0, redis-azure-managed and the Azure
+  # OpenAI Recipes.
+  #
+  # Microsoft's Azure Verified Modules programme publishes a container app
+  # module, Azure/avm-res-app-containerapp/azurerm, at 0.10.0 its newest
+  # version, MIT. Its root calls Azure/avm-utl-interfaces/azure at 0.9.0 from
+  # the registry, a module terraform init downloads at whatever it then
+  # resolves, which neither the entity's lock nor Terraform's covers. The
+  # module is therefore not sourced, and the app is the catalog's own App body.
+  source: ./module
+
+  # What a FeatureRecipe attached to the server reads beneath its own locals.
+  # ContainerAppArguments reads none of these.
+  locals:
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # app's external ingress, the custom domain the attachment's infra.host
+    # names and the certificate bound to it, written by ContainerAppArguments
+    # and ContainerAppModule. The FeatureRecipe binding such an attachment
+    # compares this value with the ones it serves, and halts on a host
+    # declaring another or none.
+    native_ingress: Container Apps external ingress, custom domain and certificate binding
+
+  # This Recipe reads from infra.overrides:
+  #   resource_group_name          - string (config.resource_group_name), required
+  #   container_app_environment_id - string (config.container_app_environment_id), required
+  #   identity_ids                 - []string (config.identity_ids)
+  #   registry_server              - string (config.registry_server)
+  #   registry_identity            - string (config.registry_identity)
+  #   registry_username            - string (config.registry_username)
+  #   registry_password_secret_id  - string (config.registry_password_secret_id)
+  #   registry_password_identity   - string (config.registry_password_identity)
+  #   container_app_environment_certificate_id
+  #                                - string (container_app_environment_certificate_id
+  #                                  of the azurerm_container_app_custom_domain),
+  #                                  read only beside a core/public-ingress
+  #                                  attachment that sets infra.host
+  #   registry_password            - refused: the password is read from Key Vault
+  #
+  # Each key but container_app_environment_certificate_id is passed to the
+  # key of the body's config named in brackets, which ContainerAppModule's App
+  # body documents; that one is read by the App body from infra.overrides, as
+  # "Public ingress" below sets out. Each key of config is named for
+  # the resource argument it sets, an argument inside a block by the block's
+  # name and its own joined with an underscore; identity_ids sets the app's
+  # identity block, and registry_password_secret_id and
+  # registry_password_identity the Key Vault reference of the secret the
+  # registry password is read from. resource_group_name is the spelling the
+  # catalog's other terraform Azure Recipes read for the same concept, so an
+  # operator writes it under one name across them. These are the keys
+  # terraform/worker-container-apps reads, under the same names.
+  #
+  # resource_group_name and container_app_environment_id are required and
+  # neither has a default: the resource group and the Container Apps
+  # environment the app runs in are provisioned outside this Release, no
+  # subscription-independent value exists for either, and this Recipe never
+  # chooses an environment, and with it a network, for the operator.
+  # container_app_environment_id is the environment's resource ID,
+  # /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/managedEnvironments/<name>;
+  # the environment decides the network the app's egress leaves through and
+  # where the app's logs go: Container Apps sets a log destination on the
+  # environment, and an app takes none of its own, so this Recipe reads none.
+  #
+  # identity_ids are the resource IDs of user-assigned managed identities that
+  # already exist, which the server's code calls Azure with. A private image is
+  # pulled from registry_server, the registry's host name, either with
+  # registry_identity, a user-assigned identity granted pull on the registry, or
+  # with registry_username and a password Container Apps reads from the Key
+  # Vault secret registry_password_secret_id names, with the user-assigned
+  # identity registry_password_identity names. Each identity named for the
+  # registry is given to the app as well, since Container Apps takes them only
+  # from the app's own identities. A password written as text would be written
+  # into the rendered configuration, so it is taken only by that reference, and
+  # a system-assigned identity, which Azure creates with the app, is not one
+  # this Recipe names. With no registry key set the image is pulled as a public
+  # one.
+  #
+  # Who reaches the server. Unless the component carries a core/public-ingress
+  # attachment, below, the app's ingress is internal, fixed in the body: its
+  # address is reachable only from inside its environment, by the other apps
+  # and jobs there, and it is not published at the environment's inbound
+  # address, whether that is public or the internal load balancer of the
+  # operator's virtual network. An environment-level HTTP route configuration
+  # naming the app as a target is then the one way in from outside, and it is
+  # the operator's. The readiness probe opens a TCP connection to infra.port,
+  # and the ingress sends a replica no traffic until the process accepts one.
+  #
+  # Public ingress. Container Apps publishes an app through the app's own
+  # ingress, so the settings that publish it are the app's, and this Recipe
+  # writes them from a core/public-ingress attachment on the component, found
+  # among its attachments by the Feature's type and bound to
+  # terraform/public-ingress-native, which renders nothing. The local
+  # native_ingress names what it configures; that FeatureRecipe halts on a
+  # host declaring another value or none. ContainerAppArguments checks the
+  # attachment and ContainerAppModule's App body renders it, as each sets out:
+  # with the attachment the ingress is external, so the app is published at
+  # the environment's inbound address, on the internet where the environment
+  # is public and inside the operator's virtual network where it is internal,
+  # and answers there on its own address under the environment's domain. The
+  # attachment's infra.host, where it sets one, is bound to the app as a
+  # custom domain, an azurerm_container_app_custom_domain served with SNI with
+  # the certificate container_app_environment_certificate_id names. Container
+  # Apps serves a custom domain only with a certificate, so that key is
+  # required beside infra.host and refused without it; this Recipe binds a
+  # certificate the operator already added to the app's environment,
+  # /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/managedEnvironments/<environment>/certificates/<name>,
+  # and creates none, a managed certificate included. The key without a
+  # core/public-ingress attachment is refused in the assertions below. Neither
+  # the certificate nor the DNS records Container Apps checks before it binds
+  # a domain, a record pointing the host at the app and a TXT record
+  # asuid.<host> holding the app's domain verification ID, are created. A
+  # second core/public-ingress attachment halts, since the one certificate key
+  # serves one custom domain. The attachment's values.path, other than / or
+  # unset, halts: a custom domain bound to an app routes every path of the
+  # host to it, and a path prefix is routed by an HTTP route configuration of
+  # the environment, which every app routed on that host shares and which is
+  # the operator's. Of its other keys, terraform/public-ingress-native refuses
+  # by name service_name, service_port_name, ingress_class_name and
+  # tls_secret, which name a Kubernetes Service, its port, an ingress class
+  # and a Kubernetes Secret; control_plane_present, the affirmation that an
+  # ingress controller runs in a cluster, is not read.
+  #
+  # Referenced secrets. Each core/referenced-secret attachment on the
+  # component is one more variable of the container, named by the key the
+  # attachment publishes, which Container Apps reads from the Key Vault secret
+  # whose resource ID the attachment publishes, through a secret of the app
+  # named after the variable in lowercase with each underscore a hyphen, so
+  # the value is never written into the configuration or Terraform state.
+  # This Recipe gives the app user-assigned identities alone, and Container
+  # Apps reads the secret with the identity identity_ids names first, which
+  # the operator allows to read it, so identity_ids is required beside such an
+  # attachment. The App body reads the vault's address when Terraform plans,
+  # looking the vault up by its name and resource group with the identity
+  # Terraform runs as, in the subscription Terraform runs against: the
+  # subscription the secret's resource ID names is not read, so a vault in
+  # another subscription fails when Terraform plans, naming the vault it
+  # cannot find. ContainerAppArguments refuses by name
+  # a name that is no Key Vault secret's resource ID, a variable another
+  # source delivers or Container Apps sets itself, and one carried by a
+  # connection.
+  #
+  # The replica count. The app's minimum and maximum replica count are both
+  # infra.replicas, so Container Apps runs exactly that many whatever the
+  # traffic. The azurerm provider takes 1 to 300.
+  #
+  # Files. Each file entry an edge's inject block dictates is mounted at its
+  # path, as ContainerAppModule describes: one secret of the app per file,
+  # file-0, file-1 and so on in path order, and one Secret volume mounted by
+  # sub path at each path, so the file appears alone there and the rest of its
+  # directory stays as the image holds it. That a Secret volume honours a sub
+  # path is unverified against a running environment, which no build reaches.
+  # Container Apps makes no new revision when only a secret changes, so a
+  # changed file reaches the container when its replicas next restart. A file's
+  # content is held in the secret and in Terraform state. No file, no secret.
+  #
+  # Every Component value and infra key is honoured or refused by name, in
+  # ContainerAppArguments#/mappings/AppArguments:
+  #   honoured — infra.image (required), infra.port as the ingress's target
+  #     port and the readiness probe's port, infra.replicas as the replica
+  #     count, infra.compute.cpu and infra.compute.memory as the Consumption
+  #     size that entry chooses, the overrides above, env and file entries, a
+  #     core/public-ingress attachment and its infra.host, and each
+  #     core/referenced-secret attachment, as set out above.
+  #   refused — infra.published_port, a port published on the host with Docker
+  #     Compose, which a container app has no host to publish on; a compute
+  #     quantity that entry cannot read, and a pair larger than the largest
+  #     size; more than 300 replicas; a component name Container Apps does not
+  #     take for an app; an edge or the component's own inject block injecting
+  #     a variable under a name Container Apps sets itself; a file path that is
+  #     not absolute or lies beneath another file's; an edge's arg or
+  #     custom-mechanism entry; an override that is not of the form above; a
+  #     second core/public-ingress attachment, a values.path on it other than
+  #     /, an infra.host that is no host name, and
+  #     container_app_environment_certificate_id missing beside infra.host, set
+  #     without it or without the attachment, or naming a certificate of
+  #     another environment; a core/referenced-secret attachment as set out
+  #     above; and a core/referenced-secret-set attachment, on the component or
+  #     a connection, since Key Vault holds one value in each secret.
+  #
+  # The component packages no upstream product, so this Recipe declares none of
+  # the locals ContainerAppArguments reads: no default image, so the Release
+  # names the one it runs; the port is infra.port; no own value and no socket is
+  # delivered by default, since the Component has none; and no probe path and
+  # no GPU.
+  #
+  # Both libraries are imported at 1.1.0 or later, the versions that read
+  # core/public-ingress and core/referenced-secret: a catalog or registry
+  # holding only an earlier version halts the build naming the library rather
+  # than binding a body that would ignore the attachment.
+
+  # infra.overrides.container_app_environment_certificate_id is read by
+  # ContainerAppArguments and the App body only beside a core/public-ingress
+  # attachment, so it is refused here, where the Release's infra.overrides is
+  # read, when the component carries none. An attachment is found by its
+  # Feature's type, with any version it was authored with set aside.
+  # DELIBERATE NEAR-DUPLICATE of arm/server-container-apps's assertion: a
+  # Recipe's assertions are its own, and no catalog kind holds one for two
+  # Recipes to share, so a change to one is made to the other.
+  assertions:
+    certificate_needs_the_attachment: >-
+      {{- $public := false -}}
+      {{- range $name, $a := default dict (optional . "features" dict) -}}
+      {{- if eq (first (splitList ":" (toString (optional $a "type" "")))) "core/public-ingress" }}{{ $public = true }}{{ end -}}
+      {{- end -}}
+      {{- if and (hasKey (optional .infra "overrides" dict) "container_app_environment_certificate_id") (not $public) -}}
+      {{- fail (printf "infra.overrides.container_app_environment_certificate_id of %q is set, and it names the certificate this Recipe binds to the custom domain a core/public-ingress attachment publishes the app at, but %q carries no core/public-ingress attachment, so nothing would read it: attach core/public-ingress to %q, or remove infra.overrides.container_app_environment_certificate_id from the Release" .metadata.instance_id .metadata.instance_id .metadata.instance_id) -}}
+      {{- end -}}
+
+  artifacts:
+    # The App body: the container app, holding each file as one of its
+    # secrets, and the custom domain a core/public-ingress attachment's
+    # infra.host names.
+    service:
+      $import: ContainerAppModule:1.1.0#/artifacts/App
+    # A configuration applied with terraform/server-container-apps 1.1.0 or
+    # 1.0.0 holds the app at azurerm_container_app.this in this component's
+    # module, the address those versions declare it at; this version declares
+    # it in the service module. The block moves it there, so Terraform keeps
+    # the running app rather than replacing it.
+    moved.tf: |
+      moved {
+        from = azurerm_container_app.this
+        to   = module.service.azurerm_container_app.this
+      }
+
+  # The component publishes nothing across an edge, so nothing is emitted for
+  # one.
+  provides: {}
+
+  valuesMapping:
+    $import: ContainerAppArguments:1.1.0#/mappings/AppArguments
+
+  # Written once, beside the boundary's root configuration rather than in the
+  # module, and shared by every component of the boundary that declares this
+  # file with these bytes: another component bound to this Recipe, or one whose
+  # Recipe configures azurerm the same way under the same name, such as
+  # terraform/redis-azure-managed. The same name with other bytes halts the
+  # build. The azurerm provider refuses to plan without its features block, and
+  # a vendored module carries no provider block of its own, so the module
+  # inherits this configuration; the provider reads its credentials and
+  # subscription from the environment Terraform runs in. Terraform destroys the
+  # module's resources with it, so the file stays while any component declaring
+  # it does: remove the last of them from a Release only after destroying what
+  # their modules created, because with the file gone Terraform refuses to plan,
+  # asking for a provider block with the features argument.
+  boundary:
+    artifacts:
+      provider-azurerm.tf: |
+        provider "azurerm" {
+          features {}
+        }
