@@ -2639,7 +2639,10 @@ validates such a body under the newest release of each major its range admits, 4
 and 5.14.0, and these fixtures prove it: `proofs/terraform-azurerm/container-service/release.yaml`
 selects 5.14.0, and `release-postgres-boundary.yaml`, which holds the bodies beside
 `terraform/postgres-flexible-server` 1.0.0, selects 4.81.0. Every other Azure body keeps
-`~> 5.14`.
+`~> 5.14`, except one that renders beside an azurerm-4-only Azure Verified Module:
+the FeatureRecipe module of `terraform/backup-azure-backup` takes `>= 4.18, < 6`, the
+range the Container Apps bodies use, because the schemas of its resources are
+identical across both majors.
 
 Every Recipe the catalog authors that wraps an Azure Verified Module turns the module's
 telemetry off: `enableTelemetry: false` for a Bicep module (see "A published Bicep
@@ -4450,7 +4453,7 @@ spec, a cloud provider's multi-AZ flag, or a synthesized StatefulSet with a
 PersistentVolumeClaim. Backup is the `core/backup` attachment rather than a value
 on the component: the operator attaches it to the same component in the Release,
 and each target realizes it its own way — a managed Recipe configures the
-service's own automated backups from it, bound to `terraform/backup-native` or
+service's own automated backups from it, bound to `arm/backup-native`, `terraform/backup-native` or
 `cloudformation/backup-native`, and keeps them on with none attached; on
 Kubernetes the backup product the Manifest binds realizes it. Splitting a component
 or recipe family by stateful-ness is an antipattern — it doubles the catalog and
@@ -5668,8 +5671,8 @@ sizes in the Release.
   sidecar, dashboards
 - **backup** — a datastore backed up on a schedule, `core/backup`: a managed
   database service's own automated backup, which the database's own Recipe
-  configures from an attachment bound to `terraform/backup-native` or
-  `cloudformation/backup-native`; an AWS Backup plan and selection run under
+  configures from an attachment bound to `arm/backup-native`,
+  `terraform/backup-native` or `cloudformation/backup-native`; an AWS Backup plan and selection run under
   the IAM role `infra.role_arn` names, beside which an Amazon RDS instance keeps
   its own automated backups unless `infra.keep_automated_backups` is false; or
   the resource a backup product reconciles — a Velero Schedule, a K8up
@@ -5962,6 +5965,121 @@ gateway's realization of the Feature; the convention is here because a
 realization's description answers what its gateway does and this is a property
 of the whole set.
 
+### Features on the cloud targets
+
+On `arm`, `cloudformation` and `terraform`, a FeatureRecipe is either rendered or
+realized by its host.
+
+**A FeatureRecipe renders what its attachment declares and nothing of its host's.**
+`terraform/public-ingress-cloud-run` renders a serverless network endpoint group, a
+backend, a URL map, a managed certificate and a forwarding rule; the ECS
+public-ingress FeatureRecipe renders a target group, a listener rule on the
+operator's listener and a listener certificate; `terraform/backup-azure-backup`
+renders a backup policy and a backup instance in the operator's vault; the
+`shared-config` FeatureRecipes render one parameter or key-value per boundary in the
+operator's store, or in the provider's account or project.
+
+**A setting of the host's own resource is the host's.** The host reads it from the
+attachment where the host's arguments live. For a container host that is the shared
+argument entry its Recipe imports (`ContainerAppArguments`, `CloudRunArguments`,
+`EcsFargateArguments`, `ContainerAppParameters` and the body bundles beside them),
+and for any other host its own mapping. The FeatureRecipe for such an attachment
+renders nothing, as `backup-native`, `manual-trigger` and `public-ingress-native`
+do, and checks a local the host's Recipe declares. It halts, naming the host, when
+the local is absent: an attachment nothing acts on is refused, never bound quietly.
+
+A host announces what it configures through three locals:
+
+- `native_backup` names the backup the host configures from `core/backup`, such as
+  "Amazon RDS automated backups".
+- `native_ingress` names the public ingress the host configures from
+  `core/public-ingress`. Its value is checked, not only its presence: each
+  public-ingress FeatureRecipe checks the value its own host family declares, such
+  as "App Service public access, custom domain and certificate binding" or "Cloud
+  Run ingress and invoker", because presence alone would admit a host of another
+  family.
+- `native_policy` names the policy an Azure API Management host writes, which the
+  policy-element FeatureRecipes on `arm` read in place of rendering a policy of
+  their own.
+
+**Host facts come through host locals.** A FeatureRecipe sees its host Recipe's
+`locals`, never its `infra.overrides`. A fact the FeatureRecipe needs from the host
+is therefore a local named after the catalog's existing name for the concept:
+`db_identifier` (the database's name, on RDS and the Azure flexible servers),
+`resource_group_name`, `project_id` and `region`, and for an ECS host `listener_arn`,
+`vpc_id`, `priority` and `certificate_arn` (`ListenerArn` and its siblings on
+`cloudformation`), each mirrored from the host's own `infra.overrides` so the
+operator writes it once. A pointer to the Feature's own destination is a Feature
+`infra` key instead, as `role_arn` is: `core/backup` carries `vault_id` and
+`core/shared-config` carries `configuration_store_id`. An attachment admits only the
+`infra` keys its Feature declares; another key halts at pull. A FeatureRecipe at
+boundary scope sees no host at all, so `terraform/shared-config-parameter-manager`
+writes into the provider's configured project, as `terraform/shared-config-ssm-parameter`
+writes into the provider's account and region.
+
+**A terraform FeatureRecipe passes a resource its host creates in the same first
+apply by reference.** `terraform/backup-azure-backup` sets
+`server_id = module.<host>.resource_id`, the output every Azure Verified Module
+publishes. A lookup built from the host's plain-text locals is read at plan time,
+before the resource exists, and fails on a first apply.
+
+**Secrets reach a cloud container as the service's own secret reference.** The
+reference is ECS `secrets[].valueFrom` (`<ARN>:<key>::`), Cloud Run
+`value_source.secret_key_ref`, or Container Apps `secret` with `secret_name` on
+`terraform` and `secrets` with `secretRef` on `arm`, read with the app's first
+user-assigned identity. The container variable is named by the `key` the attachment
+publishes, and no secret value is written into a rendered file.
+`cloudformation/parameter-secret` is the exception that states itself: it reads
+`origin` as the name of a deploy-time `NoEcho` parameter, so the value reaches the
+container as its environment value and is readable in the deployed task definition.
+
+#### Features with no realization on the cloud targets
+
+A Feature is absent from a target when no FeatureRecipe realizes it there. Binding
+an attachment of it halts the build with no FeatureRecipe resolved, naming the
+attachment, the Feature and the capability. The reasons, by family:
+
+- **Kubernetes and Compose machinery.** `http-route`, `k8s-dns-resolver`,
+  `prometheus-exporter`, `aws-irsa`, `gcp-workload-identity` and `compose-bridge`
+  mean nothing off Kubernetes or Compose. Workload identity on a cloud container
+  service is the host Recipe's `infra.overrides`.
+- **Secrets carried as text.** `secret-provided` sends its value into the consumer's
+  rendered configuration as text, which is the exposure a cloud target avoids.
+  `generated-secret` and `random-password` are absent on `arm`, which has no secret
+  generator. `secret-value` is absent on `arm`: a value declared sensitive cannot pass
+  the arm inject pipe, and the arm provider refuses a template carrying a withheld
+  literal. `referenced-secret-set` is absent on `arm` and on the azurerm and google
+  providers of `terraform`: a Key Vault or Secret Manager secret holds one value, and
+  the Container Apps and Cloud Run libraries refuse a set by name.
+- **`caller-allowlist`.** It is absent on every cloud target. A caller's identity (a
+  security group, a service account) cannot reach the FeatureRecipe without being
+  written a second time on the attachment, and nothing compares the two copies.
+- **`egress-allowlist`.** It is absent on every cloud target. A security group's
+  egress rules are allow rules, unioned across every group on the task; the
+  operator's own group carries an egress rule the FeatureRecipe did not write, so no
+  realization makes the listed destinations the only ones.
+- **Gateway Features without a counterpart to mirror.** `context-propagation`,
+  `data-masking`, `response-validation` and `target-selection` have no Compose
+  realization to follow. `concurrency-limit`, `fallback-chain`,
+  `prompt-deny-patterns`, `traffic-shadowing` and `upstream-key-pinning` are
+  realized on the self-hosted gateways. `audit-logging`, `period-budget`,
+  `prompt-injection-shield`, `retry-policy` and `semantic-caching` are realized on
+  Azure API Management and the Cloudflare AI Gateway; `cloudformation` has no managed
+  gateway that realizes them.
+
+#### Versions of a FeatureRecipe, a Feature, a Component and a library
+
+**A FeatureRecipe realizing a Feature's minor version implements that exact
+version, never a caret range.** A caret on a final FeatureRecipe binds every later
+minor and ignores the keys a later minor adds. A Release on the earlier version keeps
+the earlier realizations.
+
+**A Feature, Component or shared library version re-pulls, in the same change,
+every proof lock that resolves it.** A Release that names the type bare, or a bare
+library import, resolves the highest version, so its lock moves with the new one.
+"Choosing a new version" gives the numbering of a library version and how a host
+adopts it.
+
 ## 8. OCI Registry
 
 The canonical registry is `hub.aggrega.ai`. OCI URIs mirror the filesystem:
@@ -6137,6 +6255,12 @@ parameters, the same resources at the same addresses or logical IDs, and a
 in the release notes that the linter reads it as major and why. The ECS,
 Container Apps and Cloud Run compute Recipes that import the shared
 container-service libraries are numbered this way.
+
+The same holds for a library version that keeps its predecessor's entries and
+output and acts only on an attachment it newly reads: it takes a minor version, and
+the release notes say that the linter reads it as major and why. A host adopting it
+imports at the floor, `<Library>:1.1.0#/…`: a bare import binds silently to the
+older library wherever a catalog holds only that one.
 
 A Plugin entity takes no part in this choice: its version is the compiler build
 that produced it (see "Registry repository segments" below).
