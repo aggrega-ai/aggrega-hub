@@ -1,0 +1,242 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: server-container-apps
+  version: 1.2.0
+  # The licence of the vendored module, the Azure Verified Modules programme's
+  # container app module: the third-party template this Recipe pins and wraps in
+  # the output. The container app it creates is a service the reader contracts
+  # for directly with Microsoft, under Azure's terms.
+  license: MIT
+  description: >
+    The generic long-running server primitive as one Azure Container Apps app
+    running the Release's image on infra.port, deployed from an Azure Resource
+    Manager template through Microsoft's Azure Verified Modules module
+    avm/res/app/container-app at 0.23.1, MIT, fetched from mcr.microsoft.com
+    and pinned by digest in entity.lock; ContainerAppParameters binds its
+    parameters. Reach for it where the Release deploys an Azure Resource
+    Manager template, and for terraform/server-container-apps where it deploys
+    Terraform.
+
+    Its ingress is internal: only the other apps and jobs in its environment
+    reach it, unless core/public-ingress is attached, bound to
+    arm/public-ingress-native: the ingress is then external, and infra.host is
+    bound as a custom domain served with the environment certificate
+    infra.overrides.container_app_environment_certificate_id names. The
+    environment is the operator's, required under infra.overrides;
+    user-assigned identities and a private registry are optional. The
+    template holds one nested deployment, which creates only the app, with
+    the module's telemetry turned off.
+
+    Each env entry an inject block dictates becomes a container variable; a
+    name Container Apps sets itself, and file, arg and other entries, halt by
+    name. A value declared sensitive halts when an inject block delivers it:
+    name it under infra.overrides.secrets, or attach core/referenced-secret
+    with infra.overrides.identity_ids set, and the variable reads the Key
+    Vault secret by secretRef. The app runs exactly
+    infra.replicas replicas at the smallest Consumption size meeting
+    infra.compute. The nested deployment keeps its name, so a redeploy updates
+    the app.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: arm
+  implements: core/compute/server:1.1.0
+
+  # The module's compiled template, as the Azure Verified Modules programme
+  # publishes it to its registry at version 0.23.1, the module Bicep names
+  # br/public:avm/res/app/container-app:0.23.1. `aggrega pin` records the
+  # digests of its manifest and of its template layer in entity.lock, and every
+  # build reads exactly those bytes. The provider reads the template, main.json,
+  # and wraps it as one nested deployment. It is the template the module's git
+  # tag avm/res/app/container-app/0.23.1 commits, compiled by a later Bicep: the
+  # two differ only in the compiler version and hash in their metadata and in
+  # the name of the module's telemetry resource, which no template this Recipe
+  # writes deploys.
+  source:
+    kind: bicep-module-oci
+    url: oci://mcr.microsoft.com/bicep/avm/res/app/container-app
+    version: 0.23.1
+
+  # This Recipe reads from infra.overrides:
+  #   container_app_environment_id - string (environmentResourceId; location), required
+  #   identity_ids                 - []string (managedIdentities.userAssignedResourceIds)
+  #   registry_server              - string (registries[0].server)
+  #   registry_identity            - string (registries[0].identity)
+  #   registry_username            - string (registries[0].username)
+  #   registry_password_secret_id  - string (a secrets entry's keyVaultUrl)
+  #   registry_password_identity   - string (that secrets entry's identity)
+  #   secrets                      - map[string]{origin: string, identity: string} (secrets; containers[0].env)
+  #   container_app_environment_certificate_id
+  #                                - string (the certificateId of the
+  #                                  customDomains entry), read only beside a
+  #                                  core/public-ingress attachment that sets
+  #                                  infra.host
+  #   registry_password            - refused: the password is read from Key Vault
+  #   enable_telemetry             - refused while true: telemetry is always off
+  # resource_group_name is not read: the app is created in the resource group
+  # the template is deployed to.
+  #
+  # Each key but secrets is the one terraform/server-container-apps reads for
+  # the same concept, under the same spelling, so an operator writes one set of
+  # overrides across both; the module parameter each sets is given in brackets.
+  # secrets is named after the module's own secrets parameter. These are the
+  # keys arm/worker-container-apps reads, under the same names, and
+  # ContainerAppParameters#/mappings/AppParameters sets out how each is read:
+  # the environment by its resource ID, which also gives the app its region;
+  # the identities, registry and Key Vault secrets by reference, so no
+  # identity is created and no credential's value is written into the
+  # template.
+  #
+  # Who reaches the server. Unless the component carries a core/public-ingress
+  # attachment, below, the app's ingress is internal: its address is
+  # reachable only from inside its environment, by the other apps and jobs
+  # there, and it is not published at the environment's inbound address. An
+  # environment-level HTTP route configuration naming the app as a target is
+  # then the one way in from outside, and it is the operator's. The readiness
+  # probe opens a TCP connection to infra.port, and the ingress sends a
+  # replica no traffic until the process accepts one; no liveness probe is
+  # declared, because a start-up time cannot be known for an image this
+  # Recipe does not name.
+  #
+  # Public ingress. Container Apps publishes an app through the app's own
+  # ingress, so the parameters that publish it are the app's, and this Recipe
+  # binds them from a core/public-ingress attachment on the component, found
+  # among its attachments by the Feature's type and bound to
+  # arm/public-ingress-native, which renders nothing. The local
+  # native_ingress names what it configures; that FeatureRecipe halts on a
+  # host declaring none. ContainerAppParameters reads the attachment, as it
+  # sets out: with the attachment ingressExternal is true, so the app is
+  # published at the environment's inbound address, on the internet where the
+  # environment is public and inside the operator's virtual network where it
+  # is internal, and answers there on its own address under the environment's
+  # domain. The attachment's infra.host, where it sets one, is bound to the
+  # app as a custom domain, an entry of the module's customDomains parameter
+  # with its bindingType SniEnabled, whose certificateId is
+  # container_app_environment_certificate_id. Container Apps serves a custom
+  # domain only with a certificate, so that key is required beside infra.host
+  # and refused without it; this Recipe binds a certificate the operator
+  # already added to the app's environment,
+  # /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/managedEnvironments/<environment>/certificates/<name>,
+  # and creates none, a managed certificate included. The key without a
+  # core/public-ingress attachment is refused in the assertions below. Neither
+  # the certificate nor the DNS records Container Apps checks before it binds
+  # a domain, a record pointing the host at the app and a TXT record
+  # asuid.<host> holding the app's domain verification ID, are created. A
+  # second core/public-ingress attachment halts, since the one certificate key
+  # serves one custom domain. The attachment's values.path, other than / or
+  # unset, halts: a custom domain bound to an app routes every path of the
+  # host to it, and a path prefix is routed by an HTTP route configuration of
+  # the environment, which every app routed on that host shares and which is
+  # the operator's. Of its other keys, arm/public-ingress-native refuses by
+  # name service_name, service_port_name, ingress_class_name and tls_secret,
+  # which name a Kubernetes Service, its port, an ingress class and a
+  # Kubernetes Secret; control_plane_present, the affirmation that an ingress
+  # controller runs in a cluster, is not read.
+  #
+  # Referenced secrets. Each core/referenced-secret attachment on the
+  # component, bound to arm/key-vault-secret, is one more variable of the
+  # container, named by the key the attachment publishes, which reads by
+  # secretRef a secret of the app named after the variable in lowercase with
+  # each underscore a hyphen, holding a Key Vault reference to the secret
+  # whose resource ID the attachment publishes, written as an entry of
+  # infra.overrides.secrets is. This Recipe gives the app user-assigned
+  # identities alone, and Container Apps reads the secret with the identity
+  # identity_ids names first, which the operator allows to read it, so
+  # identity_ids is required beside such an attachment.
+  # ContainerAppParameters refuses by name what it sets out, among it a
+  # variable another source delivers or infra.overrides.secrets names, and an
+  # attachment carried by a connection. A core/secret-value attachment
+  # delivers its value on the inject pipe like an inject block does, so a
+  # value its Feature declares sensitive halts as set out above.
+  #
+  # The published arm/server-container-apps 1.1.0, arm/worker-container-apps
+  # 1.1.0 and arm/task-container-apps 1.0.0 import ContainerAppParameters by
+  # its bare name, so they read these attachments too from a Release's next
+  # pull: a core/referenced-secret bound to arm/key-vault-secret then reaches
+  # the container from Key Vault, and halts while identity_ids is unset.
+  #
+  # The nested deployment's symbolic name and its name are folded from the
+  # instance id, and the app is named after the component, as in version
+  # 1.0.0, which sources the same module version from the module's git
+  # repository; for the same Release both versions bind the same parameters
+  # to the same values. The nested deployment therefore keeps its name, so a
+  # redeploy updates the app.
+  #
+  # Every Component value and infra key is honoured or refused by name, in
+  # ContainerAppParameters#/mappings/AppParameters:
+  #   honoured — infra.image (required), infra.port as the ingress's target
+  #     port and the readiness probe's port, infra.replicas as the replica
+  #     count, infra.compute.cpu and infra.compute.memory as the Consumption
+  #     size that entry chooses, the overrides above, env entries, a
+  #     core/public-ingress attachment and its infra.host, and each
+  #     core/referenced-secret attachment, as set out above.
+  #   refused — infra.published_port, a port published on the host with Docker
+  #     Compose, which a container app has no host to publish on; a compute
+  #     quantity that entry cannot read, and a pair larger than the largest
+  #     size; more than 1,000 replicas; a component name Container Apps does
+  #     not take for an app; a variable under a name Container Apps sets
+  #     itself, or one both delivered and named in secrets; a value declared
+  #     sensitive that an inject block, the component's own or a connection's,
+  #     delivers into a variable (a connection whose target publishes such a
+  #     value that nothing delivers builds); a file, arg or custom-mechanism
+  #     entry; an override that is not of the form above; a second
+  #     core/public-ingress attachment, a values.path on it other than /, an
+  #     infra.host that is no host name, and
+  #     container_app_environment_certificate_id missing beside infra.host, set
+  #     without it or without the attachment, or naming a certificate of
+  #     another environment; a core/referenced-secret attachment as set out
+  #     above; and a core/referenced-secret-set attachment, on the component or
+  #     a connection, since Key Vault holds one value in each secret.
+  #   not read — values.display_name and values.description, documentation
+  #     knobs no Azure setting takes.
+  #
+  # The component packages no upstream product, so this Recipe declares none of
+  # the locals ContainerAppParameters reads: no default image, so the Release
+  # names the one it runs; the port is infra.port; no own value and no socket is
+  # delivered by default, since the Component has none; and no probe path and
+  # no GPU.
+  #
+  # The library is imported at 1.1.0 or later, the version that reads
+  # core/public-ingress and core/referenced-secret: a catalog or registry
+  # holding only an earlier version halts the build naming the library rather
+  # than binding parameters that would ignore the attachment.
+
+  # What a FeatureRecipe attached to the server reads beneath its own locals.
+  # ContainerAppParameters reads none of these.
+  locals:
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # app's external ingress, the custom domain the attachment's infra.host
+    # names and the certificate bound to it, bound by ContainerAppParameters.
+    # The FeatureRecipe binding such an attachment halts on a host declaring
+    # none.
+    native_ingress: Container Apps external ingress, custom domain and certificate binding
+
+  # infra.overrides.container_app_environment_certificate_id is read by
+  # ContainerAppParameters only beside a core/public-ingress attachment, so it
+  # is refused here, where the Release's infra.overrides is read, when the
+  # component carries none. An attachment is found by its Feature's type, with
+  # any version it was authored with set aside.
+  # DELIBERATE NEAR-DUPLICATE of terraform/server-container-apps's assertion:
+  # a Recipe's assertions are its own, and no catalog kind holds one for two
+  # Recipes to share, so a change to one is made to the other.
+  assertions:
+    certificate_needs_the_attachment: >-
+      {{- $public := false -}}
+      {{- range $name, $a := default dict (optional . "features" dict) -}}
+      {{- if eq (first (splitList ":" (toString (optional $a "type" "")))) "core/public-ingress" }}{{ $public = true }}{{ end -}}
+      {{- end -}}
+      {{- if and (hasKey (optional .infra "overrides" dict) "container_app_environment_certificate_id") (not $public) -}}
+      {{- fail (printf "infra.overrides.container_app_environment_certificate_id of %q is set, and it names the certificate this Recipe binds to the custom domain a core/public-ingress attachment publishes the app at, but %q carries no core/public-ingress attachment, so nothing would read it: attach core/public-ingress to %q, or remove infra.overrides.container_app_environment_certificate_id from the Release" .metadata.instance_id .metadata.instance_id .metadata.instance_id) -}}
+      {{- end -}}
+
+  # The component publishes nothing across an edge, so nothing is emitted for
+  # one.
+  provides: {}
+
+  valuesMapping:
+    $import: ContainerAppParameters:1.1.0#/mappings/AppParameters
