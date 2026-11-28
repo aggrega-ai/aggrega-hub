@@ -5984,11 +5984,19 @@ attachment where the host's arguments live. For a container host that is the sha
 argument entry its Recipe imports (`ContainerAppArguments`, `CloudRunArguments`,
 `EcsFargateArguments`, `ContainerAppParameters` and the body bundles beside them),
 and for any other host its own mapping. The FeatureRecipe for such an attachment
-renders nothing, as `backup-native`, `manual-trigger` and `public-ingress-native`
-do, and checks a local the host's Recipe declares. It halts, naming the host, when
-the local is absent: an attachment nothing acts on is refused, never bound quietly.
+renders nothing, as `backup-native`, `manual-trigger`, `public-ingress-native` and the
+secret FeatureRecipes that reference an existing secret do. Where the host announces
+what it configures in a local, the FeatureRecipe checks that local and halts, naming
+the host, when it is absent, so the attachment is refused rather than bound quietly:
+the `backup-native` FeatureRecipes check `native_backup`, the public-ingress ones
+`native_ingress`, and the `arm` policy-element ones `native_policy`. The secret
+FeatureRecipes and `manual-trigger` check no host local, since no host declares one
+naming that it reads them. Bound on a host whose Recipe imports none of the container
+libraries, such as a function, a referenced secret reaches nothing and the build does
+not halt, as each secret FeatureRecipe's description states: a Recipe reading none of
+those libraries receives nothing.
 
-A host announces what it configures through three locals:
+A host announces what it configures through these locals:
 
 - `native_backup` names the backup the host configures from `core/backup`, such as
   "Amazon RDS automated backups".
@@ -5999,7 +6007,8 @@ A host announces what it configures through three locals:
   - `App Service public access, custom domain and certificate binding` (App
     Service) and `Container Apps external ingress, custom domain and certificate
     binding` (Container Apps) are the two values `terraform/public-ingress-native`
-    accepts. On `arm` only those two hosts declare the local, and
+    accepts from 1.0.1; 1.0.0 checks only that the local is present. On `arm` only
+    those two hosts declare the local, and
     `arm/public-ingress-native` binds on its presence.
   - `Cloud Run ingress and invoker` is the value `terraform/public-ingress-cloud-run`
     accepts.
@@ -6061,18 +6070,20 @@ attachment, the Feature and the capability. The reasons, by family:
 - **`caller-allowlist`.** It is absent on every cloud target. A caller's identity (a
   security group, a service account) cannot reach the FeatureRecipe without being
   written a second time on the attachment, and nothing compares the two copies.
-- **`egress-allowlist`.** It is absent on every cloud target. A security group's
-  egress rules are allow rules, unioned across every group on the task; the
-  operator's own group carries an egress rule the FeatureRecipe did not write, so no
-  realization makes the listed destinations the only ones.
+- **`egress-allowlist`.** It is absent on `cloudformation` and on the AWS provider of
+  `terraform`: a security group's egress rules are allow rules, unioned across every
+  group on the task; the operator's own group carries an egress rule the
+  FeatureRecipe did not write, so no realization makes the listed destinations the
+  only ones. On `arm` and on the azurerm and google providers of `terraform` the
+  catalog holds no realization of it.
 - **Gateway Features without a counterpart to mirror.** `context-propagation`,
   `data-masking`, `response-validation` and `target-selection` have no Compose
   realization to follow. `concurrency-limit`, `fallback-chain`,
   `prompt-deny-patterns`, `traffic-shadowing` and `upstream-key-pinning` are
   realized on the self-hosted gateways. `audit-logging`, `period-budget`,
   `prompt-injection-shield`, `retry-policy` and `semantic-caching` are realized on
-  Azure API Management and the Cloudflare AI Gateway; `cloudformation` has no managed
-  gateway that realizes them.
+  Azure API Management, and `period-budget` and `retry-policy` also on the Cloudflare
+  AI Gateway; `cloudformation` has no managed gateway that realizes them.
 
 #### Versions of a FeatureRecipe, a Feature, a Component and a library
 
