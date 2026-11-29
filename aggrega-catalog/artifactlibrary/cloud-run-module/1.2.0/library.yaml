@@ -38,28 +38,27 @@ metadata:
     artifact_files or artifact_env.
 spec:
   artifacts:
-    # The bundles. Each is one file, main.tf, which lands in the
-    # importing component's module directory as service/main.tf, the child
-    # module the fixed pass-through calls with its config input and hands back
-    # as its service output; a Recipe therefore reads an output below as
-    # module.<instance>.service.<output>. The files are HCL in which template
-    # actions run: in the Service body, one reads whether the importing
-    # component's Component declares infra.min_replicas, and conditionals on
-    # that reading choose how the service scales. A Component declaring it, as
-    # core/compute/function does, gets a service Cloud Run scales
-    # automatically between a floor and a ceiling, and any other a service
-    # running a fixed instance count. That declaration is the Component's, the
-    # same for every component of it, so every component of one Component
-    # carrying the same attachments gets the same bytes, and everything else
-    # that differs between components arrives in config, which the
-    # CloudRunArguments
-    # entry of the same name renders and checks, reading the same declaration
-    # to choose the instance counts it renders. In every body, other template
-    # actions read the component's attachments, as "Attachments" below sets
-    # out, and whether the importing Recipe declares a route, as "The routes"
-    # below sets out, the same for every component of that Recipe. The bodies
-    # keep to the Terraform 1.5 language, as every Google body in this catalog
-    # does.
+    # The bundles. Each is one file, main.tf, which lands in the importing
+    # component's module directory as service/main.tf, the child module the
+    # fixed pass-through calls with its config input and hands back as its
+    # service output; a Recipe therefore reads an output below as
+    # module.<instance>.service.<output>. The files are HCL in which
+    # template actions run: in the Service body, one reads whether the
+    # importing component's Component declares infra.min_replicas, and
+    # conditionals on that reading choose how the service scales. A
+    # Component declaring it, as core/compute/function does, gets a service
+    # Cloud Run scales automatically between a floor and a ceiling, and any
+    # other a service running a fixed instance count. That declaration is
+    # the Component's, the same for every component of it, so every
+    # component of one Component carrying the same attachments gets the same
+    # bytes, and everything else that differs between components arrives in
+    # config, which the CloudRunArguments entry of the same name renders and
+    # checks, reading the same declaration to choose the instance counts it
+    # renders. In every body, other template actions read the component's
+    # attachments, as "Attachments" below sets out, and whether the
+    # importing Recipe declares a route, as "The routes" below sets out, the
+    # same for every component of that Recipe. The bodies keep to the
+    # Terraform 1.5 language, as every Google body in this catalog does.
     #
     # Attachments. The lines at the top of each body read the component's own
     # attachments, each found by its Feature's type with any version set
@@ -243,31 +242,12 @@ spec:
             }))
           })
         }
-        {{- if $routes }}
-
-        # The files and variables the Recipe renders as its own artifacts, beside this
-        # body in the component's module directory, one level up: each is read with
-        # templatefile, so a reference to uses, each connection's published keys by its
-        # alias, is resolved, and its leading lines opening with # are dropped, which
-        # carry the build provenance the terraform provider writes atop an artifact.
-        # contents holds each file by the path it is mounted at, those config carries
-        # and those artifact_files names together; artifact_env holds each variable it
-        # names, its final newline dropped as well.
-        locals {
-          contents = merge(var.config.files, {
-            for p, a in var.config.artifact_files : p => replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", "")
-          })
-          artifact_env = {
-            for n, a in var.config.artifact_env : n => trimsuffix(replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", ""), "\n")
-          }
-        }
-        {{- end }}
 
         # Each file by its path: the secret holding it, the volume mounting it, the
         # directory the volume is mounted at and the file's name there.
         locals {
           files = {
-            for path in keys({{ if $routes }}local.contents{{ else }}var.config.files{{ end }}) : path => {
+            for path in keys(var.config.files) : path => {
               secret_id = "${var.config.name}-file-${substr(sha256(path), 0, 16)}"
               volume    = "file-${substr(sha256(path), 0, 16)}"
               directory = dirname(path)
@@ -289,12 +269,59 @@ spec:
         resource "google_secret_manager_secret_version" "file" {
           for_each    = local.files
           secret      = google_secret_manager_secret.file[each.key].id
-          secret_data = {{ if $routes }}local.contents{{ else }}var.config.files{{ end }}[each.key]
+          secret_data = var.config.files[each.key]
 
           lifecycle {
             create_before_destroy = true
           }
         }
+        {{- if $routes }}
+
+        # The files and variables the Recipe renders as its own artifacts, beside this body in the
+        # component's module directory, one level up. Each is read with templatefile,
+        # so a reference to uses, each connection's published keys by its alias, is
+        # resolved, and its leading lines opening with # are dropped, which carry the
+        # build provenance the terraform provider writes atop an artifact.
+        locals {
+          # Each file artifact_files names, by the path it is mounted at: its text, and
+          # its secret, volume, directory and name there, as a file config carries has.
+          artifact_files = {
+            for p, a in var.config.artifact_files : p => {
+              content   = replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", "")
+              secret_id = "${var.config.name}-file-${substr(sha256(p), 0, 16)}"
+              volume    = "file-${substr(sha256(p), 0, 16)}"
+              directory = dirname(p)
+              filename  = basename(p)
+            }
+          }
+
+          # Each variable artifact_env names, holding its artifact's text, its final
+          # newline dropped as well.
+          artifact_env = {
+            for n, a in var.config.artifact_env : n => trimsuffix(replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", ""), "\n")
+          }
+        }
+
+        resource "google_secret_manager_secret" "artifact_file" {
+          for_each  = local.artifact_files
+          project   = var.config.project_id
+          secret_id = each.value.secret_id
+
+          replication {
+            auto {}
+          }
+        }
+
+        resource "google_secret_manager_secret_version" "artifact_file" {
+          for_each    = local.artifact_files
+          secret      = google_secret_manager_secret.artifact_file[each.key].id
+          secret_data = each.value.content
+
+          lifecycle {
+            create_before_destroy = true
+          }
+        }
+        {{- end }}
 
         # One Cloud Run service running the container, in a project, region and VPC
         # network that already exist, under a service account that already exists.
@@ -402,12 +429,22 @@ spec:
               }
 
               dynamic "env" {
-                for_each = {{ if $routes }}merge(var.config.environment, local.artifact_env){{ else }}var.config.environment{{ end }}
+                for_each = var.config.environment
                 content {
                   name  = env.key
                   value = env.value
                 }
               }
+        {{- if $routes }}
+
+              dynamic "env" {
+                for_each = local.artifact_env
+                content {
+                  name  = env.key
+                  value = env.value
+                }
+              }
+        {{- end }}
         {{- range $var, $ref := $secrets }}
 
               env {
@@ -428,6 +465,16 @@ spec:
                   mount_path = volume_mounts.value.directory
                 }
               }
+        {{- if $routes }}
+
+              dynamic "volume_mounts" {
+                for_each = local.artifact_files
+                content {
+                  name       = volume_mounts.value.volume
+                  mount_path = volume_mounts.value.directory
+                }
+              }
+        {{- end }}
 
               dynamic "startup_probe" {
                 for_each = var.config.probe_path == null ? [] : [var.config.probe_path]
@@ -461,6 +508,22 @@ spec:
                 }
               }
             }
+        {{- if $routes }}
+
+            dynamic "volumes" {
+              for_each = local.artifact_files
+              content {
+                name = volumes.value.volume
+                secret {
+                  secret = google_secret_manager_secret.artifact_file[volumes.key].secret_id
+                  items {
+                    path    = volumes.value.filename
+                    version = google_secret_manager_secret_version.artifact_file[volumes.key].version
+                  }
+                }
+              }
+            }
+        {{- end }}
           }
         }
         {{- if $public }}
@@ -552,31 +615,12 @@ spec:
             }))
           })
         }
-        {{- if $routes }}
-
-        # The files and variables the Recipe renders as its own artifacts, beside this
-        # body in the component's module directory, one level up: each is read with
-        # templatefile, so a reference to uses, each connection's published keys by its
-        # alias, is resolved, and its leading lines opening with # are dropped, which
-        # carry the build provenance the terraform provider writes atop an artifact.
-        # contents holds each file by the path it is mounted at, those config carries
-        # and those artifact_files names together; artifact_env holds each variable it
-        # names, its final newline dropped as well.
-        locals {
-          contents = merge(var.config.files, {
-            for p, a in var.config.artifact_files : p => replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", "")
-          })
-          artifact_env = {
-            for n, a in var.config.artifact_env : n => trimsuffix(replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", ""), "\n")
-          }
-        }
-        {{- end }}
 
         # Each file by its path: the secret holding it, the volume mounting it, the
         # directory the volume is mounted at and the file's name there.
         locals {
           files = {
-            for path in keys({{ if $routes }}local.contents{{ else }}var.config.files{{ end }}) : path => {
+            for path in keys(var.config.files) : path => {
               secret_id = "${var.config.name}-file-${substr(sha256(path), 0, 16)}"
               volume    = "file-${substr(sha256(path), 0, 16)}"
               directory = dirname(path)
@@ -598,12 +642,59 @@ spec:
         resource "google_secret_manager_secret_version" "file" {
           for_each    = local.files
           secret      = google_secret_manager_secret.file[each.key].id
-          secret_data = {{ if $routes }}local.contents{{ else }}var.config.files{{ end }}[each.key]
+          secret_data = var.config.files[each.key]
 
           lifecycle {
             create_before_destroy = true
           }
         }
+        {{- if $routes }}
+
+        # The files and variables the Recipe renders as its own artifacts, beside this body in the
+        # component's module directory, one level up. Each is read with templatefile,
+        # so a reference to uses, each connection's published keys by its alias, is
+        # resolved, and its leading lines opening with # are dropped, which carry the
+        # build provenance the terraform provider writes atop an artifact.
+        locals {
+          # Each file artifact_files names, by the path it is mounted at: its text, and
+          # its secret, volume, directory and name there, as a file config carries has.
+          artifact_files = {
+            for p, a in var.config.artifact_files : p => {
+              content   = replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", "")
+              secret_id = "${var.config.name}-file-${substr(sha256(p), 0, 16)}"
+              volume    = "file-${substr(sha256(p), 0, 16)}"
+              directory = dirname(p)
+              filename  = basename(p)
+            }
+          }
+
+          # Each variable artifact_env names, holding its artifact's text, its final
+          # newline dropped as well.
+          artifact_env = {
+            for n, a in var.config.artifact_env : n => trimsuffix(replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", ""), "\n")
+          }
+        }
+
+        resource "google_secret_manager_secret" "artifact_file" {
+          for_each  = local.artifact_files
+          project   = var.config.project_id
+          secret_id = each.value.secret_id
+
+          replication {
+            auto {}
+          }
+        }
+
+        resource "google_secret_manager_secret_version" "artifact_file" {
+          for_each    = local.artifact_files
+          secret      = google_secret_manager_secret.artifact_file[each.key].id
+          secret_data = each.value.content
+
+          lifecycle {
+            create_before_destroy = true
+          }
+        }
+        {{- end }}
 
         # One Cloud Run worker pool running the container, in a project, region and VPC
         # network that already exist, under a service account that already exists. A
@@ -668,12 +759,22 @@ spec:
               }
 
               dynamic "env" {
-                for_each = {{ if $routes }}merge(var.config.environment, local.artifact_env){{ else }}var.config.environment{{ end }}
+                for_each = var.config.environment
                 content {
                   name  = env.key
                   value = env.value
                 }
               }
+        {{- if $routes }}
+
+              dynamic "env" {
+                for_each = local.artifact_env
+                content {
+                  name  = env.key
+                  value = env.value
+                }
+              }
+        {{- end }}
         {{- range $var, $ref := $secrets }}
 
               env {
@@ -694,6 +795,16 @@ spec:
                   mount_path = volume_mounts.value.directory
                 }
               }
+        {{- if $routes }}
+
+              dynamic "volume_mounts" {
+                for_each = local.artifact_files
+                content {
+                  name       = volume_mounts.value.volume
+                  mount_path = volume_mounts.value.directory
+                }
+              }
+        {{- end }}
 
               dynamic "startup_probe" {
                 for_each = var.config.probe_path == null ? [] : [var.config.probe_path]
@@ -729,6 +840,22 @@ spec:
                 }
               }
             }
+        {{- if $routes }}
+
+            dynamic "volumes" {
+              for_each = local.artifact_files
+              content {
+                name = volumes.value.volume
+                secret {
+                  secret = google_secret_manager_secret.artifact_file[volumes.key].secret_id
+                  items {
+                    path    = volumes.value.filename
+                    version = google_secret_manager_secret_version.artifact_file[volumes.key].version
+                  }
+                }
+              }
+            }
+        {{- end }}
           }
         }
 
@@ -810,31 +937,12 @@ spec:
             timeout   = optional(string)
           })
         }
-        {{- if $routes }}
-
-        # The files and variables the Recipe renders as its own artifacts, beside this
-        # body in the component's module directory, one level up: each is read with
-        # templatefile, so a reference to uses, each connection's published keys by its
-        # alias, is resolved, and its leading lines opening with # are dropped, which
-        # carry the build provenance the terraform provider writes atop an artifact.
-        # contents holds each file by the path it is mounted at, those config carries
-        # and those artifact_files names together; artifact_env holds each variable it
-        # names, its final newline dropped as well.
-        locals {
-          contents = merge(var.config.files, {
-            for p, a in var.config.artifact_files : p => replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", "")
-          })
-          artifact_env = {
-            for n, a in var.config.artifact_env : n => trimsuffix(replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", ""), "\n")
-          }
-        }
-        {{- end }}
 
         # Each file by its path: the secret holding it, the volume mounting it, the
         # directory the volume is mounted at and the file's name there.
         locals {
           files = {
-            for path in keys({{ if $routes }}local.contents{{ else }}var.config.files{{ end }}) : path => {
+            for path in keys(var.config.files) : path => {
               secret_id = "${var.config.name}-file-${substr(sha256(path), 0, 16)}"
               volume    = "file-${substr(sha256(path), 0, 16)}"
               directory = dirname(path)
@@ -856,12 +964,59 @@ spec:
         resource "google_secret_manager_secret_version" "file" {
           for_each    = local.files
           secret      = google_secret_manager_secret.file[each.key].id
-          secret_data = {{ if $routes }}local.contents{{ else }}var.config.files{{ end }}[each.key]
+          secret_data = var.config.files[each.key]
 
           lifecycle {
             create_before_destroy = true
           }
         }
+        {{- if $routes }}
+
+        # The files and variables the Recipe renders as its own artifacts, beside this body in the
+        # component's module directory, one level up. Each is read with templatefile,
+        # so a reference to uses, each connection's published keys by its alias, is
+        # resolved, and its leading lines opening with # are dropped, which carry the
+        # build provenance the terraform provider writes atop an artifact.
+        locals {
+          # Each file artifact_files names, by the path it is mounted at: its text, and
+          # its secret, volume, directory and name there, as a file config carries has.
+          artifact_files = {
+            for p, a in var.config.artifact_files : p => {
+              content   = replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", "")
+              secret_id = "${var.config.name}-file-${substr(sha256(p), 0, 16)}"
+              volume    = "file-${substr(sha256(p), 0, 16)}"
+              directory = dirname(p)
+              filename  = basename(p)
+            }
+          }
+
+          # Each variable artifact_env names, holding its artifact's text, its final
+          # newline dropped as well.
+          artifact_env = {
+            for n, a in var.config.artifact_env : n => trimsuffix(replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", ""), "\n")
+          }
+        }
+
+        resource "google_secret_manager_secret" "artifact_file" {
+          for_each  = local.artifact_files
+          project   = var.config.project_id
+          secret_id = each.value.secret_id
+
+          replication {
+            auto {}
+          }
+        }
+
+        resource "google_secret_manager_secret_version" "artifact_file" {
+          for_each    = local.artifact_files
+          secret      = google_secret_manager_secret.artifact_file[each.key].id
+          secret_data = each.value.content
+
+          lifecycle {
+            create_before_destroy = true
+          }
+        }
+        {{- end }}
 
         # One Cloud Run job running the container to completion, in a project, region and
         # VPC network that already exist, under a service account that already exists.
@@ -924,12 +1079,22 @@ spec:
                 }
 
                 dynamic "env" {
-                  for_each = {{ if $routes }}merge(var.config.environment, local.artifact_env){{ else }}var.config.environment{{ end }}
+                  for_each = var.config.environment
                   content {
                     name  = env.key
                     value = env.value
                   }
                 }
+        {{- if $routes }}
+
+                dynamic "env" {
+                  for_each = local.artifact_env
+                  content {
+                    name  = env.key
+                    value = env.value
+                  }
+                }
+        {{- end }}
         {{- range $var, $ref := $secrets }}
 
                 env {
@@ -950,6 +1115,16 @@ spec:
                     mount_path = volume_mounts.value.directory
                   }
                 }
+        {{- if $routes }}
+
+                dynamic "volume_mounts" {
+                  for_each = local.artifact_files
+                  content {
+                    name       = volume_mounts.value.volume
+                    mount_path = volume_mounts.value.directory
+                  }
+                }
+        {{- end }}
 
                 dynamic "startup_probe" {
                   for_each = var.config.probe_path == null ? [] : [var.config.probe_path]
@@ -975,6 +1150,22 @@ spec:
                   }
                 }
               }
+        {{- if $routes }}
+
+              dynamic "volumes" {
+                for_each = local.artifact_files
+                content {
+                  name = volumes.value.volume
+                  secret {
+                    secret = google_secret_manager_secret.artifact_file[volumes.key].secret_id
+                    items {
+                      path    = volumes.value.filename
+                      version = google_secret_manager_secret_version.artifact_file[volumes.key].version
+                    }
+                  }
+                }
+              }
+        {{- end }}
             }
           }
         }
