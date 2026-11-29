@@ -2773,6 +2773,18 @@ outputs its body declares through `module.<instance>.service.<field>`, a read
 `tofu validate` accepts whatever the field. `--help` states what each rule reads
 and refuses.
 
+**The routes.** `tofu validate` reads no file a module variable names, so over each
+boundary a build renders, the gate holds each artifact a module block's `config`
+names in `artifact_files` or `artifact_env` to two things: it is a file of the
+module's own directory, `modules/<instance>/`, and the cached OpenTofu reads it with
+`templatefile` against the `uses` that `config` carries, each value as `config`
+writes it or a placeholder where it holds a reference, which resolves only when a
+configuration is planned. An artifact the directory does not hold, and one OpenTofu
+cannot read so, such as one holding a literal `${` left unescaped or reading a key
+the connection does not publish, is a finding with an id of its own, `route|…`,
+attributed to the Recipe that renders the module, and held to the known findings as
+every other finding is (THE ROUTES in `--help`).
+
 **Vendor text.** Vendor text is not committed to the catalog. The resource-schema
 importers write a marker before every text taken from a vendor schema, and
 `vendor-validate.sh` refuses a file whose staged content carries that marker,

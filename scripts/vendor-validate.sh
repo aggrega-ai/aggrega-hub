@@ -53,8 +53,9 @@
 # case proves the script end to end — its arguments, its reading of the index and
 # its exit status — and never touches this repository or the cache it uses.
 #
-# THE VALIDATORS OVER A RENDERED BOUNDARY. tofu_findings, cfn_lint_findings and
-# arm_findings each take TREE, the tree a build read its catalog from (the
+# THE VALIDATORS OVER A RENDERED BOUNDARY. tofu_findings, route_findings,
+# cfn_lint_findings and arm_findings each take TREE, the tree a build read its
+# catalog from (the
 # directory holding aggrega-catalog/ and .cfnlintrc.yaml), and BOUNDARY, one
 # boundary directory the build rendered (dist/<directory>/). Each validates the
 # root it reads when BOUNDARY holds it, and prints nothing and returns 2 when it
@@ -203,7 +204,10 @@ USAGE
                each name a fault planted there by its finding id and the
                entity version it belongs to, the id holding across runs and
                line moves, cfn-lint's even where the template tells cfn-lint
-               to ignore its rule. Needs the primed cache.
+               to ignore its rule, and that THE ROUTES refuse an artifact a
+               route names that its module directory does not hold, and one
+               tofu cannot read, and pass one it reads. Needs the primed
+               cache.
 
   It judges the repository it belongs to, wherever it is run from. AGGREGA_BIN
   names the aggrega binary that builds the fixtures (default: aggrega on
@@ -362,6 +366,26 @@ THE CFN-LINT CONFIGURATION (--all; --staged when the commit changes it)
   file's absence from the index. The file is read from the index, as a text,
   with no YAML parser.
 
+THE ROUTES (--staged, --all, over each boundary a build renders)
+  A container Recipe on Terraform may hand its body artifacts it renders
+  itself: config's artifact_files maps each path a file is mounted at, and
+  artifact_env each variable, to an artifact named by its path in the
+  component's module directory, and the body reads each with OpenTofu's
+  templatefile against config's uses, each connection's published keys by
+  its alias. tofu validate reads no file a module variable names, so a
+  boundary holding a terraform root is read for them as well: each module
+  block of aggrega.modules.tf whose config line, written as JSON, names a
+  route has each artifact it names held to two things. It must be a file in
+  the directory the block's source names, modules/<instance>/. The cached
+  tofu must read it, through tofu console, with templatefile against a uses
+  holding config's aliases and keys, each value as config writes it, or a
+  placeholder text where the value holds a reference, which resolves only
+  when a configuration is planned. An artifact the directory does not hold,
+  and one tofu cannot read so, a literal ${ left unescaped or a key the
+  connection does not publish among the causes, is a finding (FINDINGS). A
+  config line naming a route that cannot be read as JSON, or a route table
+  that is not an object of artifact names, gives no verdict.
+
 THE VALIDATORS
   scripts/vendor-validators.json pins each validator: OpenTofu by version and
   the SHA-256 of its release archive per architecture; cfn-lint, jsonschema
@@ -413,6 +437,9 @@ THE VALIDATORS
               of the template with every such key set aside, each named on
               standard error, so that configuration takes no effect.
     arm       <boundary>/arm/arm-template.json, by the check above.
+    route     the root configuration <boundary>/terraform/aggrega.modules.tf
+              and the artifacts its routes name, by THE ROUTES above, with
+              the cached tofu.
 
   A form that requires the validators requires, before it runs any: the cache
   primed for this pin file; the cached tofu and cfn-lint answering their
@@ -437,6 +464,9 @@ FINDINGS
     cfn-lint  the cfn-lint rule; the path to the value in the template,
               Resources/<LogicalId>/<property path>:
                 cfn-lint|E3002|Resources/Queue/Properties/VisibilityTimeoutt
+    route     Missing artifact or Unreadable template; the artifact,
+              relative to the boundary:
+                route|Unreadable template|terraform/modules/app/app.conf
     arm       the check's keyword; <template path>/<symbolic name>/
               <property path>, as its header gives.
   Each finding is attributed to the catalog entity version that rendered
@@ -446,8 +476,8 @@ FINDINGS
                     aggrega.ai/recipe-uri line in the comment block atop the
                     file, else the one such line every file directly in
                     modules/<dir>/ opens with; a finding in a module block
-                    of the root configuration takes the provenance of the
-                    directory the block's source names
+                    of the root configuration, and a route's, takes the
+                    provenance of the directory the block's source names
     cloudformation  the resource's Metadata, aggrega.ai/provenance
     arm             the metadata, aggrega.ai/provenance, of the template's
                     resource the address names first, a nested deployment
@@ -1708,8 +1738,10 @@ require_validators() {
 #             read a rewritten copy of the template, whose line numbers are not
 #             the template's, so no message names one
 #   arm       BOUNDARY TEMPLATE OUTPUT STATUS
+#   route     BOUNDARY WORK TOFU — WORK holds an empty directory, terraform, the
+#             cache's tofu, TOFU, runs its console in
 PY_FINDINGS="$(cat <<'END_OF_PYTHON'
-import json, os, re, sys
+import json, os, re, subprocess, sys
 
 mode, boundary = sys.argv[1], sys.argv[2]
 URI = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*:[0-9][0-9A-Za-z.+-]*")
@@ -1952,7 +1984,113 @@ def arm():
         findings.add((ident, prov or "-", one_line(f"arm: {message}")))
     return findings
 
-findings = {"tofu": tofu, "cfn-lint": cfn_lint, "arm": arm}[mode]()
+# route: each module block of the root, its directory and its config, read off
+# its config line as JSON. A config line naming a route that is not JSON gives
+# no verdict, rather than leaving the route unread.
+ROUTE_TABLES = (("artifact_files", "the file at"), ("artifact_env", "the variable"))
+MODULE_HEAD = re.compile(r'module "([^"]+)" \{')
+MODULE_SOURCE = re.compile(r'  source = "\./modules/([^"/]+)/?"')
+
+def route_modules(path):
+    found, name, source, config = [], None, None, None
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError) as e:
+        no_verdict(f"terraform/aggrega.modules.tf cannot be read ({e})")
+    for line in lines:
+        m = MODULE_HEAD.fullmatch(line)
+        if m:
+            name, source, config = m.group(1), None, None
+        elif name is not None and line == "}":
+            if source and isinstance(config, dict):
+                found.append((name, source, config))
+            name = None
+        elif name is not None and MODULE_SOURCE.fullmatch(line):
+            source = MODULE_SOURCE.fullmatch(line).group(1)
+        elif name is not None and line.startswith("  config = "):
+            text = line[len("  config = "):]
+            try:
+                config = json.loads(text)
+            except ValueError:
+                config = None
+                if any(f'"{key}"' in text for key, _ in ROUTE_TABLES):
+                    no_verdict(f"terraform/aggrega.modules.tf: the config of module {name} names a route and cannot be read as JSON")
+    return found
+
+# route: a text written as an OpenTofu string, so the console reads it as those
+# characters.
+def hcl_string(text):
+    out = []
+    for ch in text:
+        if ch in '"\\':
+            out.append("\\" + ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ord(ch) < 0x20:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out).replace("${", "$${").replace("%{", "%%{") + '"'
+
+# route: config's uses as an OpenTofu object, each value as config writes it,
+# or a placeholder where it holds a reference, which resolves only at a plan.
+def route_uses(name, uses):
+    if not isinstance(uses, dict) or not all(isinstance(keys, dict) for keys in uses.values()):
+        no_verdict(f"terraform/aggrega.modules.tf: the config of module {name} holds uses as other than an object of each connection's keys")
+    def value(v):
+        v = v if isinstance(v, str) else json.dumps(v)
+        return "placeholder" if "${" in v else v
+    return "{ " + ", ".join(
+        hcl_string(alias) + " = { " + ", ".join(f"{hcl_string(k)} = {hcl_string(value(v))}" for k, v in sorted(keys.items())) + " }"
+        for alias, keys in sorted(uses.items())) + " }"
+
+def route():
+    work, tofu_bin = sys.argv[3], sys.argv[4]
+    root = os.path.join(boundary, "terraform")
+    refuse_net = "http://127.0.0.1:9"
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": work, "LANG": "C.UTF-8",
+           "TF_DATA_DIR": os.path.join(work, "data"), "TF_IN_AUTOMATION": "1", "TF_INPUT": "0",
+           "HTTPS_PROXY": refuse_net, "HTTP_PROXY": refuse_net, "ALL_PROXY": refuse_net,
+           "https_proxy": refuse_net, "http_proxy": refuse_net, "all_proxy": refuse_net}
+    findings = set()
+    for name, d, config in route_modules(os.path.join(root, "aggrega.modules.tf")):
+        routes = []
+        for key, what in ROUTE_TABLES:
+            table = config.get(key)
+            if table is None:
+                continue
+            if not isinstance(table, dict) or not all(isinstance(v, str) for v in table.values()):
+                no_verdict(f"terraform/aggrega.modules.tf: the config of module {name} holds {key} as other than an object of artifact names")
+            routes += [(key, what, target, table[target]) for target in sorted(table)]
+        if not routes:
+            continue
+        uses = route_uses(name, config.get("uses", {}))
+        base = os.path.join(root, "modules", d)
+        prov = dir_uri(root, d) or "-"
+        for key, what, target, artifact in routes:
+            path = os.path.normpath(os.path.join(base, artifact))
+            shown = "terraform/" + os.path.relpath(path, root)
+            said = f"route: the config of module {name} names {artifact} in {key} for {what} {target}"
+            if not path.startswith(base + os.sep) or not os.path.isfile(path):
+                findings.add((f"route|Missing artifact|{shown}", prov,
+                              one_line(f"{said}, and modules/{d} holds no such file")))
+                continue
+            try:
+                r = subprocess.run([tofu_bin, "console", "-no-color"], cwd=os.path.join(work, "terraform"), env=env,
+                                   input=f"templatefile({hcl_string(path)}, {{ uses = {uses} }})\n",
+                                   capture_output=True, text=True, timeout=120)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                no_verdict(f"tofu console gave no reading of {shown} ({e})")
+            if r.returncode != 0:
+                detail = one_line(r.stderr or r.stdout).replace(path, shown)
+                if not detail:
+                    no_verdict(f"tofu console exited {r.returncode} naming no error on {shown}")
+                findings.add((f"route|Unreadable template|{shown}", prov,
+                              one_line(f"{said}, and tofu cannot read it with templatefile against the uses config carries: {detail}")))
+    return findings
+
+findings = {"tofu": tofu, "cfn-lint": cfn_lint, "arm": arm, "route": route}[mode]()
 for finding in sorted(findings):
     print("\t".join(finding))
 END_OF_PYTHON
@@ -2127,6 +2265,21 @@ tofu_findings() {
     tofu_run "$work" validate -json >"$work/validate.json" 2>"$work/validate.err" || validate=$?
   fi
   read_findings "$tree" terraform tofu "$boundary" "$work" "$init" "$validate"
+}
+
+# route_findings TREE BOUNDARY — THE ROUTES over the terraform root BOUNDARY
+# holds: each artifact a module block's config names in artifact_files or
+# artifact_env must be a file of that module's directory that the cache's tofu
+# reads with templatefile against the uses config carries; prints its findings
+# attributed through TREE's catalog. tofu_findings runs first, and gives no
+# verdict on a terraform directory holding no root.
+# shellcheck disable=SC2329 # called by name, as a fixture's check calls it
+route_findings() {
+  local tree="$1" boundary="$2" work
+  [ -f "$boundary/terraform/aggrega.modules.tf" ] || return 2
+  work="$(mktemp -d "$TMP/route.XXXXXX")" || no_verdict "cannot make a directory in $TMP"
+  mkdir -p "$work/terraform" || no_verdict "cannot make $work/terraform"
+  read_findings "$tree" terraform route "$boundary" "$work" "$CACHE_DIR/opentofu/tofu"
 }
 
 # cfn_lint_findings TREE BOUNDARY — cfn-lint, configured by TREE's .cfnlintrc.yaml
@@ -2696,7 +2849,7 @@ boundary_findings() {
   for b in "$tree/$fx/dist"/*/; do
     [ -d "$b" ] || continue
     b="${b%/}"
-    for runner in tofu_findings cfn_lint_findings arm_findings; do
+    for runner in tofu_findings route_findings cfn_lint_findings arm_findings; do
       rc=0
       out="$("$runner" "$tree" "$b")" || rc=$?
       case "$rc" in
@@ -3091,6 +3244,9 @@ ST_CASES=(
   st_tofu_provider_not_mirrored
   st_tofu_warning_printed
   st_tofu_id_stable
+  st_route_artifact_missing
+  st_route_template_unreadable
+  st_route_read
   st_cfn_lint_invalid_property
   st_cfn_lint_unattributed
   st_cfn_lint_ambiguous
@@ -4705,6 +4861,64 @@ st_tofu_id_stable() {
   st_found "$label" \
     'tofu|Unsupported argument|terraform/modules/app--password/random-password.tf/resource "random_password" "app_password"/no_such_attribute' \
     "featurerecipe/terraform/probe-password@1.0.0"
+}
+
+# st_route_root BOUNDARY — a terraform root whose module routed names two
+# artifacts in its config's routes, a file and a variable, both in its
+# directory and both read with templatefile against the uses config carries,
+# one reading a connection's key whose value is a reference.
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+st_route_root() {
+  local dir="$1/terraform/modules/routed"
+  mkdir -p "$dir" || return 1
+  cat >"$1/terraform/aggrega.modules.tf" <<'END_OF_ROOT' &&
+# The root configuration the self-test reads for its routes.
+
+module "routed" {
+  source = "./modules/routed"
+
+  config = {"artifact_env":{"APP_URL":"url.tpl"},"artifact_files":{"/etc/app/app.conf":"app.conf"},"environment":{},"uses":{"db":{"host":"${module.db.address}","port":"5432"}}}
+}
+END_OF_ROOT
+    cat >"$dir/aggrega.provenance.tf" <<'END_OF_PROVENANCE' &&
+# Aggrega build provenance
+# aggrega.ai/component-id: routed
+# aggrega.ai/provider: terraform
+# aggrega.ai/recipe-uri: probe-app:1.0.0
+END_OF_PROVENANCE
+    printf '%s\n' "# Aggrega build provenance" "listen = 8080" "literal = a \$\${name} text" >"$dir/app.conf" &&
+    printf '%s\n' "# Aggrega build provenance" "postgresql://\${uses.db.host}:\${uses.db.port}/app" >"$dir/url.tpl"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_route_artifact_missing() {
+  { st_tree && st_boundary && st_route_root "$ST_BOUNDARY" && rm -- "$ST_BOUNDARY/terraform/modules/routed/url.tpl"; } ||
+    { st_broken "write a terraform root with routes"; return; }
+  st_findings route_findings
+  st_found "a route naming an artifact its module directory does not hold" \
+    "route|Missing artifact|terraform/modules/routed/url.tpl" "recipe/terraform/probe-app@1.0.0"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_route_template_unreadable() {
+  { st_tree && st_boundary && st_route_root "$ST_BOUNDARY" &&
+    printf '%s\n' "# Aggrega build provenance" "literal = a \${name} text" >"$ST_BOUNDARY/terraform/modules/routed/app.conf"; } ||
+    { st_broken "write a terraform root with routes"; return; }
+  st_findings route_findings
+  st_found "a route naming an artifact holding an unescaped \${, which templatefile cannot read" \
+    "route|Unreadable template|terraform/modules/routed/app.conf" "recipe/terraform/probe-app@1.0.0"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_route_read() {
+  { st_tree && st_boundary && st_route_root "$ST_BOUNDARY"; } || { st_broken "write a terraform root with routes"; return; }
+  st_findings route_findings
+  if [ "$ST_RC" -eq 0 ] && [ -z "$ST_OUT" ]; then
+    printf '  passed  %s\n' "routes whose artifacts lie in their module directory and read against the uses config carries"
+    return
+  fi
+  ST_OUT="$ST_OUT${ST_ERR:+$'\n'$ST_ERR}"
+  st_failed "routes whose artifacts lie in their module directory and read against the uses config carries" "exit 0 and no finding"
 }
 
 # shellcheck disable=SC2329 # a case, run by name from ST_CASES
