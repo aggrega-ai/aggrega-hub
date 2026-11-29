@@ -2757,6 +2757,21 @@ it. Each ignored rule is a line of its own with its reason beside it, and the ga
 refuses an entry with no reason. A template's own `Metadata` cannot add an ignore:
 the gate lints a copy with every `cfn-lint` key set aside.
 
+**The shared container-service shape.** Three rules read the catalog as text, before
+any validator runs, and hold what neither a build nor a validator checks. The
+entries of a library holding the environment block, the line `{{- $env := dict }}`,
+are held identical below their preludes, from `{{- $id := .context.instance_id }}`
+on, and the newest version of each such library holds the block as every other does,
+save the two lines writing a delivered value into the environment, where each copy
+writes its engine's escape. A product Recipe named `<base>-cloud-run`, `<base>-ecs`
+or `<base>-container-apps` carries each assertion of its host,
+`<target>/server-<service>` at the host's newest version, as the host writes it, byte
+for byte; an assertion of the same name in another Recipe of the target, such as an
+App Service server's, pairs with nothing. A terraform container Recipe reads only the
+outputs its body declares through `module.<instance>.service.<field>`, a read
+`tofu validate` accepts whatever the field. `--help` states what each rule reads
+and refuses.
+
 **Vendor text.** Vendor text is not committed to the catalog. The resource-schema
 importers write a marker before every text taken from a vendor schema, and
 `vendor-validate.sh` refuses a file whose staged content carries that marker,
@@ -2786,8 +2801,6 @@ header holds the measured cost.
 - HashiCorp Terraform beyond what OpenTofu shares is not run.
 - Anything only a deploy shows: quotas, regional availability, IAM, and whether a
   service takes a setting its schema lists.
-- A misspelt `module.<instance>.service.<field>` read in a product Recipe's
-  `provides`: `tofu validate` accepts it and the error comes at plan.
 - What the ARM check states as its limits: a nested template resource whose template is linked, or
   whose expressions evaluate in the parent's scope, is not held to its template's
   parameter declarations; the members of an object or array parameter, a null value

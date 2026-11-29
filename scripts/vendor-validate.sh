@@ -24,7 +24,8 @@
 # the rule needs no exemption for this script.
 #
 # RULES BEFORE ANY VALIDATOR. The vendor-text rule, the pass-through rule, the
-# cfn-lint configuration rule and the fixtures' layout and selection read blobs
+# shared-entries, host-assertions and service-outputs rules, the cfn-lint
+# configuration rule and the fixtures' layout and selection read blobs
 # with git and match text with grep and awk, and they run before any validator is
 # looked for, so they hold on a machine where nothing is primed. Of them, only
 # reading the known-findings file needs python3, which --all does every time and
@@ -175,16 +176,18 @@ USAGE
   scripts/vendor-validate.sh -h | --help
 
   --staged     judge the commit being made, as the index holds it, by THE
-               GATE'S OWN FILES, VENDOR TEXT, THE CANONICAL PASS-THROUGH and,
-               when the commit changes it, THE CFN-LINT CONFIGURATION; then
-               build THE FIXTURES the commit reaches (WHAT A COMMIT SELECTS)
-               and hold their findings to KNOWN FINDINGS: the form for a
-               pre-commit hook.
+               GATE'S OWN FILES, VENDOR TEXT, THE CANONICAL PASS-THROUGH, THE
+               SHARED ENTRIES, THE HOST'S ASSERTIONS, THE SERVICE OUTPUTS
+               and, when the commit changes it, THE CFN-LINT CONFIGURATION;
+               then build THE FIXTURES the commit reaches (WHAT A COMMIT
+               SELECTS) and hold their findings to KNOWN FINDINGS: the form
+               for a pre-commit hook.
   --all        judge everything the index holds by VENDOR TEXT, THE
-               CANONICAL PASS-THROUGH and THE CFN-LINT CONFIGURATION, then
-               build every fixture and hold every finding and every entry
-               of KNOWN FINDINGS to each other; an index holding no
-               fixture is refused.
+               CANONICAL PASS-THROUGH, THE SHARED ENTRIES, THE HOST'S
+               ASSERTIONS, THE SERVICE OUTPUTS and THE CFN-LINT
+               CONFIGURATION, then build every fixture and hold every
+               finding and every entry of KNOWN FINDINGS to each other; an
+               index holding no fixture is refused.
   --prime      fetch every validator the pin file names into the cache, verify
                each checksum, and run --self-test against the result. The one
                form that uses the network.
@@ -253,6 +256,83 @@ THE CANONICAL PASS-THROUGH (--staged, --all)
   unpublished: this rule then judges all of them, and every entry of KNOWN
   FINDINGS judged is refused as naming an unpublished version. Fetch it:
       git fetch <remote> published
+
+THE SHARED ENTRIES (--staged, --all)
+  A library version whose YAML holds the line
+      {{- $env := dict }}
+  holds the environment block the container-service libraries share, and is
+  a shared library here. Its header asks that its entries be one template
+  below their opening lines, and that the block read the same in every
+  library holding it; this rule holds both, reading the YAML as text, with
+  no YAML parser.
+
+  Its entries. Each entry under spec's mappings or artifacts is read from
+  its line
+      {{- $id := .context.instance_id }}
+  on, the first line below its prelude, each line stripped of that line's
+  indentation and the blank lines at its end dropped. An entry differing
+  there from the library's first entry is refused, naming both entries and
+  the first line they differ on; so is an entry holding no such line.
+
+  The environment block. The first entry of the newest version of each
+  shared library is read from the line opening the block through the line
+      {{- $_ := set $source $name (printf "the default for its own value %s" $path) }}
+  and held to the block of the first such library, in the byte order of
+  their directories. Every copy reads the same save two lines, on which
+  each writes the escape its engine reads — a ${ written $${ for
+  Terraform, a value opening with [ written [[ for Azure Resource Manager,
+  none for CloudFormation: the line above
+      {{- $_ := set $source $k $by }}
+  which sets a variable from the inject pipe, and the line above the
+  block's last line, which sets one from value_env. A copy differing on
+  another line is refused, naming both libraries and the line; so is a
+  copy whose block cannot be read that way.
+
+  --staged judges each shared library version the commit changes, and the
+  environment block whenever it changes one; --all judges all of them. A
+  version the record holds as published (THE CANONICAL PASS-THROUGH says
+  when one is) is final, so its entries are not judged, and two copies of
+  the block are not compared when both their versions are.
+
+THE HOST'S ASSERTIONS (--staged, --all)
+  A product Recipe on a container service — a Recipe under
+  aggrega-catalog/recipe/<target>/ named <base>-<service>, <service> one of
+  cloud-run, ecs and container-apps — carries assertions of its host as
+  deliberate near-duplicates, since no catalog kind holds an assertion for
+  Recipes to share. Its host is <target>/server-<service>, at the newest
+  version the index holds. Each assertion under the product's
+  spec.assertions is paired with the host's assertion of the same name,
+  each read as its key line and every line below it up to the next key,
+  the blank lines at its end dropped, and a pair differing by a byte is
+  refused, naming both Recipes, the assertion and the first line that
+  differs. An assertion the host does not declare is the product's own,
+  and a name another Recipe of the same target declares pairs with
+  nothing: the pairing follows the product's name alone.
+
+  --staged judges each product Recipe version the commit changes, and every
+  product of a target and service when the commit changes a version of
+  their host; --all judges all of them. A product version the record holds
+  as published is final and is not judged.
+
+THE SERVICE OUTPUTS (--staged, --all)
+  A terraform container Recipe (THE CANONICAL PASS-THROUGH) reads what its
+  body outputs through the pass-through's service output, written
+      ${module.{{ .context.instance_id }}.service.<field>}
+  in its provides or anywhere else in its recipe.yaml outside a comment.
+  The service output carries the whole body module, so tofu validate
+  checks no such read. Each <field> must be declared, output "<field>", in
+  a file of the entry the Recipe imports under the artifacts key service,
+  $import: <Library>[:<version>]#/artifacts/<Entry>, in the version of that
+  ArtifactLibrary the reference selects as aggrega selects one: with no
+  version the highest the index holds, with one the highest of its major
+  at or above it. A read the entry does not declare is refused, naming the
+  field, the entry and the outputs it declares; so is a read in a Recipe
+  whose import cannot be read in that form.
+
+  --staged judges each container Recipe version the commit changes, and
+  all of them when the commit changes an ArtifactLibrary version; --all
+  judges all of them. A version the record holds as published is final and
+  is not judged.
 
 THE CFN-LINT CONFIGURATION (--all; --staged when the commit changes it)
   .cfnlintrc.yaml, at the top of this repository, is the one configuration
@@ -797,6 +877,500 @@ pass_through_drift() {
   else
     printf 'differs from %s' "$CANONICAL"
   fi
+}
+
+# --- what a commit changes in the catalog -------------------------------------------
+# CHANGED_VDIRS marks each catalog version directory the commit adds a path to,
+# changes or removes one from: read once, by the first rule asking, and only for
+# --staged; under --all no directory is marked, since every rule judges all.
+declare -A CHANGED_VDIRS=()
+CHANGED_READ=0
+changed_vdirs() {
+  local path vdir
+  [ "$CHANGED_READ" = 0 ] || return 0
+  CHANGED_READ=1
+  [ "$MODE" = staged ] || return 0
+  git diff --cached --name-only -z --no-renames "$BASE" -- "$CATALOG_ROOT/" >"$TMP/changed-catalog" ||
+    no_verdict "git cannot list what the commit stages under $CATALOG_ROOT/"
+  while IFS= read -r -d '' path; do
+    vdir="$(version_dir "$path")" || continue
+    CHANGED_VDIRS[$vdir]=1
+  done <"$TMP/changed-catalog"
+}
+
+# held_versions DIR — prints each version directory directly under DIR that the
+# index holds a file in, lowest version first.
+held_versions() {
+  git --literal-pathspecs ls-files -z -- "$1/" | tr '\0' '\n' |
+    awk -v d="$1/" 'index($0, d) == 1 { v = substr($0, length(d) + 1); sub(/\/.*$/, "", v); print v }' |
+    grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -u -V | sed "s|^|$1/|"
+}
+
+# first_difference A B — prints the number of the first line on which the files
+# A and B differ, a line one of them lacks counting as a difference; prints
+# nothing when they are equal.
+first_difference() {
+  awk -v other="$1" '
+    { if ((getline line < other) <= 0 || line != $0) { print FNR; found = 1; exit } }
+    END { if (!found && (getline line < other) > 0) print NR + 1 }' "$2"
+}
+
+# quoted_line FILE N — line N of FILE in backticks, cut at 160 characters; or the
+# word nothing where FILE has no line N.
+quoted_line() {
+  local text
+  if [ "$(wc -l <"$1")" -lt "$2" ]; then
+    printf 'nothing'
+    return
+  fi
+  text="$(sed -n "${2}p" "$1")"
+  [ "${#text}" -le 160 ] || text="${text:0:157}..."
+  printf '\140%s\140' "$text"
+}
+
+# --- the shared entries -------------------------------------------------------------
+# The line opening the environment block, which makes a library holding it a
+# shared library, with the pattern git grep finds it by; the line the block
+# ends on, recording the source of an own value value_env delivers; the line
+# recording the source of an entry of the inject pipe; and the first line below
+# an entry's prelude.
+# shellcheck disable=SC2016 # template text, not the shell's
+ENV_FIRST='{{- $env := dict }}'
+# shellcheck disable=SC2016 # template text, not the shell's
+ENV_FIRST_PATTERN='^[[:space:]]*\{\{- \$env := dict \}\}[[:space:]]*$'
+# shellcheck disable=SC2016 # template text, not the shell's
+ENV_LAST='{{- $_ := set $source $name (printf "the default for its own value %s" $path) }}'
+# shellcheck disable=SC2016 # template text, not the shell's
+PIPE_RECORD='{{- $_ := set $source $k $by }}'
+# shellcheck disable=SC2016 # template text, not the shell's
+PRELUDE_NEXT='{{- $id := .context.instance_id }}'
+# What stands in an environment block for each line writing a delivered value
+# into the environment, where each copy writes its own escape.
+ESCAPE_PLACEHOLDER='<the line writing a delivered value into the environment>'
+
+# ENTRIES_AWK reads a library's YAML and writes, for each entry under spec's
+# mappings or artifacts, its lines from the one equal to FIRST (PRELUDE_NEXT,
+# leading and trailing blanks aside) on into DIR/<n>, each stripped of that
+# line's indentation, the blank lines at the entry's end dropped. On standard
+# output it prints, for each entry, n, a tab, its name, a tab and 1 or 0 for
+# whether it holds such a line.
+# shellcheck disable=SC2016 # awk's own $, not the shell's
+ENTRIES_AWK='
+  function indent(s) { match(s, /^ */); return RLENGTH }
+  function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+  function close_entry() {
+    if (open) { printf "%d\t%s\t%d\n", n, name, on ? 1 : 0; if (on) close(dir "/" n) }
+    open = 0; on = 0; blanks = 0
+  }
+  /^[ \t\r]*$/ { if (on) blanks++; next }
+  { ind = indent($0) }
+  ind == 0 && /^spec:[ \t]*(#.*)?$/ { close_entry(); in_spec = 1; in_map = 0; next }
+  ind == 0 && !/^#/ { close_entry(); in_spec = 0; in_map = 0; next }
+  !in_spec { next }
+  ind == 2 && !/^  #/ { close_entry(); in_map = ($0 ~ /^  (mappings|artifacts):[ \t]*(#.*)?$/); next }
+  !in_map { next }
+  ind == 4 && /^    [A-Za-z0-9_.-]+:([ \t].*)?$/ {
+    close_entry(); n++; open = 1
+    name = $0; sub(/^    /, "", name); sub(/:.*$/, "", name)
+    next
+  }
+  ind <= 4 { close_entry(); next }
+  !open { next }
+  !on && trim($0) == first { on = 1; base = ind }
+  !on { next }
+  {
+    while (blanks > 0) { print "" > (dir "/" n); blanks-- }
+    print substr($0, (ind < base ? ind : base) + 1) > (dir "/" n)
+  }
+  END { close_entry() }'
+
+# library_file VDIR — prints the path of the library YAML directly in the
+# version directory VDIR, as the index holds it: the YAML whose kind:, at the
+# margin, ends in Library. Returns 1 when VDIR holds none.
+library_file() {
+  local path
+  while IFS= read -r -d '' path; do
+    [ "${path%/*}" = "$1" ] || continue
+    case "$path" in *.yaml | *.yml) ;; *) continue ;; esac
+    staged_blob "$path" "$TMP/library-kind.yaml" || continue
+    case "$(peek_kind "$TMP/library-kind.yaml")" in *Library) printf '%s\n' "$path"; return 0 ;; esac
+  done < <(git --literal-pathspecs ls-files -z -- "$1/")
+  return 1
+}
+
+# library_published VDIR — whether the record holds the library version VDIR as
+# published: the library is addressed there by its kind directory and its name in
+# lowercase, as aggrega push writes it.
+library_published() {
+  local name kind_dir="${1#"$CATALOG_ROOT"/}"
+  kind_dir="${kind_dir%%/*}"
+  name="$(library_name "$1")" || return 1
+  recorded_published "$kind_dir/${name,,}" "${1##*/}"
+}
+
+# library_entries VDIR DIR — reads the entries of the library version VDIR, as
+# the index holds it, into DIR (ENTRIES_AWK) and their listing into DIR/list;
+# returns 1 when VDIR holds no library YAML.
+library_entries() {
+  local file
+  file="$(library_file "$1")" || return 1
+  if ! { rm -rf "$2" && mkdir -p "$2"; }; then no_verdict "cannot make $2"; fi
+  staged_blob "$file" "$2.yaml" || no_verdict "git cannot read the staged $file"
+  awk -v dir="$2" -v first="$PRELUDE_NEXT" "$ENTRIES_AWK" "$2.yaml" >"$2/list" ||
+    no_verdict "awk cannot read the entries of $file"
+}
+
+# environment_block VDIR DIR — writes to DIR/block the environment block of the
+# first entry of the library version VDIR, from ENV_FIRST through ENV_LAST, the
+# line above PIPE_RECORD and the line above ENV_LAST each replaced by
+# ESCAPE_PLACEHOLDER; refuses, naming what is missing, and returns 1 where the
+# block cannot be read so.
+environment_block() {
+  local file found
+  library_entries "$1" "$2" || return 1
+  file="$(library_file "$1")"
+  if [ ! -s "$2/1" ]; then
+    refuse "$file: holds $ENV_FIRST, and its first entry opens no text with $PRELUDE_NEXT, so its environment block cannot be read: open the text below each entry's prelude with that line, as every library holding the block does."
+    return 1
+  fi
+  found="$(awk -v first="$ENV_FIRST" -v last="$ENV_LAST" -v record="$PIPE_RECORD" \
+    -v placeholder="$ESCAPE_PLACEHOLDER" -v out="$2/block" '
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+    !on && trim($0) == first { on = 1 }
+    !on { next }
+    { n++; line[n] = $0 }
+    trim($0) == record { records++; escape[n - 1] = 1 }
+    trim($0) == last { escape[n - 1] = 1; ended = 1; exit }
+    END {
+      if (!on) { print "first"; exit }
+      if (!ended) { print "last"; exit }
+      if (!records || (0 in escape)) { print "record"; exit }
+      for (i = 1; i <= n; i++) print ((i in escape) ? placeholder : line[i]) > out
+      print "read"
+    }' "$2/1")"
+  case "$found" in
+    read) return 0 ;;
+    first) refuse "$file: its first entry holds no line $ENV_FIRST below its prelude, though the library holds one, so its environment block cannot be read: hold the environment block in every entry, below its prelude." ;;
+    last) refuse "$file: its environment block, opening with $ENV_FIRST, never reaches the line $ENV_LAST, on which every copy of the block ends, so it cannot be held to the other copies: end the block on that line." ;;
+    *) refuse "$file: its environment block holds no line $PIPE_RECORD below the line setting a variable from the inject pipe, as every copy of the block does, so it cannot be held to the other copies: write that part of the block as every copy writes it." ;;
+  esac
+  return 1
+}
+
+# shared_entries_rule — refuses each shared library version it judges whose
+# entries differ below their preludes, and each shared library whose newest
+# version's environment block differs from the first such library's outside the
+# escape lines (--help, THE SHARED ENTRIES).
+shared_entries_rule() {
+  local file vdir libdir rc=0 judge_blocks=0 n name has dir first_name ref ref_vdir ref_file line
+  local -a vdirs=() newest=()
+  local -A seen=() newest_of=()
+  git grep --cached -l -E -e "$ENV_FIRST_PATTERN" -- "$CATALOG_ROOT/mappinglibrary/" \
+    "$CATALOG_ROOT/artifactlibrary/" "$CATALOG_ROOT/schemalibrary/" "$CATALOG_ROOT/workloadlibrary/" >"$TMP/shared-files" || rc=$?
+  [ "$rc" -le 1 ] || no_verdict "git cannot search the index for the libraries holding the environment block"
+  changed_vdirs
+  while IFS= read -r file; do
+    vdir="$(version_dir "$file")" || continue
+    [ -z "${seen[$vdir]+set}" ] || continue
+    seen[$vdir]=1
+    libdir="${vdir%/*}"
+    if [ -z "${newest_of[$libdir]+set}" ] ||
+      [ "$(printf '%s\n%s\n' "${newest_of[$libdir]##*/}" "${vdir##*/}" | sort -V | tail -n 1)" = "${vdir##*/}" ]; then
+      newest_of[$libdir]="$vdir"
+    fi
+    if [ "$MODE" = all ] || [ -n "${CHANGED_VDIRS[$vdir]+set}" ]; then
+      judge_blocks=1
+      vdirs+=("$vdir")
+    fi
+  done <"$TMP/shared-files"
+  for vdir in ${vdirs[@]+"${vdirs[@]}"}; do
+    library_published "$vdir" && continue
+    dir="$TMP/shared-entries/${vdir//\//_}"
+    library_entries "$vdir" "$dir" || continue
+    file="$(library_file "$vdir")"
+    first_name=""
+    while IFS=$'\t' read -r n name has; do
+      if [ "$has" != 1 ]; then
+        refuse "$file: its entry $name holds no line $PRELUDE_NEXT, which opens the text below each entry's prelude in a library holding the environment block ($ENV_FIRST), so its text cannot be held to its sibling entries': open the text below its prelude with that line, as every entry of such a library does."
+        continue
+      fi
+      if [ -z "$first_name" ]; then
+        first_name="$name"
+        ref="$dir/$n"
+        continue
+      fi
+      line="$(first_difference "$ref" "$dir/$n")"
+      [ -n "$line" ] || continue
+      refuse "$file: its entry $name differs from its entry $first_name below their preludes, at line $line counted from $PRELUDE_NEXT: $first_name reads $(quoted_line "$ref" "$line") and $name reads $(quoted_line "$dir/$n" "$line"). The entries of a library holding the environment block are one template below the lines that set what differs between them, and a change to one is made to every one: make the same change to each entry, or move what differs into the entries' preludes."
+    done <"$dir/list"
+  done
+  [ "$judge_blocks" = 1 ] || return 0
+  for libdir in "${!newest_of[@]}"; do newest+=("${newest_of[$libdir]}"); done
+  mapfile -t newest < <(printf '%s\n' "${newest[@]}" | sort)
+  [ "${#newest[@]}" -ge 2 ] || return 0
+  ref_vdir=""
+  for vdir in "${newest[@]}"; do
+    dir="$TMP/shared-blocks/${vdir//\//_}"
+    environment_block "$vdir" "$dir" || continue
+    if [ -z "$ref_vdir" ]; then
+      ref_vdir="$vdir"
+      ref="$dir/block"
+      ref_file="$(library_file "$vdir")"
+      continue
+    fi
+    if library_published "$vdir" && library_published "$ref_vdir"; then continue; fi
+    line="$(first_difference "$ref" "$dir/block")"
+    [ -n "$line" ] || continue
+    refuse "$(library_file "$vdir"): its environment block differs from the one in $ref_file, each the newest version of a library holding the block, at line $line counted from $ENV_FIRST: $ref_file reads $(quoted_line "$ref" "$line") and this library reads $(quoted_line "$dir/block" "$line"). The block is a deliberate near-duplicate across these libraries, every copy reading the same save the line above $PIPE_RECORD and the line above its last line, where each copy writes its engine's escape: make the same change to every copy."
+  done
+}
+
+# --- the host's assertions -----------------------------------------------------------
+# The container services a product Recipe's name ends in, each naming its host,
+# server-<service>.
+CONTAINER_SERVICES="cloud-run ecs container-apps"
+
+# ASSERTIONS_AWK reads a Recipe's YAML and writes each assertion under spec's
+# assertions — its key line and every line below it up to the next line at its
+# key's indentation or less, the blank lines at its end dropped — into DIR/<n>;
+# on standard output it prints n, a tab and the assertion's name.
+# shellcheck disable=SC2016 # awk's own $, not the shell's
+ASSERTIONS_AWK='
+  function indent(s) { match(s, /^ */); return RLENGTH }
+  function close_one() { if (open) close(dir "/" n); open = 0; blanks = 0 }
+  /^[ \t\r]*$/ { if (open) blanks++; next }
+  { ind = indent($0) }
+  ind == 0 && /^spec:[ \t]*(#.*)?$/ { close_one(); in_spec = 1; in_list = 0; next }
+  ind == 0 && !/^#/ { close_one(); in_spec = 0; in_list = 0; next }
+  !in_spec { next }
+  ind == 2 && !/^  #/ { close_one(); in_list = ($0 ~ /^  assertions:[ \t]*(#.*)?$/); next }
+  !in_list { next }
+  ind == 4 && /^    [A-Za-z0-9_.-]+:([ \t].*)?$/ {
+    close_one(); n++; open = 1
+    name = $0; sub(/^    /, "", name); sub(/:.*$/, "", name)
+    printf "%d\t%s\n", n, name
+    print > (dir "/" n)
+    next
+  }
+  ind <= 4 { close_one(); next }
+  !open { next }
+  { while (blanks > 0) { print "" > (dir "/" n); blanks-- } print > (dir "/" n) }
+  END { close_one() }'
+
+# product_host VDIR — prints the version directory of the host the product
+# Recipe version VDIR pairs with: <target>/server-<service> at the newest
+# version the index holds, <service> the container service VDIR's name ends in.
+# Returns 1 for a version directory that is no product Recipe's, and for one
+# whose host the index holds at no version.
+product_host() {
+  local rest target name service host
+  case "$1" in "$CATALOG_ROOT"/recipe/*/*/*) ;; *) return 1 ;; esac
+  rest="${1#"$CATALOG_ROOT"/recipe/}"
+  target="${rest%%/*}"
+  rest="${rest#*/}"
+  name="${rest%/*}"
+  for service in $CONTAINER_SERVICES; do
+    case "$name" in
+      "server-$service") return 1 ;;
+      ?*-"$service")
+        host="$(held_versions "$CATALOG_ROOT/recipe/$target/server-$service" | tail -n 1)"
+        [ -n "$host" ] || return 1
+        printf '%s\n' "$host"
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+# recipe_assertions VDIR DIR — reads the assertions of the Recipe version VDIR,
+# as the index holds it, into DIR (ASSERTIONS_AWK) and their listing into
+# DIR/list.
+recipe_assertions() {
+  if ! { rm -rf "$2" && mkdir -p "$2"; }; then no_verdict "cannot make $2"; fi
+  if ! staged_blob "$1/recipe.yaml" "$2.yaml"; then
+    : >"$2/list"
+    return 0
+  fi
+  awk -v dir="$2" "$ASSERTIONS_AWK" "$2.yaml" >"$2/list" || no_verdict "awk cannot read the assertions of $1/recipe.yaml"
+}
+
+# host_assertions_rule — refuses each product Recipe version it judges that
+# carries an assertion whose text differs from its host's assertion of the same
+# name (--help, THE HOST'S ASSERTIONS).
+host_assertions_rule() {
+  local path vdir host entity n name hn hname line
+  local -a vdirs=()
+  local -A seen=() hosts_changed=() host_of=()
+  changed_vdirs
+  for vdir in "${!CHANGED_VDIRS[@]}"; do
+    case "$vdir" in "$CATALOG_ROOT"/recipe/*/server-*/*) hosts_changed["${vdir%/*}"]=1 ;; esac
+  done
+  git ls-files -z -- "$CATALOG_ROOT/recipe/" >"$TMP/recipe-paths" || no_verdict "git cannot list $CATALOG_ROOT/recipe/"
+  while IFS= read -r -d '' path; do
+    vdir="$(version_dir "$path")" || continue
+    [ -z "${seen[$vdir]+set}" ] || continue
+    seen[$vdir]=1
+    host="$(product_host "$vdir")" || continue
+    if [ "$MODE" = all ] || [ -n "${CHANGED_VDIRS[$vdir]+set}" ] || [ -n "${hosts_changed[${host%/*}]+set}" ]; then
+      vdirs+=("$vdir")
+      host_of[$vdir]="$host"
+    fi
+  done <"$TMP/recipe-paths"
+  for vdir in ${vdirs[@]+"${vdirs[@]}"}; do
+    entity="${vdir#"$CATALOG_ROOT"/}"
+    recorded_published "${entity%/*}" "${vdir##*/}" && continue
+    host="${host_of[$vdir]}"
+    recipe_assertions "$vdir" "$TMP/assertions-product"
+    [ -s "$TMP/assertions-product/list" ] || continue
+    recipe_assertions "$host" "$TMP/assertions-host"
+    while IFS=$'\t' read -r n name; do
+      while IFS=$'\t' read -r hn hname; do
+        [ "$hname" = "$name" ] || continue
+        line="$(first_difference "$TMP/assertions-host/$hn" "$TMP/assertions-product/$n")"
+        [ -n "$line" ] || continue
+        refuse "$vdir/recipe.yaml: its assertion $name differs from the assertion of that name in $host/recipe.yaml, the server host of its target and container service at its newest version, at line $line of the assertion: the host reads $(quoted_line "$TMP/assertions-host/$hn" "$line") and this Recipe $(quoted_line "$TMP/assertions-product/$n" "$line"). A product Recipe carrying its host's assertion carries it as the host writes it: copy the host's assertion over it, byte for byte."
+      done <"$TMP/assertions-host/list"
+    done <"$TMP/assertions-product/list"
+  done
+}
+
+# --- the service outputs -------------------------------------------------------------
+# A read of the pass-through's service output, module.<instance>.service.<field>,
+# the instance written as a template action.
+SERVICE_READ_PATTERN='module\.\{\{[^}]*\}\}\.service\.[A-Za-z_][A-Za-z0-9_-]*'
+
+# SERVICE_IMPORT_REF_AWK prints the reference the $import under the artifacts key
+# service names, in the recipe.yaml awk reads, written inline or on a line of its
+# own below service:.
+# shellcheck disable=SC2016 # awk's own $ and the YAML's, not the shell's
+SERVICE_IMPORT_REF_AWK='
+  function indent(s) { match(s, /^ */); return RLENGTH }
+  function value(s) {
+    sub(/^.*\$import[ \t]*:[ \t]*/, "", s); sub(/[ \t]*[,}].*$/, "", s); sub(/[ \t]+#.*$/, "", s)
+    gsub(/^["\047]|["\047]$/, "", s); return s
+  }
+  { sub(/\r$/, "") }
+  /^[[:space:]]*(#|$)/ { next }
+  {
+    ind = indent($0)
+    if (in_service && ind <= service_ind) in_service = 0
+    if (in_artifacts && ind <= artifacts_ind) in_artifacts = 0
+    if (in_service) {
+      if ($0 ~ /^[[:space:]]*\$import[[:space:]]*:/) { print value($0); exit }
+      next
+    }
+    if (in_artifacts) {
+      if (child_ind < 0) child_ind = ind
+      if (ind == child_ind && $0 ~ /^[[:space:]]*service[[:space:]]*:/) {
+        if ($0 ~ /:[[:space:]]*\{[[:space:]]*\$import[[:space:]]*:/) { print value($0); exit }
+        in_service = 1
+        service_ind = ind
+      }
+      next
+    }
+    if ($0 ~ /^[[:space:]]*artifacts[[:space:]]*:[[:space:]]*(#.*)?$/) {
+      in_artifacts = 1
+      artifacts_ind = ind
+      child_ind = -1
+    }
+  }'
+
+# ENTRY_OUTPUTS_AWK prints the name of each Terraform output that the entry
+# ENTRY, under spec's artifacts in the ArtifactLibrary awk reads, declares in
+# any of its files.
+# shellcheck disable=SC2016 # awk's own $, not the shell's
+ENTRY_OUTPUTS_AWK='
+  function indent(s) { match(s, /^ */); return RLENGTH }
+  /^[ \t\r]*$/ { next }
+  { ind = indent($0) }
+  ind == 0 && /^spec:[ \t]*(#.*)?$/ { in_spec = 1; in_map = 0; in_entry = 0; next }
+  ind == 0 && !/^#/ { in_spec = 0; in_map = 0; in_entry = 0; next }
+  !in_spec { next }
+  ind == 2 && !/^  #/ { in_map = ($0 ~ /^  artifacts:[ \t]*(#.*)?$/); in_entry = 0; next }
+  !in_map { next }
+  ind == 4 && /^    [A-Za-z0-9_.-]+:([ \t].*)?$/ { name = $0; sub(/^    /, "", name); sub(/:.*$/, "", name); in_entry = (name == entry); next }
+  ind <= 4 { in_entry = 0; next }
+  in_entry && match($0, /^[ \t]*output[ \t]+"[^"]+"/) { o = substr($0, RSTART, RLENGTH); sub(/^[^"]*"/, "", o); sub(/"$/, "", o); print o }'
+
+# library_version_for NAME FLOOR — prints the version directory of the
+# ArtifactLibrary named NAME that a reference selects among the versions the
+# index holds, as aggrega selects one: with FLOOR empty, the highest; otherwise
+# the highest of FLOOR's major at or above FLOOR. Returns 1 when none is.
+library_version_for() {
+  local file vdir version
+  local -a candidates=()
+  git grep --cached -l -E -e "^  name:[[:space:]]*[\"']?$1[\"']?[[:space:]]*(#.*)?\$" -- "$CATALOG_ROOT/artifactlibrary/" \
+    >"$TMP/library-candidates" 2>/dev/null
+  while IFS= read -r file; do
+    vdir="$(version_dir "$file")" || continue
+    [ "${file%/*}" = "$vdir" ] || continue
+    staged_blob "$file" "$TMP/library-candidate.yaml" || continue
+    case "$(peek_kind "$TMP/library-candidate.yaml")" in *Library) ;; *) continue ;; esac
+    [ "$(awk "$METADATA_NAME_AWK" "$TMP/library-candidate.yaml")" = "$1" ] || continue
+    version="${vdir##*/}"
+    if [ -n "$2" ]; then
+      [ "${version%%.*}" = "${2%%.*}" ] || continue
+      [ "$(printf '%s\n%s\n' "$2" "$version" | sort -V | head -n 1)" = "$2" ] || continue
+    fi
+    candidates+=("$version"$'\t'"$vdir")
+  done <"$TMP/library-candidates"
+  [ "${#candidates[@]}" -gt 0 ] || return 1
+  printf '%s\n' "${candidates[@]}" | sort -V -k1,1 | tail -n 1 | cut -f2
+}
+
+# service_outputs_rule — refuses each terraform container Recipe version it
+# judges that reads module.<instance>.service.<field> where the body it imports
+# under the artifacts key service declares no output <field> (--help, THE
+# SERVICE OUTPUTS).
+service_outputs_rule() {
+  local path vdir entity ref name floor entry libvdir libfile field declared all=0
+  local -a vdirs=()
+  local -A seen=()
+  changed_vdirs
+  if [ "$MODE" = all ]; then
+    all=1
+  else
+    for vdir in "${!CHANGED_VDIRS[@]}"; do
+      case "$vdir" in "$CATALOG_ROOT"/artifactlibrary/*) all=1 ;; esac
+    done
+  fi
+  git ls-files -z -- "$TF_RECIPES/" >"$TMP/service-output-paths" || no_verdict "git cannot list $TF_RECIPES/"
+  while IFS= read -r -d '' path; do
+    vdir="$(version_dir "$path")" || continue
+    [ -z "${seen[$vdir]+set}" ] || continue
+    seen[$vdir]=1
+    [ "$all" = 1 ] || [ -n "${CHANGED_VDIRS[$vdir]+set}" ] || continue
+    vdirs+=("$vdir")
+  done <"$TMP/service-output-paths"
+  for vdir in ${vdirs[@]+"${vdirs[@]}"}; do
+    staged_blob "$vdir/recipe.yaml" "$TMP/outputs-recipe.yaml" || continue
+    { grep -v -E '^[[:space:]]*#' "$TMP/outputs-recipe.yaml" | grep -o -E "$SERVICE_READ_PATTERN" |
+      sed 's/^.*\.service\.//' | sort -u; } >"$TMP/outputs-read"
+    [ -s "$TMP/outputs-read" ] || continue
+    is_container "$vdir" || continue
+    entity="${vdir#"$CATALOG_ROOT"/}"
+    recorded_published "${entity%/*}" "${vdir##*/}" && continue
+    ref="$(awk "$SERVICE_IMPORT_REF_AWK" "$TMP/outputs-recipe.yaml")"
+    if ! [[ $ref =~ ^([A-Za-z][A-Za-z0-9]*)(:\^?([0-9]+\.[0-9]+\.[0-9]+))?#/artifacts/([A-Za-z0-9_.-]+)$ ]]; then
+      refuse "$vdir/recipe.yaml: reads module.<instance>.service.$(head -n 1 "$TMP/outputs-read"), and the \$import under its artifacts key service, ${ref:-none}, names no ArtifactLibrary entry as <Library>[:<version>]#/artifacts/<Entry>, so the outputs its body declares cannot be read: import the body in that form."
+      continue
+    fi
+    name="${BASH_REMATCH[1]}"
+    floor="${BASH_REMATCH[3]}"
+    entry="${BASH_REMATCH[4]}"
+    if ! libvdir="$(library_version_for "$name" "$floor")" || ! libfile="$(library_file "$libvdir")"; then
+      refuse "$vdir/recipe.yaml: reads module.<instance>.service.$(head -n 1 "$TMP/outputs-read"), and imports its body from $ref, which selects no ArtifactLibrary version the index holds, so the outputs the body declares cannot be read: import a body this catalog holds."
+      continue
+    fi
+    staged_blob "$libfile" "$TMP/outputs-library.yaml" || no_verdict "git cannot read the staged $libfile"
+    awk -v entry="$entry" "$ENTRY_OUTPUTS_AWK" "$TMP/outputs-library.yaml" | sort -u >"$TMP/outputs-declared"
+    declared="$(paste -s -d ' ' "$TMP/outputs-declared" | sed 's/ /, /g')"
+    while IFS= read -r field; do
+      grep -q -x -F -e "$field" "$TMP/outputs-declared" && continue
+      refuse "$vdir/recipe.yaml: reads module.<instance>.service.$field, and the body it imports under the artifacts key service, $name@${libvdir##*/}#/artifacts/$entry in $libfile, declares no output \"$field\"; it declares ${declared:-none}. tofu validate does not check what the pass-through's service output holds, so such a read builds and passes the validators: read an output the body declares."
+    done <"$TMP/outputs-read"
+  done
 }
 
 # --- the cfn-lint configuration ---------------------------------------------------
@@ -2388,6 +2962,14 @@ ST_CASES=(
   st_pass_through_by_import
   st_canonical_changed
   st_canonical_changed_published_kept
+  st_shared_entry_drifted
+  st_shared_block_drifted
+  st_shared_block_escapes_differ
+  st_host_assertion_drifted
+  st_host_assertion_identical
+  st_host_assertion_name_alone
+  st_service_output_misspelt
+  st_service_output_declared
   st_cloud_version_unreached
   st_cloud_version_negative_only
   st_library_name_unreadable
@@ -4152,6 +4734,205 @@ st_arm_boundary_attributed() {
     "recipe/arm/example-app@1.0.0"
 }
 
+# st_fixture_recording GROUP URI — writes in ST_REPO the fixture
+# proofs/terraform-google/GROUP, whose Release's lock records the Recipe URI,
+# <capability>/<name>:<version>.
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+st_fixture_recording() {
+  local fx="$ST_REPO/$PROOFS/terraform-google/$1"
+  mkdir -p "$fx" &&
+    printf 'workspace: {}\n' >"$fx/.aggrega-config.yaml" &&
+    printf 'kind: Release\n' >"$fx/release.yaml" &&
+    printf '%s\n' "entities:" "    - kind: recipe" "      uri: $2" "      resolved_version: ${2##*:}" >"$fx/release.lock"
+}
+
+# st_shared_library DIR NAME ENGINE — writes in ST_REPO the MappingLibrary
+# version DIR, under the catalog's mappinglibrary/, named NAME: two entries
+# differing only in their preludes, each holding the environment block with the
+# escape lines ENGINE writes, terraform or arm.
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+st_shared_library() {
+  local file="$ST_REPO/$CATALOG_ROOT/mappinglibrary/$1/library.yaml" pipe own entry
+  # shellcheck disable=SC2016 # template text, not the shell's
+  case "$3" in
+    terraform)
+      pipe='{{- $text := toString $v }}{{ if hasKey $ownEnv $k }}{{ $text = replace "${" "$${" $text }}{{ end }}{{ $_ := set $env $k $text }}'
+      own='{{- $_ := set $env $name (replace "${" "$${" (toString $v)) }}' ;;
+    arm)
+      pipe='{{- $text := toString $v }}{{ if and (hasKey $ownEnv $k) (hasPrefix "[" $text) }}{{ $text = printf "[%s" $text }}{{ end }}{{ $_ := set $env $k $text }}'
+      own='{{- $text := toString $v }}{{ if hasPrefix "[" $text }}{{ $text = printf "[%s" $text }}{{ end }}{{ $_ := set $env $name $text }}' ;;
+  esac
+  mkdir -p "$(dirname -- "$file")" || return 1
+  {
+    printf '%s\n' "apiVersion: aggrega.ai/v1beta1" "kind: MappingLibrary" "metadata:" "  name: $2" \
+      "  version: ${1##*/}" "spec:" "  mappings:"
+    for entry in First Second; do
+      # shellcheck disable=SC2016 # template text, not the shell's
+      printf '%s\n' "    # The $entry entry." "    ${entry}Arguments: |" \
+        "      {{- \$entry := \"$entry\" }}" \
+        '      {{- $id := .context.instance_id }}' \
+        '      {{- $env := dict }}' \
+        '      {{- range $k, $v := optional .context.inject "env" dict }}' \
+        "      $pipe" \
+        '      {{- $_ := set $source $k $by }}' \
+        '      {{- end }}' \
+        '      {{- range $path, $name := $valueEnv }}' \
+        "      $own" \
+        '      {{- $_ := set $source $name (printf "the default for its own value %s" $path) }}' \
+        '      {{- end }}' \
+        '      config: {}' ""
+    done
+  } >"$file"
+}
+
+# A shared library whose second entry differs from its first below their
+# preludes.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_shared_entry_drifted() {
+  local lib="$CATALOG_ROOT/mappinglibrary/probe-arguments/1.0.0"
+  { st_repo && st_shared_library probe-arguments/1.0.0 ProbeArguments terraform &&
+    tac "$ST_REPO/$lib/library.yaml" | sed '0,/^      config: {}$/s//      config: { drifted: true }/' | tac >"$ST_REPO/$lib/drifted" &&
+    mv "$ST_REPO/$lib/drifted" "$ST_REPO/$lib/library.yaml" &&
+    git -C "$ST_REPO" add -- "$lib"; } || { st_broken "stage a library"; return; }
+  st_run --staged
+  st_caught "a shared library entry differing from its sibling below their preludes" 1 \
+    "$lib/library.yaml: its entry SecondArguments differs from its entry FirstArguments below their preludes"
+}
+
+# Two shared libraries whose environment blocks differ on a line other than the
+# escape lines, each library's own entries alike.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_shared_block_drifted() {
+  local a="$CATALOG_ROOT/mappinglibrary/probe-arguments/1.0.0" b="$CATALOG_ROOT/mappinglibrary/probe-parameters/1.0.0"
+  { st_repo && st_shared_library probe-arguments/1.0.0 ProbeArguments terraform &&
+    st_shared_library probe-parameters/1.0.0 ProbeParameters arm &&
+    sed -i 's/^      {{- end }}$/      {{- end -}}/' "$ST_REPO/$b/library.yaml" &&
+    git -C "$ST_REPO" add -- "$a" "$b"; } || { st_broken "stage two libraries"; return; }
+  st_run --staged
+  st_caught "an environment block differing from another copy outside the escape lines" 1 \
+    "$b/library.yaml: its environment block differs from the one in $a/library.yaml"
+}
+
+# The same two libraries, their blocks differing on the escape lines alone, and
+# each library's entries differing in their preludes alone.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_shared_block_escapes_differ() {
+  local a="$CATALOG_ROOT/mappinglibrary/probe-arguments/1.0.0" b="$CATALOG_ROOT/mappinglibrary/probe-parameters/1.0.0"
+  { st_repo && st_shared_library probe-arguments/1.0.0 ProbeArguments terraform &&
+    st_shared_library probe-parameters/1.0.0 ProbeParameters arm &&
+    git -C "$ST_REPO" add -- "$a" "$b"; } || { st_broken "stage two libraries"; return; }
+  st_run --staged
+  st_passed "shared libraries differing in their entries' preludes and their blocks' escape lines alone"
+}
+
+# st_assertion_recipe DIR TEXT [ASSERTION] — writes in ST_REPO the Recipe version
+# DIR, under the catalog's recipe/, carrying one assertion, ASSERTION (default:
+# certificate_needs_the_attachment), whose refusal says TEXT.
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+st_assertion_recipe() {
+  local dir="$ST_REPO/$CATALOG_ROOT/recipe/$1" name="${1%/*}"
+  mkdir -p "$dir" &&
+    printf '%s\n' "apiVersion: aggrega.ai/v1beta1" "kind: Recipe" "metadata:" "  name: ${name##*/}" "spec:" \
+      "  assertions:" "    ${3:-certificate_needs_the_attachment}: >-" \
+      "      {{- if hasKey (optional .infra \"overrides\" dict) \"certificate_id\" -}}" \
+      "      {{- fail \"$2\" -}}" \
+      "      {{- end -}}" "" "  provides: {}" >"$dir/recipe.yaml"
+}
+
+# st_hosts — commits in ST_REPO the Container Apps server host at 1.2.0 and
+# 1.3.0, each carrying certificate_needs_the_attachment, the newer saying "set
+# no certificate alone", and the App Service server host carrying an assertion
+# of that name saying "bind the certificate here".
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+st_hosts() {
+  st_assertion_recipe terraform/server-container-apps/1.2.0 "an older text" &&
+    st_assertion_recipe terraform/server-container-apps/1.3.0 "set no certificate alone" &&
+    st_assertion_recipe terraform/server-app-service/1.1.0 "bind the certificate here" &&
+    st_assertion_recipe terraform/server-cloud-run/1.3.0 "a Cloud Run host's own" project_supplied &&
+    git -C "$ST_REPO" add -- "$CATALOG_ROOT/recipe" && git -C "$ST_REPO" commit -q -m hosts
+}
+
+# A product Recipe on Container Apps whose copy of its host's assertion differs
+# from the newest host version's by a byte.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_host_assertion_drifted() {
+  local product="$CATALOG_ROOT/recipe/terraform/probe-product-container-apps/1.0.0"
+  { st_repo && st_hosts && st_assertion_recipe terraform/probe-product-container-apps/1.0.0 "set no certificate alone." &&
+    st_fixture_recording probe-product terraform/probe-product-container-apps:1.0.0 &&
+    git -C "$ST_REPO" add -- "$product" "$PROOFS"; } || { st_broken "stage a product Recipe"; return; }
+  st_run --staged
+  st_caught "a product Recipe's copy of its host's assertion, drifted by a byte" 1 \
+    "$product/recipe.yaml: its assertion certificate_needs_the_attachment differs from the assertion of that name in $CATALOG_ROOT/recipe/terraform/server-container-apps/1.3.0/recipe.yaml"
+}
+
+# The same product, its copy identical to the newest host version's, which an
+# older host version words otherwise.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_host_assertion_identical() {
+  local home="$ST_ROOT/home-$((ST_N + 1))" product="$CATALOG_ROOT/recipe/terraform/probe-product-container-apps/1.0.0"
+  { st_repo && st_cache "$home" "$PIN_TOFU_VERSION" "${PIN_PYTHON[cfn-lint]}" && st_hosts &&
+    st_assertion_recipe terraform/probe-product-container-apps/1.0.0 "set no certificate alone" &&
+    st_fixture_recording probe-product terraform/probe-product-container-apps:1.0.0 &&
+    git -C "$ST_REPO" add -- "$product" "$PROOFS"; } || { st_broken "stage a product Recipe"; return; }
+  st_run --staged HOME="$home" AGGREGA_BIN="$ST_ROOT/bin/aggrega-at-minimum"
+  st_passed "a product Recipe's copy of its host's assertion, identical to the newest host version's"
+}
+
+# A product Recipe on Cloud Run carrying an assertion named as the App Service
+# host's, worded otherwise: its host is the Cloud Run server, which declares no
+# assertion of that name, so it pairs with none.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_host_assertion_name_alone() {
+  local home="$ST_ROOT/home-$((ST_N + 1))" product="$CATALOG_ROOT/recipe/terraform/probe-product-cloud-run/1.0.0"
+  { st_repo && st_cache "$home" "$PIN_TOFU_VERSION" "${PIN_PYTHON[cfn-lint]}" && st_hosts &&
+    st_assertion_recipe terraform/probe-product-cloud-run/1.0.0 "a Cloud Run product's own" &&
+    st_fixture_recording probe-product terraform/probe-product-cloud-run:1.0.0 &&
+    git -C "$ST_REPO" add -- "$product" "$PROOFS"; } || { st_broken "stage a product Recipe"; return; }
+  st_run --staged HOME="$home" AGGREGA_BIN="$ST_ROOT/bin/aggrega-at-minimum"
+  st_passed "a product Recipe's assertion named as an App Service host's, paired with no host"
+}
+
+# st_service_body — writes in ST_REPO the ArtifactLibrary ProbeService, whose
+# entry Service is a body declaring the outputs name and uri.
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+st_service_body() {
+  local dir="$ST_REPO/$CATALOG_ROOT/artifactlibrary/probe-service/1.0.0"
+  mkdir -p "$dir" &&
+    printf '%s\n' "apiVersion: aggrega.ai/v1beta1" "kind: ArtifactLibrary" "metadata:" "  name: ProbeService" \
+      "  version: 1.0.0" "spec:" "  artifacts:" "    Service:" "      main.tf: |" \
+      '        output "name" {' '          value = "probe"' '        }' \
+      '        output "uri" {' '          value = "https://probe.example.com"' '        }' >"$dir/library.yaml"
+}
+
+# st_service_read FIELD — stages in ST_REPO the body library, the container
+# Recipe's next version reading module.<instance>.service.FIELD in its provides,
+# and a fixture reaching that version.
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+st_service_read() {
+  st_service_body && st_next_version &&
+    printf '%s\n' "  provides:" "    endpoint: \"\${module.{{ .context.instance_id }}.service.$1}\"" \
+      >>"$ST_REPO/$TF_RECIPES/probe-service/1.1.0/recipe.yaml" &&
+    st_fixture probe-next 1.1.0 &&
+    git -C "$ST_REPO" add -- "$CATALOG_ROOT" "$PROOFS"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_service_output_misspelt() {
+  { st_repo && st_service_read urx; } || { st_broken "stage a container Recipe"; return; }
+  st_run --staged
+  st_caught "a container Recipe reading an output its body does not declare" 1 \
+    "$TF_RECIPES/probe-service/1.1.0/recipe.yaml: reads module.<instance>.service.urx" "declares no output \"urx\"; it declares name, uri"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_service_output_declared() {
+  local home="$ST_ROOT/home-$((ST_N + 1))"
+  { st_repo && st_cache "$home" "$PIN_TOFU_VERSION" "${PIN_PYTHON[cfn-lint]}" && st_service_read uri; } ||
+    { st_broken "stage a container Recipe"; return; }
+  st_run --staged HOME="$home" AGGREGA_BIN="$ST_ROOT/bin/aggrega-at-minimum"
+  st_passed "a container Recipe reading an output its body declares"
+}
+
 # --- the run ---------------------------------------------------------------------
 case "$MODE" in
   staged | all)
@@ -4161,6 +4942,9 @@ case "$MODE" in
     fi
     vendor_text_rule
     pass_through_rule
+    shared_entries_rule
+    host_assertions_rule
+    service_outputs_rule
     fixtures_rule
     SELF_TEST=0
     KNOWN_STAGED=0
@@ -4179,7 +4963,7 @@ case "$MODE" in
     done
     [ "$REFUSED" -eq 0 ] || exit 1
     if [ "$MODE" = staged ] && [ "${#SELECTED[@]}" -eq 0 ] && [ "$SELF_TEST" = 0 ]; then
-      echo "$ME: passed — no vendor text staged, every container Recipe the commit reaches carries the canonical pass-through, and no fixture reaches what it changes"
+      echo "$ME: passed — no vendor text staged, every container Recipe the commit reaches carries the canonical pass-through and reads only outputs its body declares, every shared library entry and host assertion it reaches reads as its source does, and no fixture reaches what it changes"
       exit 0
     fi
     materialize
@@ -4193,9 +4977,9 @@ case "$MODE" in
     judge_known
     [ "$REFUSED" -eq 0 ] || exit 1
     if [ "$MODE" = all ]; then
-      echo "$ME: passed — no vendor text, every container Recipe carries the canonical pass-through, every rule $CFNLINTRC ignores carries its reason, every fixture builds as its Releases say, and every finding is listed as known, each entry still shown ($CACHE_DIR)"
+      echo "$ME: passed — no vendor text, every container Recipe carries the canonical pass-through and reads only outputs its body declares, every shared library entry and host assertion reads as its source does, every rule $CFNLINTRC ignores carries its reason, every fixture builds as its Releases say, and every finding is listed as known, each entry still shown ($CACHE_DIR)"
     else
-      echo "$ME: passed — no vendor text staged, every container Recipe the commit reaches carries the canonical pass-through, and each fixture it reaches builds as its Releases say, every finding listed as known"
+      echo "$ME: passed — no vendor text staged, every container Recipe the commit reaches carries the canonical pass-through and reads only outputs its body declares, every shared library entry and host assertion it reaches reads as its source does, and each fixture it reaches builds as its Releases say, every finding listed as known"
     fi
     ;;
   self-test)
