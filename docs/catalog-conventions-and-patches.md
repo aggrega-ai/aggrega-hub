@@ -2864,12 +2864,14 @@ does not declare reads as empty rather than stopping the build:
 | `socket_env` | a JSON object mapping each socket whose connections the Recipe delivers by default to an object mapping each variable to the key of the target's `provides` it carries; locals cannot read connections, so the names travel as this table |
 | `probe_path` | the HTTP path the container's probes request; where it is undeclared no HTTP probe is rendered, and a target's own probe stays: a Container Apps app listening on a port keeps a TCP readiness probe on it, and a Cloud Run service keeps Cloud Run's default startup probe |
 | `gpu` | `{"count": 1, "type": <accelerator>}`, read on Cloud Run alone |
+| `artifact_files` | a JSON object mapping each path a file is mounted at to the artifact holding the file, read on Cloud Run and Container Apps through Terraform ("The routes" below) |
+| `artifact_env` | a JSON object mapping each variable to the artifact holding its value, read on the three Terraform services ("The routes" below) |
 
-A local holds a string, so `value_env`, `socket_env` and `gpu` are written as JSON
-text. A target that cannot realize a local refuses it by name where it is declared:
-the Amazon ECS entries refuse `probe_path` and `gpu`, and Container Apps refuses
-`gpu`. A refusal is the build halting with an error naming what to remove, never a
-silent drop.
+A local holds a string, so `value_env`, `socket_env`, `gpu`, `artifact_files` and
+`artifact_env` are written as JSON text. A target that cannot realize a local
+refuses it by name where it is declared: the Amazon ECS entries refuse `probe_path`,
+`gpu` and `artifact_files`, and Container Apps refuses `gpu`. A refusal is the build
+halting with an error naming what to remove, never a silent drop.
 
 **The fixed pass-through.** A Terraform container Recipe's `module/main.tf` is
 `scripts/container-pass-through/main.tf`, byte for byte: it takes `config` as a
@@ -2930,6 +2932,42 @@ library:
   template as text.
 
 An `arg` entry and any custom mechanism are refused on every target.
+
+**The routes.** A product's own text reaches its container on the three Terraform
+services through two locals the arguments read from version 1.2.0, with the bodies
+of the same version: a configuration file the Recipe renders whole, and a variable
+whose value is composed from a connection's keys, fixed, or read from `infra`, which
+no inject block or default delivers. `artifact_files` maps each path a file is
+mounted at, and `artifact_env` each variable, to an artifact the Recipe renders,
+named by its path in the component's module directory: a key of the Recipe's
+`artifacts`, such as `app.conf`, or `<key>/<file>` for an entry of a bundle the
+Recipe imports under `<key>`. The arguments write both tables into `config` beside
+`uses`, each connection's published keys by its alias, and the body reads each
+artifact with OpenTofu's `templatefile` against `uses`:
+
+```yaml
+artifacts:
+  connection-url.tpl: |
+    postgresql://${uses.orders.host}:${uses.orders.port}/orders
+locals:
+  artifact_env: '{"DATABASE_URL": "connection-url.tpl"}'
+```
+
+A neighbour's address resolves where the configuration is planned, so the variable
+holds `postgresql://10.0.0.5:5432/orders`. A literal `${` or `%{` in an artifact is
+written `$${` or `%%{`, as a Recipe writes an author's text into one with `replace`.
+The body drops the artifact's leading lines opening with `#`, which carry the build
+provenance the terraform provider writes atop an artifact, and a variable's final
+newline, so a text whose first line must open with `#` cannot travel this way. A file
+is mounted as a file entry is on its target and held to the same rules, together with
+the files the pipe carries; a variable is held to the environment's rules, a name the
+service sets itself and a variable another source delivers among them. `uses`
+carries every key a connection publishes; a credential an attachment carries reaches
+the container as a variable of its own, never through `uses`. Amazon ECS takes
+`artifact_env` alone and refuses `artifact_files` by name; CloudFormation and Azure
+Resource Manager carry no route, so a product whose configuration needs one has no
+Recipe on those targets. The vendor gate holds each route artifact to its module
+directory and to what OpenTofu reads ("The routes" under "Proving a cloud Recipe").
 
 **Behaviours of the Container Apps entries.**
 
