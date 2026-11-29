@@ -2942,8 +2942,14 @@ text, never a reference: the Terraform arguments, `CloudRunArguments`,
 Terraform reads as a literal `${`, since the terraform provider escapes a `%{` itself and
 leaves `${` as written for the references neighbours publish; and
 `ContainerAppParameters` writes a value opening with `[` and closing with `]` opening
-with `[[`, which Azure Resource Manager reads as a literal `[`. The lines doing so are
-identical in the Terraform arguments. The Fargate size table and the schedule
+with `[[`, which Azure Resource Manager reads as a literal `[`. From
+`CloudRunArguments`, `EcsFargateArguments` and `ContainerAppArguments` 1.1.1 and
+`ContainerAppParameters` 1.2.0, a value an entry of the component's own inject block
+writes is escaped the same way, while one it reads from the component's `provides`,
+like a value a connection or an attachment delivers, is written whole. Each copy
+writes its escape on two lines, the line setting a variable from the inject pipe and
+the line setting one from `value_env`, and the environment's lines read the same in
+every copy save those two. The Fargate size table and the schedule
 translation are held in both `EcsFargateArguments` and `EcsFargateFragment`. A values
 mapping and a CloudFormation template are different kinds, and no catalog kind composes
 a part of a template into another, so each copy says it is deliberate in place and a
