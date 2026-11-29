@@ -59,11 +59,19 @@ spec:
   # where the host deploys, in the template's own resource group, and passed
   # into the nested deployment. The build resolves no ID, location or vault.
   #
-  # The host's Recipe wraps its module as one nested deployment whose
-  # symbolic name is the instance id folded into words, as the arm provider
-  # names a sourced template. The nested deployment here depends on it, so
-  # Azure Resource Manager writes the backup instance once the server exists,
-  # and reads the server's location from the server itself when it does.
+  # The host's Recipe wraps its module as one nested deployment whose symbolic
+  # name is the instance id folded into words, as the arm provider names a
+  # sourced template. The nested deployment here depends on it, so Azure
+  # Resource Manager writes the backup instance once the server exists. The
+  # server's location is the output location of the host's nested deployment,
+  # which the Azure Verified Modules module the host's Recipe sources writes
+  # as the location it deployed the server into. It is read through the
+  # symbolic name of the host's nested deployment, so Resource Manager reads
+  # it once that nested deployment has completed: the server is a resource of
+  # that nested deployment, not of the template both nested deployments stand
+  # in, and no dependency defers a reference to the server by its resource ID.
+  # No check of the build holds the host's module to that output; Resource
+  # Manager resolves the read when it deploys.
   #
   # Names. The backup instance is named after the host component and the
   # attachment, joined with a hyphen and the attachment's underscores folded
@@ -93,12 +101,15 @@ spec:
   # terraform/backup-azure-backup mirror each other's checks where the
   # vendors allow, the schedule translation and the names among them; the
   # nested deployment's name is this target's own, and each host check reads
-  # the locals its own target's flexible server Recipe declares. The checks
-  # of the storage and of a second vault are this target's own: on
-  # terraform, the flexible server's Recipe reads its attachments' infra and
-  # halts on a second vault itself. No catalog kind holds an assertion or a
-  # local for several FeatureRecipes to share, so a change to one is made to
-  # the other where its vendor allows.
+  # the locals its own target's flexible server Recipe declares. How each
+  # finds the server's location is its target's own too: here the output
+  # location of the host's nested deployment, on terraform a lookup of the
+  # server keyed off the host module's output resource_id. The checks of the
+  # storage and of a second vault are this target's own: on terraform, the
+  # flexible server's Recipe reads its attachments' infra and halts on a
+  # second vault itself. No catalog kind holds an assertion or a local for
+  # several FeatureRecipes to share, so a change to one is made to the other
+  # where its vendor allows.
   locals:
     vault_id: '{{ trim (toString (optional .infra "vault_id" "")) }}'
     # The vault's subscription, resource group and name are read by position
@@ -253,8 +264,9 @@ spec:
   # outside a preview. Its template evaluates its expressions in its own
   # scope, so the policy's resource ID names the vault's subscription and
   # resource group, and takes the server's resource ID and location as
-  # parameters evaluated where the host deploys; the location is read from
-  # the server at Microsoft.DBforPostgreSQL 2026-10-01.
+  # parameters evaluated where the host deploys: the ID composed by resourceId
+  # in the template's own resource group, the location read from the output
+  # location of the host's nested deployment.
   #
   # The policy, as Microsoft documents a PostgreSQL flexible server's: one
   # rule taking a full backup into the vault store on the weekly schedule
@@ -301,8 +313,8 @@ spec:
       {{- $source := dict "resourceID" "[parameters('serverId')]" "resourceUri" "" "resourceName" .locals.db_identifier "resourceType" $type "datasourceType" $type "resourceLocation" "[parameters('serverLocation')]" }}
       {{- $instance := dict "type" "Microsoft.DataProtection/backupVaults/backupInstances" "apiVersion" "2026-07-01" "name" (printf "%s/%s" $vault .locals.instance_name) "dependsOn" (list $policyId) "properties" (dict "objectType" "BackupInstance" "dataSourceInfo" (merge (dict "objectType" "Datasource") $source) "dataSourceSetInfo" (merge (dict "objectType" "DatasourceSet") $source) "policyInfo" (dict "policyId" $policyId)) }}
       {{- $template := dict "$schema" "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#" "contentVersion" "1.0.0.0" "parameters" (dict "policy" (dict "type" "object") "serverId" (dict "type" "string") "serverLocation" (dict "type" "string")) "resources" (list $policy $instance) }}
-      {{- $server := printf "resourceId('%s', '%s')" $type .locals.db_identifier }}
-      {{- $parameters := dict "policy" (dict "value" $policyProperties) "serverId" (dict "value" (printf "[%s]" $server)) "serverLocation" (dict "value" (printf "[reference(%s, '2026-10-01', 'Full').location]" $server)) }}
-      {{- $nested := dict "type" "Microsoft.Resources/deployments" "apiVersion" "2025-04-01" "name" (printf "[format('%s-{0}', uniqueString(deployment().name))]" .locals.symbol) "subscriptionId" .locals.vault_subscription "resourceGroup" .locals.vault_resource_group "dependsOn" (list (capitalizedWords .context.instance_id)) "properties" (dict "mode" "Incremental" "expressionEvaluationOptions" (dict "scope" "inner") "parameters" $parameters "template" $template) }}
+      {{- $host := capitalizedWords .context.instance_id }}
+      {{- $parameters := dict "policy" (dict "value" $policyProperties) "serverId" (dict "value" (printf "[resourceId('%s', '%s')]" $type .locals.db_identifier)) "serverLocation" (dict "value" (printf "[reference('%s').outputs.location.value]" $host)) }}
+      {{- $nested := dict "type" "Microsoft.Resources/deployments" "apiVersion" "2025-04-01" "name" (printf "[format('%s-{0}', uniqueString(deployment().name))]" .locals.symbol) "subscriptionId" .locals.vault_subscription "resourceGroup" .locals.vault_resource_group "dependsOn" (list $host) "properties" (dict "mode" "Incremental" "expressionEvaluationOptions" (dict "scope" "inner") "parameters" $parameters "template" $template) }}
       resources:
         {{ .locals.symbol }}: {{ toJson $nested }}
