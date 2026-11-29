@@ -6080,10 +6080,13 @@ attachment, the Feature and the capability. The reasons, by family:
   `data-masking`, `response-validation` and `target-selection` have no Compose
   realization to follow. `concurrency-limit`, `fallback-chain`,
   `prompt-deny-patterns`, `traffic-shadowing` and `upstream-key-pinning` are
-  realized on the self-hosted gateways. `audit-logging`, `period-budget`,
-  `prompt-injection-shield`, `retry-policy` and `semantic-caching` are realized on
-  Azure API Management, and `period-budget` and `retry-policy` also on the Cloudflare
-  AI Gateway; `cloudformation` has no managed gateway that realizes them.
+  realized on the self-hosted gateways. `period-budget`, `prompt-injection-shield`,
+  `retry-policy` and `semantic-caching` are realized on Azure API Management, and
+  `period-budget` and `retry-policy` also on the Cloudflare AI Gateway;
+  `cloudformation` has no managed gateway that realizes them. On Azure API
+  Management `audit-logging` binds, on `arm` and `terraform`, to a FeatureRecipe that
+  halts naming why: the request log is a diagnostic setting on the instance, which
+  the API's Recipe reads and never configures.
 
 #### Versions of a FeatureRecipe, a Feature, a Component and a library
 
