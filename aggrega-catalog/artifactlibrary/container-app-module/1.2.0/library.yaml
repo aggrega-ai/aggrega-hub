@@ -152,10 +152,11 @@ spec:
     # the artifact's leading lines opening with #, which carry the build
     # provenance the terraform provider writes atop an artifact, and, for a
     # variable, its final newline. A file artifact_files names is mounted as
-    # a file config carries is, a secret of the app or job mounted by sub
-    # path, numbered among the files in their paths' order; a variable
-    # artifact_env names joins environment. A Recipe declaring none gets the
-    # bytes ContainerAppModule 1.1.0 renders.
+    # a file config carries is, a secret of the app or job, numbered after
+    # the files config carries in their paths' order, mounted by sub path
+    # from a Secret volume of their own; a variable artifact_env names joins
+    # environment. A Recipe declaring none gets the bytes ContainerAppModule
+    # 1.1.0 renders.
     #
     # The required_providers block in each file pins hashicorp/azurerm to
     # ">= 4.18, < 6", the range of the published Container Apps Recipes these
@@ -246,25 +247,6 @@ spec:
             probe_path                   = optional(string)
           })
         }
-        {{- if $routes }}
-
-        # The files and variables the Recipe renders as its own artifacts, beside this
-        # body in the component's module directory, one level up: each is read with
-        # templatefile, so a reference to uses, each connection's published keys by its
-        # alias, is resolved, and its leading lines opening with # are dropped, which
-        # carry the build provenance the terraform provider writes atop an artifact.
-        # contents holds each file by the path it is mounted at, those config carries
-        # and those artifact_files names together; artifact_env holds each variable it
-        # names, its final newline dropped as well.
-        locals {
-          contents = merge(var.config.files, {
-            for p, a in var.config.artifact_files : p => replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", "")
-          })
-          artifact_env = {
-            for n, a in var.config.artifact_env : n => trimsuffix(replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", ""), "\n")
-          }
-        }
-        {{- end }}
 
         locals {
           # The user-assigned identities the app is given: those named for its own code,
@@ -277,8 +259,33 @@ spec:
 
           # One secret per file, named file-0, file-1 and so on in the order Terraform
           # iterates a map's keys in, which is the paths' lexical order.
-          files = { for i, path in keys({{ if $routes }}local.contents{{ else }}var.config.files{{ end }}) : path => "file-${i}" }
+          files = { for i, path in keys(var.config.files) : path => "file-${i}" }
         }
+        {{- if $routes }}
+
+        # The files and variables the Recipe renders as its own artifacts, beside this body in the
+        # component's module directory, one level up. Each is read with templatefile,
+        # so a reference to uses, each connection's published keys by its alias, is
+        # resolved, and its leading lines opening with # are dropped, which carry the
+        # build provenance the terraform provider writes atop an artifact.
+        locals {
+          # Each file artifact_files names, by the path it is mounted at: its text, and
+          # the secret holding it, numbered after the files config carries in the order
+          # Terraform iterates a map's keys in, the paths' lexical order.
+          artifact_files = {
+            for i, p in keys(var.config.artifact_files) : p => {
+              content = replace(templatefile("${path.module}/../${var.config.artifact_files[p]}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", "")
+              secret  = "file-${length(var.config.files) + i}"
+            }
+          }
+
+          # Each variable artifact_env names, holding its artifact's text, its final
+          # newline dropped as well.
+          artifact_env = {
+            for n, a in var.config.artifact_env : n => trimsuffix(replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", ""), "\n")
+          }
+        }
+        {{- end }}
         {{- if $secrets }}
 
         # The address of the Key Vault holding each secret a core/referenced-secret attachment
@@ -349,9 +356,19 @@ spec:
             for_each = local.files
             content {
               name  = secret.value
-              value = {{ if $routes }}local.contents{{ else }}var.config.files{{ end }}[secret.key]
+              value = var.config.files[secret.key]
             }
           }
+        {{- if $routes }}
+
+          dynamic "secret" {
+            for_each = local.artifact_files
+            content {
+              name  = secret.value.secret
+              value = secret.value.content
+            }
+          }
+        {{- end }}
           {{- if $secrets }}
 
           # One secret for each core/referenced-secret attachment, a Key Vault reference
@@ -437,12 +454,22 @@ spec:
               }
 
               dynamic "env" {
-                for_each = {{ if $routes }}merge(var.config.environment, local.artifact_env){{ else }}var.config.environment{{ end }}
+                for_each = var.config.environment
                 content {
                   name  = env.key
                   value = env.value
                 }
               }
+        {{- if $routes }}
+
+              dynamic "env" {
+                for_each = local.artifact_env
+                content {
+                  name  = env.key
+                  value = env.value
+                }
+              }
+        {{- end }}
               {{- range $var, $s := $secrets }}
 
               env {
@@ -459,6 +486,17 @@ spec:
                   sub_path = volume_mounts.value
                 }
               }
+        {{- if $routes }}
+
+              dynamic "volume_mounts" {
+                for_each = local.artifact_files
+                content {
+                  name     = "artifact-files"
+                  path     = volume_mounts.key
+                  sub_path = volume_mounts.value.secret
+                }
+              }
+        {{- end }}
             }
 
             dynamic "volume" {
@@ -468,6 +506,16 @@ spec:
                 storage_type = "Secret"
               }
             }
+        {{- if $routes }}
+
+            dynamic "volume" {
+              for_each = length(local.artifact_files) > 0 ? [1] : []
+              content {
+                name         = "artifact-files"
+                storage_type = "Secret"
+              }
+            }
+        {{- end }}
           }
         }
         {{- if $host }}
@@ -569,25 +617,6 @@ spec:
             replica_timeout_in_seconds   = optional(number, 1800)
           })
         }
-        {{- if $routes }}
-
-        # The files and variables the Recipe renders as its own artifacts, beside this
-        # body in the component's module directory, one level up: each is read with
-        # templatefile, so a reference to uses, each connection's published keys by its
-        # alias, is resolved, and its leading lines opening with # are dropped, which
-        # carry the build provenance the terraform provider writes atop an artifact.
-        # contents holds each file by the path it is mounted at, those config carries
-        # and those artifact_files names together; artifact_env holds each variable it
-        # names, its final newline dropped as well.
-        locals {
-          contents = merge(var.config.files, {
-            for p, a in var.config.artifact_files : p => replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", "")
-          })
-          artifact_env = {
-            for n, a in var.config.artifact_env : n => trimsuffix(replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", ""), "\n")
-          }
-        }
-        {{- end }}
 
         locals {
           # The user-assigned identities the job is given: those named for its own code,
@@ -600,8 +629,33 @@ spec:
 
           # One secret per file, named file-0, file-1 and so on in the order Terraform
           # iterates a map's keys in, which is the paths' lexical order.
-          files = { for i, path in keys({{ if $routes }}local.contents{{ else }}var.config.files{{ end }}) : path => "file-${i}" }
+          files = { for i, path in keys(var.config.files) : path => "file-${i}" }
         }
+        {{- if $routes }}
+
+        # The files and variables the Recipe renders as its own artifacts, beside this body in the
+        # component's module directory, one level up. Each is read with templatefile,
+        # so a reference to uses, each connection's published keys by its alias, is
+        # resolved, and its leading lines opening with # are dropped, which carry the
+        # build provenance the terraform provider writes atop an artifact.
+        locals {
+          # Each file artifact_files names, by the path it is mounted at: its text, and
+          # the secret holding it, numbered after the files config carries in the order
+          # Terraform iterates a map's keys in, the paths' lexical order.
+          artifact_files = {
+            for i, p in keys(var.config.artifact_files) : p => {
+              content = replace(templatefile("${path.module}/../${var.config.artifact_files[p]}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", "")
+              secret  = "file-${length(var.config.files) + i}"
+            }
+          }
+
+          # Each variable artifact_env names, holding its artifact's text, its final
+          # newline dropped as well.
+          artifact_env = {
+            for n, a in var.config.artifact_env : n => trimsuffix(replace(templatefile("${path.module}/../${a}", { uses = var.config.uses }), "/\\A(#[^\\n]*\\n)*/", ""), "\n")
+          }
+        }
+        {{- end }}
         {{- if $secrets }}
 
         # The address of the Key Vault holding each secret a core/referenced-secret attachment
@@ -682,9 +736,19 @@ spec:
             for_each = local.files
             content {
               name  = secret.value
-              value = {{ if $routes }}local.contents{{ else }}var.config.files{{ end }}[secret.key]
+              value = var.config.files[secret.key]
             }
           }
+        {{- if $routes }}
+
+          dynamic "secret" {
+            for_each = local.artifact_files
+            content {
+              name  = secret.value.secret
+              value = secret.value.content
+            }
+          }
+        {{- end }}
           {{- if $secrets }}
 
           # One secret for each core/referenced-secret attachment, a Key Vault reference
@@ -732,12 +796,22 @@ spec:
               }
 
               dynamic "env" {
-                for_each = {{ if $routes }}merge(var.config.environment, local.artifact_env){{ else }}var.config.environment{{ end }}
+                for_each = var.config.environment
                 content {
                   name  = env.key
                   value = env.value
                 }
               }
+        {{- if $routes }}
+
+              dynamic "env" {
+                for_each = local.artifact_env
+                content {
+                  name  = env.key
+                  value = env.value
+                }
+              }
+        {{- end }}
               {{- range $var, $s := $secrets }}
 
               env {
@@ -754,6 +828,17 @@ spec:
                   sub_path = volume_mounts.value
                 }
               }
+        {{- if $routes }}
+
+              dynamic "volume_mounts" {
+                for_each = local.artifact_files
+                content {
+                  name     = "artifact-files"
+                  path     = volume_mounts.key
+                  sub_path = volume_mounts.value.secret
+                }
+              }
+        {{- end }}
             }
 
             dynamic "volume" {
@@ -763,6 +848,16 @@ spec:
                 storage_type = "Secret"
               }
             }
+        {{- if $routes }}
+
+            dynamic "volume" {
+              for_each = length(local.artifact_files) > 0 ? [1] : []
+              content {
+                name         = "artifact-files"
+                storage_type = "Secret"
+              }
+            }
+        {{- end }}
           }
         }
 
