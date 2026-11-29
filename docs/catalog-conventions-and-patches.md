@@ -2763,7 +2763,8 @@ entries of a library holding the environment block, the line `{{- $env := dict }
 are held identical below their preludes, from `{{- $id := .context.instance_id }}`
 on, and the newest version of each such library holds the block as every other does,
 save the two lines writing a delivered value into the environment, where each copy
-writes its engine's escape. A product Recipe named `<base>-cloud-run`, `<base>-ecs`
+writes its engine's escape; those two are held alike among the copies whose importing
+Recipes share a capability. A product Recipe named `<base>-cloud-run`, `<base>-ecs`
 or `<base>-container-apps` carries each assertion of its host,
 `<target>/server-<service>` at the host's newest version, as the host writes it, byte
 for byte; an assertion of the same name in another Recipe of the target, such as an

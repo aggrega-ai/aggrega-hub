@@ -286,7 +286,13 @@ THE SHARED ENTRIES (--staged, --all)
   which sets a variable from the inject pipe, and the line above the
   block's last line, which sets one from value_env. A copy differing on
   another line is refused, naming both libraries and the line; so is a
-  copy whose block cannot be read that way.
+  copy whose block cannot be read that way. The two escape lines are held
+  among the copies on one engine: a library's engine is the capability of
+  the Recipes and FeatureRecipes importing it by name (terraform, arm or
+  cloudformation, joined with + where several import it), and a copy whose
+  escape lines differ from those of the first copy on its engine is
+  refused, naming both libraries and the line. A library no Recipe imports
+  has no engine, and its escape lines are held to none.
 
   --staged judges each shared library version the commit changes, and the
   environment block whenever it changes one; --all judges all of them. A
@@ -307,7 +313,10 @@ THE HOST'S ASSERTIONS (--staged, --all)
   refused, naming both Recipes, the assertion and the first line that
   differs. An assertion the host does not declare is the product's own,
   and a name another Recipe of the same target declares pairs with
-  nothing: the pairing follows the product's name alone.
+  nothing: the pairing follows the product's name alone. Only an
+  assertion the product carries under a name its host declares is judged:
+  a host's assertion the product leaves out, or carries under another
+  name, is not.
 
   --staged judges each product Recipe version the commit changes, and every
   product of a target and service when the commit changes a version of
@@ -318,7 +327,9 @@ THE SERVICE OUTPUTS (--staged, --all)
   A terraform container Recipe (THE CANONICAL PASS-THROUGH) reads what its
   body outputs through the pass-through's service output, written
       ${module.{{ .context.instance_id }}.service.<field>}
-  in its provides or anywhere else in its recipe.yaml outside a comment.
+  in its provides or anywhere else in its recipe.yaml outside a comment,
+  read as YAML writes one: from a # at a line's start or after a blank,
+  outside quotes, to the line's end.
   The service output carries the whole body module, so tofu validate
   checks no such read. Each <field> must be declared, output "<field>", in
   a file of the entry the Recipe imports under the artifacts key service,
@@ -1023,8 +1034,9 @@ library_entries() {
 # environment_block VDIR DIR — writes to DIR/block the environment block of the
 # first entry of the library version VDIR, from ENV_FIRST through ENV_LAST, the
 # line above PIPE_RECORD and the line above ENV_LAST each replaced by
-# ESCAPE_PLACEHOLDER; refuses, naming what is missing, and returns 1 where the
-# block cannot be read so.
+# ESCAPE_PLACEHOLDER, and those two lines, the escape lines, to DIR/escapes in
+# the order the block holds them; refuses, naming what is missing, and returns 1
+# where the block cannot be read so.
 environment_block() {
   local file found
   library_entries "$1" "$2" || return 1
@@ -1034,7 +1046,7 @@ environment_block() {
     return 1
   fi
   found="$(awk -v first="$ENV_FIRST" -v last="$ENV_LAST" -v record="$PIPE_RECORD" \
-    -v placeholder="$ESCAPE_PLACEHOLDER" -v out="$2/block" '
+    -v placeholder="$ESCAPE_PLACEHOLDER" -v out="$2/block" -v escapes="$2/escapes" '
     function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
     !on && trim($0) == first { on = 1 }
     !on { next }
@@ -1045,7 +1057,10 @@ environment_block() {
       if (!on) { print "first"; exit }
       if (!ended) { print "last"; exit }
       if (!records || (0 in escape)) { print "record"; exit }
-      for (i = 1; i <= n; i++) print ((i in escape) ? placeholder : line[i]) > out
+      for (i = 1; i <= n; i++) {
+        print ((i in escape) ? placeholder : line[i]) > out
+        if (i in escape) print line[i] > escapes
+      }
       print "read"
     }' "$2/1")"
   case "$found" in
@@ -1057,14 +1072,28 @@ environment_block() {
   return 1
 }
 
+# library_engine VDIR — prints the engine of the library version VDIR: the
+# capabilities, joined with +, of the Recipes and FeatureRecipes the index holds
+# that import the library by its name, under any version; nothing for a library
+# none imports.
+library_engine() {
+  local name rc=0
+  name="$(library_name "$1")" || return 0
+  git grep --cached -l -E -e "\\\$import:[[:space:]]*[\"']?$name(:[^#[:space:]\"']*)?#" -- \
+    "$CATALOG_ROOT/recipe/" "$CATALOG_ROOT/feature-recipe/" >"$TMP/library-importers" || rc=$?
+  [ "$rc" -le 1 ] || no_verdict "git cannot search the index for the Recipes importing $name"
+  awk -F/ '{ print $3 }' "$TMP/library-importers" | sort -u | paste -s -d + -
+}
+
 # shared_entries_rule — refuses each shared library version it judges whose
-# entries differ below their preludes, and each shared library whose newest
+# entries differ below their preludes, each shared library whose newest
 # version's environment block differs from the first such library's outside the
-# escape lines (--help, THE SHARED ENTRIES).
+# escape lines, and each whose escape lines differ from those of the first such
+# library on its engine (--help, THE SHARED ENTRIES).
 shared_entries_rule() {
-  local file vdir libdir rc=0 judge_blocks=0 n name has dir first_name ref ref_vdir ref_file line
+  local file vdir libdir rc=0 judge_blocks=0 n name has dir first_name ref ref_vdir ref_file line engine what
   local -a vdirs=() newest=()
-  local -A seen=() newest_of=()
+  local -A seen=() newest_of=() engine_ref=()
   git grep --cached -l -E -e "$ENV_FIRST_PATTERN" -- "$CATALOG_ROOT/mappinglibrary/" \
     "$CATALOG_ROOT/artifactlibrary/" "$CATALOG_ROOT/schemalibrary/" "$CATALOG_ROOT/workloadlibrary/" >"$TMP/shared-files" || rc=$?
   [ "$rc" -le 1 ] || no_verdict "git cannot search the index for the libraries holding the environment block"
@@ -1112,6 +1141,8 @@ shared_entries_rule() {
   for vdir in "${newest[@]}"; do
     dir="$TMP/shared-blocks/${vdir//\//_}"
     environment_block "$vdir" "$dir" || continue
+    engine="$(library_engine "$vdir")"
+    if [ -n "$engine" ] && [ -z "${engine_ref[$engine]+set}" ]; then engine_ref[$engine]="$vdir"; fi
     if [ -z "$ref_vdir" ]; then
       ref_vdir="$vdir"
       ref="$dir/block"
@@ -1122,6 +1153,22 @@ shared_entries_rule() {
     line="$(first_difference "$ref" "$dir/block")"
     [ -n "$line" ] || continue
     refuse "$(library_file "$vdir"): its environment block differs from the one in $ref_file, each the newest version of a library holding the block, at line $line counted from $ENV_FIRST: $ref_file reads $(quoted_line "$ref" "$line") and this library reads $(quoted_line "$dir/block" "$line"). The block is a deliberate near-duplicate across these libraries, every copy reading the same save the line above $PIPE_RECORD and the line above its last line, where each copy writes its engine's escape: make the same change to every copy."
+  done
+  # The escape lines, each held to that of the first copy on the same engine.
+  for vdir in "${newest[@]}"; do
+    dir="$TMP/shared-blocks/${vdir//\//_}"
+    [ -s "$dir/escapes" ] || continue
+    engine="$(library_engine "$vdir")"
+    [ -n "$engine" ] || continue
+    ref_vdir="${engine_ref[$engine]}"
+    [ "$ref_vdir" != "$vdir" ] || continue
+    if library_published "$vdir" && library_published "$ref_vdir"; then continue; fi
+    ref="$TMP/shared-blocks/${ref_vdir//\//_}/escapes"
+    line="$(first_difference "$ref" "$dir/escapes")"
+    [ -n "$line" ] || continue
+    ref_file="$(library_file "$ref_vdir")"
+    if [ "$line" = 1 ]; then what="sets a variable from the inject pipe"; else what="sets one from value_env"; fi
+    refuse "$(library_file "$vdir"): its escape line $line, which $what, differs from the one in $ref_file, each the newest version of a library its $engine Recipes import: $ref_file reads $(quoted_line "$ref" "$line") and this library reads $(quoted_line "$dir/escapes" "$line"). The copies on one engine escape a delivered value alike: make the same change to every copy on $engine."
   done
 }
 
@@ -1240,6 +1287,24 @@ host_assertions_rule() {
 # the instance written as a template action.
 SERVICE_READ_PATTERN='module\.\{\{[^}]*\}\}\.service\.[A-Za-z_][A-Za-z0-9_-]*'
 
+# UNCOMMENT_AWK prints each line of the YAML awk reads with its comment left out:
+# from a # at the line's start or after a blank, outside single and double
+# quotes, to the line's end.
+# shellcheck disable=SC2016 # awk's own $, not the shell's
+UNCOMMENT_AWK='
+  {
+    out = ""; q = ""
+    for (i = 1; i <= length($0); i++) {
+      c = substr($0, i, 1)
+      if (q == "\"" && c == "\\") { out = out c substr($0, i + 1, 1); i++; continue }
+      if (q != "" && c == q) { q = ""; out = out c; continue }
+      if (q == "" && (c == "\"" || c == "\047")) { q = c; out = out c; continue }
+      if (q == "" && c == "#" && (i == 1 || substr($0, i - 1, 1) ~ /[ \t]/)) break
+      out = out c
+    }
+    print out
+  }'
+
 # SERVICE_IMPORT_REF_AWK prints the reference the $import under the artifacts key
 # service names, in the recipe.yaml awk reads, written inline or on a line of its
 # own below service:.
@@ -1345,7 +1410,7 @@ service_outputs_rule() {
   done <"$TMP/service-output-paths"
   for vdir in ${vdirs[@]+"${vdirs[@]}"}; do
     staged_blob "$vdir/recipe.yaml" "$TMP/outputs-recipe.yaml" || continue
-    { grep -v -E '^[[:space:]]*#' "$TMP/outputs-recipe.yaml" | grep -o -E "$SERVICE_READ_PATTERN" |
+    { awk "$UNCOMMENT_AWK" "$TMP/outputs-recipe.yaml" | grep -o -E "$SERVICE_READ_PATTERN" |
       sed 's/^.*\.service\.//' | sort -u; } >"$TMP/outputs-read"
     [ -s "$TMP/outputs-read" ] || continue
     is_container "$vdir" || continue
@@ -2965,6 +3030,7 @@ ST_CASES=(
   st_shared_entry_drifted
   st_shared_block_drifted
   st_shared_block_escapes_differ
+  st_shared_escape_line_drifted
   st_host_assertion_drifted
   st_host_assertion_identical
   st_host_assertion_name_alone
@@ -4813,16 +4879,54 @@ st_shared_block_drifted() {
     "$b/library.yaml: its environment block differs from the one in $a/library.yaml"
 }
 
-# The same two libraries, their blocks differing on the escape lines alone, and
-# each library's entries differing in their preludes alone.
+# st_importers — commits in ST_REPO a terraform Recipe importing ProbeArguments,
+# another importing ProbeMoreArguments and an arm Recipe importing
+# ProbeParameters, which give those libraries their engines.
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+st_importers() {
+  local cap name lib dir
+  while read -r cap name lib; do
+    dir="$ST_REPO/$CATALOG_ROOT/recipe/$cap/$name/1.0.0"
+    mkdir -p "$dir" &&
+      printf '%s\n' "apiVersion: aggrega.ai/v1beta1" "kind: Recipe" "metadata:" "  name: $name" "spec:" \
+        "  valuesMapping:" "    \$import: $lib#/mappings/FirstArguments" >"$dir/recipe.yaml" || return 1
+  done <<'END_OF_IMPORTERS'
+terraform probe-first ProbeArguments
+terraform probe-second ProbeMoreArguments
+arm probe-third ProbeParameters
+END_OF_IMPORTERS
+  git -C "$ST_REPO" add -- "$CATALOG_ROOT/recipe" && git -C "$ST_REPO" commit -q -m importers
+}
+
+# Three libraries, two on terraform and one on arm, their blocks differing on the
+# escape lines alone, those lines alike on each engine, and each library's entries
+# differing in their preludes alone.
 # shellcheck disable=SC2329 # a case, run by name from ST_CASES
 st_shared_block_escapes_differ() {
-  local a="$CATALOG_ROOT/mappinglibrary/probe-arguments/1.0.0" b="$CATALOG_ROOT/mappinglibrary/probe-parameters/1.0.0"
-  { st_repo && st_shared_library probe-arguments/1.0.0 ProbeArguments terraform &&
+  local a="$CATALOG_ROOT/mappinglibrary/probe-arguments/1.0.0" b="$CATALOG_ROOT/mappinglibrary/probe-more-arguments/1.0.0"
+  local c="$CATALOG_ROOT/mappinglibrary/probe-parameters/1.0.0"
+  { st_repo && st_importers && st_shared_library probe-arguments/1.0.0 ProbeArguments terraform &&
+    st_shared_library probe-more-arguments/1.0.0 ProbeMoreArguments terraform &&
     st_shared_library probe-parameters/1.0.0 ProbeParameters arm &&
-    git -C "$ST_REPO" add -- "$a" "$b"; } || { st_broken "stage two libraries"; return; }
+    git -C "$ST_REPO" add -- "$a" "$b" "$c"; } || { st_broken "stage three libraries"; return; }
   st_run --staged
-  st_passed "shared libraries differing in their entries' preludes and their blocks' escape lines alone"
+  st_passed "shared libraries differing in their entries' preludes and their blocks' escape lines alone, each engine's copies alike"
+}
+
+# The same three libraries, the second terraform copy's inject-pipe escape line
+# escaping every value rather than the component's own alone.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_shared_escape_line_drifted() {
+  local a="$CATALOG_ROOT/mappinglibrary/probe-arguments/1.0.0" b="$CATALOG_ROOT/mappinglibrary/probe-more-arguments/1.0.0"
+  local c="$CATALOG_ROOT/mappinglibrary/probe-parameters/1.0.0"
+  { st_repo && st_importers && st_shared_library probe-arguments/1.0.0 ProbeArguments terraform &&
+    st_shared_library probe-more-arguments/1.0.0 ProbeMoreArguments terraform &&
+    st_shared_library probe-parameters/1.0.0 ProbeParameters arm &&
+    sed -i 's/{{ if hasKey [^}]*}}/{{ if true }}/' "$ST_REPO/$b/library.yaml" &&
+    git -C "$ST_REPO" add -- "$a" "$b" "$c"; } || { st_broken "stage three libraries"; return; }
+  st_run --staged
+  st_caught "an escape line differing from the other copy's on its engine" 1 \
+    "$b/library.yaml: its escape line 1, which sets a variable from the inject pipe, differs from the one in $a/library.yaml"
 }
 
 # st_assertion_recipe DIR TEXT [ASSERTION] — writes in ST_REPO the Recipe version
