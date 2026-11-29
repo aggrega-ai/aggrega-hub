@@ -2957,9 +2957,10 @@ leaves `${` as written for the references neighbours publish; and
 `ContainerAppParameters` writes a value opening with `[` and closing with `]` opening
 with `[[`, which Azure Resource Manager reads as a literal `[`. From
 `CloudRunArguments`, `EcsFargateArguments` and `ContainerAppArguments` 1.1.1 and
-`ContainerAppParameters` 1.2.0, a value an entry of the component's own inject block
-writes is escaped the same way, while one it reads from the component's `provides`,
-like a value a connection or an attachment delivers, is written whole. Each copy
+`ContainerAppParameters` 1.2.0, an environment variable an entry of the component's
+own inject block writes is escaped the same way, while one it reads from the
+component's `provides`, like a value a connection or an attachment delivers, is written
+whole; a file the component's own inject block delivers is written as it stands. Each copy
 writes its escape on two lines, the line setting a variable from the inject pipe and
 the line setting one from `value_env`, and the environment's lines read the same in
 every copy save those two. The Fargate size table and the schedule
