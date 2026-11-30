@@ -2991,9 +2991,11 @@ writing an inject block takes its place, as it takes the place of `socket_env`'s
 and since no inject entry reads an attachment, a referenced secret that connection
 carries at a slot the local names halts, naming the inject block. A connection
 taking the defaults and carrying no `core/referenced-secret` attachment at a slot
-the local names halts, naming the slot, and so does a variable another source
-delivers as well, naming both. A referenced secret a connection carries at any other
-slot halts, naming the connection, as it does wherever no Recipe names one.
+the local names gets no variable for that slot, its other defaults delivered as
+ever: whether the credential is required is the Component's to say, in its own
+declaration or an assertion of the Recipe consuming it. A variable another source
+delivers as well halts, naming both. A referenced secret a connection carries at any
+other slot halts, naming the connection, as it does wherever no Recipe names one.
 `socket_secret_env` is read from `CloudRunArguments`, `EcsFargateArguments`,
 `ContainerAppArguments` and `ContainerAppParameters` 1.2.0 and `EcsFargateFragment`
 1.2.0, the Terraform bodies of 1.2.0 rendering what the arguments admit.
