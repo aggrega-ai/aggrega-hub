@@ -2866,12 +2866,14 @@ does not declare reads as empty rather than stopping the build:
 | `gpu` | `{"count": 1, "type": <accelerator>}`, read on Cloud Run alone |
 | `artifact_files` | a JSON object mapping each path a file is mounted at to the artifact holding the file, read on Cloud Run and Container Apps through Terraform ("The routes" below) |
 | `artifact_env` | a JSON object mapping each variable to the artifact holding its value, read on the three Terraform services ("The routes" below) |
+| `socket_secret_env` | a JSON object mapping each socket whose connections carry a referenced secret the Recipe delivers by default to an object mapping each variable to the slot of the connection holding it, read on every container target ("A connection's referenced secret" below) |
 
-A local holds a string, so `value_env`, `socket_env`, `gpu`, `artifact_files` and
-`artifact_env` are written as JSON text. A target that cannot realize a local
-refuses it by name where it is declared: the Amazon ECS entries refuse `probe_path`,
-`gpu` and `artifact_files`, and Container Apps refuses `gpu`. A refusal is the build
-halting with an error naming what to remove, never a silent drop.
+A local holds a string, so `value_env`, `socket_env`, `socket_secret_env`, `gpu`,
+`artifact_files` and `artifact_env` are written as JSON text. A target that cannot
+realize a local refuses it by name where it is declared: the Amazon ECS entries
+refuse `probe_path`, `gpu` and `artifact_files`, and Container Apps refuses `gpu`. A
+refusal is the build halting with an error naming what to remove, never a silent
+drop.
 
 **The fixed pass-through.** A Terraform container Recipe's `module/main.tf` is
 `scripts/container-pass-through/main.tf`, byte for byte: it takes `config` as a
@@ -2958,19 +2960,52 @@ holds `postgresql://10.0.0.5:5432/orders`. A literal `${` or `%{` in an artifact
 written `$${` or `%%{`, as a Recipe writes an author's text into one with `replace`.
 The body drops the artifact's leading lines opening with `#`, which carry the build
 provenance the terraform provider writes atop an artifact, and a variable's final
-newline, so a text whose first line must open with `#` cannot travel this way. A file
-is mounted as a file entry is on its target and held to the same rules, together with
-the files the pipe carries; a variable is held to the environment's rules, a name the
-service sets itself and a variable another source delivers among them. `uses`
-carries every key a connection publishes; a credential an attachment carries reaches
-the container as a variable of its own, never through `uses`. Amazon ECS takes
-`artifact_env` alone and refuses `artifact_files` by name; CloudFormation and Azure
-Resource Manager carry no route, so a product whose configuration needs one has no
-Recipe on those targets. The vendor gate holds each route artifact to its module
+newline, so a text whose first line must open with `#` cannot travel this way. A
+file is mounted as a file entry is on its target and held to the same rules,
+together with the files the pipe carries; a variable is held to the environment's
+rules, a name the service sets itself and a variable another source delivers among
+them. `uses` carries every key a connection publishes, a key its target declares
+sensitive among them: an artifact reading such a key writes its value into the
+service definition and the Terraform state, as a `socket_env` default carrying one
+does. A referenced secret, the component's own or one a connection carries at a slot
+`socket_secret_env` names, reaches the container as a variable read from the secret
+store, never through `uses`. Amazon ECS takes `artifact_env` alone and refuses
+`artifact_files` by name; CloudFormation and Azure Resource Manager carry no route,
+so a product whose configuration needs one has no Recipe on those targets;
+`EcsFargateFragment` and `ContainerAppParameters` neither read nor refuse
+`artifact_files` and `artifact_env`, so a Recipe declaring either there gets neither
+the route nor a refusal. The vendor gate holds each route artifact to its module
 directory and to what OpenTofu reads ("The routes" under "Proving a cloud Recipe").
+
+**A connection's referenced secret.** A credential a product presents to what a
+connection reaches, such as a model's key, is a `core/referenced-secret` attachment
+written on that connection, at a slot its socket declares. `socket_secret_env`
+names, for each socket, the variables a connection on it delivers by default and the
+slot of that connection holding each, such as `{"model": {"OPENAI_API_KEY":
+"credential"}}`; the variable is read from the target's secret store, a Secret
+Manager secret version on Cloud Run, a key of an AWS Secrets Manager secret on
+Amazon ECS through Terraform and CloudFormation, a Key Vault secret on Container
+Apps through Terraform and Azure Resource Manager, and its value is never written
+into the configuration, the template or the state. It is a default: a connection
+writing an inject block takes its place, as it takes the place of `socket_env`'s,
+and since no inject entry reads an attachment, a referenced secret that connection
+carries at a slot the local names halts, naming the inject block. A connection
+taking the defaults and carrying no `core/referenced-secret` attachment at a slot
+the local names halts, naming the slot, and so does a variable another source
+delivers as well, naming both. A referenced secret a connection carries at any other
+slot halts, naming the connection, as it does wherever no Recipe names one.
+`socket_secret_env` is read from `CloudRunArguments`, `EcsFargateArguments`,
+`ContainerAppArguments` and `ContainerAppParameters` 1.2.0 and `EcsFargateFragment`
+1.2.0, the Terraform bodies of 1.2.0 rendering what the arguments admit.
 
 **Behaviours of the Container Apps entries.**
 
+- On Terraform, `infra.overrides.workload_profile_name` names the workload profile an app or job is
+  placed on, and is written only while it is set. A workload-profiles environment, the default kind,
+  reports `Consumption` for an app or job on its default profile, so a workload-profiles environment
+  needs the key set to `Consumption` for a re-apply to plan no change; a Consumption-only environment
+  takes no profile, and the key stays unset there. `ContainerAppArguments` and `ContainerAppModule`
+  read it from 1.2.0.
 - On Azure Resource Manager a value declared sensitive halts the build, naming
   the parameters, when an inject block, the component's own or a connection's,
   delivers it into a variable. A connection whose target publishes such a `provides`
