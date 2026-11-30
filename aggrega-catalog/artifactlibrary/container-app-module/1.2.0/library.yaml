@@ -59,22 +59,28 @@ spec:
     # same name reads the same attachments and halts, naming the attachment,
     # on what Container Apps would refuse, so a body renders only attachments
     # that entry admitted.
-    #   - Each core/referenced-secret attachment adds one secret to the app or
-    #     job, named after the variable the attachment's key names, in
+    #   - Each core/referenced-secret attachment adds one secret to the app
+    #     or job, named after the variable the attachment's key names, in
     #     lowercase with each underscore a hyphen, holding a Key Vault
-    #     reference to the secret whose resource ID the attachment publishes,
-    #     and one variable of the container reading that secret. Container
-    #     Apps resolves the reference with the first identity of identity_ids,
-    #     so the value is held in Key Vault and never in the configuration or
-    #     Terraform state. The reference names the secret at the vault's own
-    #     address, which differs between Azure clouds, so the body reads the
-    #     vault's address when Terraform plans, with an azurerm_key_vault data
-    #     source over the vault's name and resource group; it is looked up in
-    #     the subscription Terraform runs against, where the identity running
-    #     Terraform reads it, and the subscription the resource ID names is not
-    #     read, so a vault in another subscription fails when Terraform plans. Container Apps makes no new revision when only a
-    #     secret changes, so a changed value reaches the container when its
-    #     replicas next restart.
+    #     reference to the secret whose resource ID the attachment
+    #     publishes, and one variable of the container reading that secret.
+    #     Container Apps resolves the reference with the first identity of
+    #     identity_ids, so the value is held in Key Vault and never in the
+    #     configuration or Terraform state. The reference names the secret
+    #     at the vault's own address, which differs between Azure clouds, so
+    #     the body reads the vault's address when Terraform plans, with an
+    #     azurerm_key_vault data source over the vault's name and resource
+    #     group; it is looked up in the subscription Terraform runs against,
+    #     where the identity running Terraform reads it, and the
+    #     subscription the resource ID names is not read, so a vault in
+    #     another subscription fails when Terraform plans. Container Apps
+    #     makes no new revision when only a secret changes, so a changed
+    #     value reaches the container when its replicas next restart. A
+    #     core/referenced-secret attachment a connection carries at a slot
+    #     the importing Recipe's local socket_secret_env names, the
+    #     arguments having checked it, adds its variable the same way, named
+    #     as that local names it; a connection writing an inject block adds
+    #     none.
     #   - A core/public-ingress attachment, on an app alone, makes its
     #     ingress external: the app is published at its environment's inbound
     #     address, on the internet where the environment is public and inside
@@ -110,11 +116,16 @@ spec:
     # per key of environment, in the key order Terraform iterates a map in,
     # at the cpu and memory config carries, a size of the environment's
     # Consumption workload profile chosen where config is rendered. The app
-    # or job names no workload profile, so Container Apps places it on that
-    # profile, and the operator's environment decides the network its egress
-    # leaves through and where its logs go: Container Apps sets a log
-    # destination on the environment, and an app or a job takes none of its
-    # own.
+    # or job names no workload profile unless
+    # infra.overrides.workload_profile_name sets one, the Release's own
+    # reading of its environment: Azure reports Consumption for an app or
+    # job on a workload-profiles environment's default profile, so a
+    # workload-profiles environment needs it set to Consumption for a
+    # re-apply to plan no change, and a Consumption-only environment takes
+    # none. Unnamed, Container Apps places it on that profile, and the
+    # operator's environment decides the network its egress leaves through
+    # and where its logs go: Container Apps sets a log destination on the
+    # environment, and an app or a job takes none of its own.
     #
     # Identities and the registry. The app or job is given the user-assigned
     # identities identity_ids names, and those named for the registry, which
@@ -181,6 +192,7 @@ spec:
     # without an attachment keeps its bytes.
     App:
       main.tf: |
+        {{- $profile := toString (optional (optional (optional . "infra" dict) "overrides" dict) "workload_profile_name" "") -}}
         {{- $routes := or (toString (optional .locals "artifact_files" "")) (toString (optional .locals "artifact_env" "")) -}}
         {{- $public := false -}}
         {{- $host := "" -}}
@@ -201,6 +213,22 @@ spec:
         {{- end -}}
         {{- end -}}
         {{- $cert := toString (optional (optional (optional . "infra" dict) "overrides" dict) "container_app_environment_certificate_id" "") -}}
+        {{- with toString (optional .locals "socket_secret_env" "") -}}
+        {{- $socketSecretEnv := fromJson . -}}
+        {{- if kindIs "map" $socketSecretEnv -}}
+        {{- range $alias, $edge := $.context.uses -}}
+        {{- if not $edge.inject -}}
+        {{- range $var, $slot := (optional $socketSecretEnv (toString $edge.socket) dict) -}}
+        {{- $p := default dict (optional (default dict (optional (default dict (optional $edge "features" dict)) $slot dict)) "provides" dict) -}}
+        {{- $ref := splitList "/" (toString (optional $p "name" "")) -}}
+        {{- if eq (len $ref) 11 -}}
+        {{- $_ := set $secrets $var (dict "name" (lower (replace "_" "-" $var)) "group" (index $ref 4) "vault" (index $ref 8) "secret" (index $ref 10)) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- end -}}
+        {{- end -}}
+        {{- end -}}
+        {{- end -}}
         # required_providers pins hashicorp/azurerm so the engine installs a provider whose
         # resource schema this module was written against. It is a range rather than an
         # exact version because every Azure module in one root configuration shares one
@@ -332,6 +360,9 @@ spec:
           resource_group_name          = var.config.resource_group_name
           container_app_environment_id = var.config.container_app_environment_id
           revision_mode                = "Single"
+        {{- if $profile }}
+          workload_profile_name        = {{ toJson $profile }}
+        {{- end }}
 
           dynamic "identity" {
             for_each = length(local.identity_ids) > 0 ? [1] : []
@@ -556,6 +587,7 @@ spec:
     # and id, the job's resource ID.
     Job:
       main.tf: |
+        {{- $profile := toString (optional (optional (optional . "infra" dict) "overrides" dict) "workload_profile_name" "") -}}
         {{- $routes := or (toString (optional .locals "artifact_files" "")) (toString (optional .locals "artifact_env" "")) -}}
         {{- $secrets := dict -}}
         {{- range $name, $a := default dict (optional . "features" dict) -}}
@@ -565,6 +597,22 @@ spec:
         {{- $ref := splitList "/" (toString (optional $p "name" "")) -}}
         {{- if eq (len $ref) 11 -}}
         {{- $_ := set $secrets $var (dict "name" (lower (replace "_" "-" $var)) "group" (index $ref 4) "vault" (index $ref 8) "secret" (index $ref 10)) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- end -}}
+        {{- with toString (optional .locals "socket_secret_env" "") -}}
+        {{- $socketSecretEnv := fromJson . -}}
+        {{- if kindIs "map" $socketSecretEnv -}}
+        {{- range $alias, $edge := $.context.uses -}}
+        {{- if not $edge.inject -}}
+        {{- range $var, $slot := (optional $socketSecretEnv (toString $edge.socket) dict) -}}
+        {{- $p := default dict (optional (default dict (optional (default dict (optional $edge "features" dict)) $slot dict)) "provides" dict) -}}
+        {{- $ref := splitList "/" (toString (optional $p "name" "")) -}}
+        {{- if eq (len $ref) 11 -}}
+        {{- $_ := set $secrets $var (dict "name" (lower (replace "_" "-" $var)) "group" (index $ref 4) "vault" (index $ref 8) "secret" (index $ref 10)) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- end -}}
         {{- end -}}
         {{- end -}}
         {{- end -}}
@@ -700,6 +748,9 @@ spec:
           resource_group_name          = var.config.resource_group_name
           container_app_environment_id = var.config.container_app_environment_id
           replica_timeout_in_seconds   = var.config.replica_timeout_in_seconds
+        {{- if $profile }}
+          workload_profile_name        = {{ toJson $profile }}
+        {{- end }}
 
           dynamic "schedule_trigger_config" {
             for_each = var.config.schedule == null ? [] : [var.config.schedule]
