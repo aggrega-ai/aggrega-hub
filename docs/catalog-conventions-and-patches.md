@@ -3005,7 +3005,7 @@ slot halts, naming the connection, as it does wherever no Recipe names one.
   reports `Consumption` for an app or job on its default profile, so a workload-profiles environment
   needs the key set to `Consumption` for a re-apply to plan no change; a Consumption-only environment
   takes no profile, and the key stays unset there. `ContainerAppArguments` and `ContainerAppModule`
-  read it from 1.2.0.
+  read it from 1.1.0.
 - On Azure Resource Manager a value declared sensitive halts the build, naming
   the parameters, when an inject block, the component's own or a connection's,
   delivers it into a variable. A connection whose target publishes such a `provides`
