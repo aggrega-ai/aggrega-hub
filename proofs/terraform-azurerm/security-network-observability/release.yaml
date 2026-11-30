@@ -11,34 +11,63 @@ spec:
   aggregate: ./aggregate.yaml
   manifest: ./manifest.yaml
   boundaries:
-    # The Key Vault, DNS record and Front Door bodies need azurerm 5.14 or
-    # later, so their boundary is a Terraform root of its own, with a server on
-    # Container Apps of its own reading them; the Container Apps body admits
-    # azurerm 5 as well. The DNS record set api is written into the
-    # operator's Azure DNS zone example.com, in the resource group example-rg,
-    # with metadata naming its environment. The vault runs on the premium
-    # tier, keeping deleted contents for 30 days under purge protection. Its
-    # public network access is off, so clients reach it through the
-    # operator's private endpoint, and it authorizes access with Azure
-    # role-based access control, so the server reads its secrets as its
-    # managed identity, under a role assignment the operator makes. The Front
-    # Door profile, in example-rg, runs on the Premium tier, forwarding to the
-    # record's name, with the operator's web application firewall policy
-    # inspecting every request. The Application Insights component, in
-    # example-rg and of type other, stores its telemetry in the operator's Log
-    # Analytics workspace, keeps half of what it is sent, and ingests only
-    # telemetry authenticated with Microsoft Entra ID, so the server sends as
-    # its managed identity, under the Monitoring Metrics Publisher role the
-    # operator assigns it on the component. The vault, the record set, the
-    # profile and the component each carry a tag holding ${, %{ and a double
-    # quote, which reaches Azure as written. The server on Container Apps
-    # pulls its image with a user-assigned identity.
+    # Two directories, so two Terraform root configurations, each applied on
+    # its own, observability first. The Key Vault, DNS record, Front Door and
+    # Application Insights bodies need azurerm 5.14 or later, and the
+    # Container Apps body admits azurerm 5 as well, so both roots take
+    # azurerm 5. The observability root creates the Application Insights
+    # component, in example-rg and of type other, which stores its telemetry
+    # in the operator's Log Analytics workspace, keeps half of what it is
+    # sent, and ingests only telemetry authenticated with Microsoft Entra ID,
+    # so the server sends as its managed identity, under the Monitoring
+    # Metrics Publisher role the operator assigns it on the component. Once
+    # that root is applied, the operator stores the component's connection
+    # string in the Key Vault secret applicationinsights-connection-string of
+    # the vault example-vault, and then applies azurerm5, whose server reads
+    # that secret when Container Apps creates it. The connection to the
+    # component reads nothing, so neither root reads the other's outputs.
+    #
+    # In azurerm5 the DNS record set api is written into the operator's Azure
+    # DNS zone example.com, in the resource group example-rg, with metadata
+    # naming its environment. The vault runs on the premium tier, keeping
+    # deleted contents for 30 days under purge protection. Its public network
+    # access is off, so clients reach it through the operator's private
+    # endpoint, and it authorizes access with Azure role-based access
+    # control, so the server reads its secrets as its managed identity, under
+    # a role assignment the operator makes. The Front Door profile, in
+    # example-rg, runs on the Premium tier, forwarding to the record's name,
+    # with the operator's web application firewall policy inspecting every
+    # request. The vault, the record set, the profile and the component each
+    # carry a tag holding ${, %{ and a double quote, which reaches Azure as
+    # written. The server on Container Apps pulls its image with a
+    # user-assigned identity. Its APPLICATIONINSIGHTS_CONNECTION_STRING reads
+    # the app's secret applicationinsights-connection-string, a reference to
+    # the Key Vault secret above at the vault's address, which Terraform reads
+    # from the vault when it plans, resolved by Container Apps with the
+    # identity identity_ids names first, so the configuration carries a
+    # reference to the secret and never the string.
     #
     # Every subscription-specific value is a placeholder: the subscription is
     # 00000000-0000-0000-0000-000000000000, and the resource group, DNS zone,
-    # firewall policy, Log Analytics workspace, Container Apps environment,
-    # managed identity and container registry stand for ones the operator
-    # already has.
+    # firewall policy, Log Analytics workspace, the vault example-vault,
+    # Container Apps environment, managed identity and container registry
+    # stand for ones the operator already has.
+    observability:
+      directory: observability
+      components:
+        insights:
+          infra:
+            overrides:
+              resource_group_name: example-rg
+              location: westeurope
+              workspace_id: /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example-rg/providers/Microsoft.OperationalInsights/workspaces/example-workspace
+              application_type: other
+              sampling_percentage: 50
+              local_authentication_enabled: false
+              tags:
+                environment: production
+                note: '${not-interpolated} "quoted" %{not-directive}'
+
     azurerm5:
       directory: azurerm5
       components:
@@ -74,20 +103,11 @@ spec:
                 environment: production
                 note: '${not-interpolated} "quoted" %{not-directive}'
 
-        insights:
-          infra:
-            overrides:
-              resource_group_name: example-rg
-              location: westeurope
-              workspace_id: /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example-rg/providers/Microsoft.OperationalInsights/workspaces/example-workspace
-              application_type: other
-              sampling_percentage: 50
-              local_authentication_enabled: false
-              tags:
-                environment: production
-                note: '${not-interpolated} "quoted" %{not-directive}'
-
         api:
+          features:
+            insights_connection_string:
+              infra:
+                origin: /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example-rg/providers/Microsoft.KeyVault/vaults/example-vault/secrets/applicationinsights-connection-string
           infra:
             image: example.azurecr.io/example/api:1.0.0
             port: 8080
