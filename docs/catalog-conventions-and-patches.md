@@ -2965,17 +2965,21 @@ file is mounted as a file entry is on its target and held to the same rules,
 together with the files the pipe carries; a variable is held to the environment's
 rules, a name the service sets itself and a variable another source delivers among
 them. `uses` carries every key a connection publishes, a key its target declares
-sensitive among them: an artifact reading such a key writes its value into the
-service definition and the Terraform state, as a `socket_env` default carrying one
-does. A referenced secret, the component's own or one a connection carries at a slot
-`socket_secret_env` names, reaches the container as a variable read from the secret
-store, never through `uses`. Amazon ECS takes `artifact_env` alone and refuses
-`artifact_files` by name; CloudFormation and Azure Resource Manager carry no route,
-so a product whose configuration needs one has no Recipe on those targets;
-`EcsFargateFragment` and `ContainerAppParameters` neither read nor refuse
-`artifact_files` and `artifact_env`, so a Recipe declaring either there gets neither
-the route nor a refusal. The vendor gate holds each route artifact to its module
-directory and to what OpenTofu reads ("The routes" under "Proving a cloud Recipe").
+sensitive among them, so a route on a component one of whose connections publishes
+such a key halts the build, whether or not an artifact reads it: the values mapping
+then reads a value declared sensitive, and the terraform provider refuses with
+E0291, naming the module input `config` the value would be written into as a
+literal, as it does for a `socket_env` default naming such a key. Such a credential
+reaches the container from a secret store instead: a `core/referenced-secret` on the
+component, or one a connection carries at a slot `socket_secret_env` names, each
+read as a variable from the secret store, never through `uses`. Amazon ECS takes
+`artifact_env` alone and refuses `artifact_files` by name; CloudFormation and Azure
+Resource Manager carry no route, so a product whose configuration needs one has no
+Recipe on those targets; `EcsFargateFragment` and `ContainerAppParameters` neither
+read nor refuse `artifact_files` and `artifact_env`, so a Recipe declaring either
+there gets neither the route nor a refusal. The vendor gate holds each route
+artifact to its module directory and to what OpenTofu reads ("The routes" under
+"Proving a cloud Recipe").
 
 **A connection's referenced secret.** A credential a product presents to what a
 connection reaches, such as a model's key, is a `core/referenced-secret` attachment
