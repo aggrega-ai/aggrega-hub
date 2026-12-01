@@ -1,0 +1,364 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: dify-sandbox-ecs
+  version: 1.0.0
+  description: >
+    The Dify code sandbox, which runs the code of a workflow's code nodes for
+    the API server and the task worker, as one Amazon ECS service on Fargate
+    keeping one task of langgenius/dify-sandbox at infra.engine_version
+    running, listening on infra.port, at the smallest Fargate size meeting
+    infra.compute, on the catalog's shared Amazon ECS body. Reach for it in
+    an AWS account with an ECS cluster and a VPC: the cluster, subnets,
+    security groups and execution role are the operator's, each required
+    under infra.overrides.
+
+    It publishes host from infra.overrides.host, the name the operator points
+    at an address answering on infra.port, with that port and protocol http;
+    unset, host is empty. Its egress leaves through the proxy its ssrf_proxy
+    connection reaches, in this boundary or another: HTTP_PROXY and
+    HTTPS_PROXY are composed from the host and port that proxy publishes. A
+    core/referenced-secret attached at code_execution_key with values.key
+    API_KEY is the execution key, which Amazon ECS reads from the key API_KEY
+    of the AWS Secrets Manager secret it names; unattached, the sandbox keeps
+    the key its image holds, the development literal dify-sandbox, and any
+    other attachment there is refused.
+
+    Fargate writes no file into a container, so values.python_packages is
+    refused by name, as is an infra.overrides key this Recipe does not read.
+    core/public-ingress, bound to terraform/public-ingress-ecs, publishes it
+    at a host name on the operator's Application Load Balancer.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-agent/dify-sandbox:1.0.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   cluster             - string (config.cluster), required
+  #   subnet_ids          - []string (config.subnet_ids), required
+  #   vpc_security_groups - []string (config.security_groups), required
+  #   execution_role_arn  - string (config.execution_role_arn), required
+  #   task_role_arn       - string (config.task_role_arn)
+  #   assign_public_ip    - bool (config.assign_public_ip; default false)
+  #   target_group_arn    - string (config.target_group_arn)
+  #   awslogs_group       - string (config.awslogs_group)
+  #   listener_arn        - string (the listener rule's listener_arn), with core/public-ingress
+  #   vpc_id              - string (the target group's vpc_id), with core/public-ingress
+  #   priority            - integer (the listener rule's priority), with core/public-ingress
+  #   certificate_arn     - string (the listener certificate's certificate_arn), with core/public-ingress
+  #   host                - string (published as provides.host; not passed to the body)
+  #
+  # Each key marked "with core/public-ingress" is read into this Recipe's
+  # local of the same name, which terraform/public-ingress-ecs reads and
+  # writes to the argument named in brackets, of its aws_lb_listener_rule,
+  # aws_lb_target_group or aws_lb_listener_certificate; host is read into the
+  # local operator_host; every other key is passed to the key of the body's
+  # config named in brackets, which EcsFargateModule's Service body
+  # documents. Each is read as terraform/server-ecs reads it, under the same
+  # name, host as terraform/valkey-elasticache and the other Recipes
+  # publishing an address read it: the cluster, the network, the roles and
+  # the load balancer are provisioned outside this Release, and this Recipe
+  # never chooses one for the operator. subnet_ids are the subnets the tasks
+  # are placed in, through which a proxy reached at a private address is
+  # reached, and vpc_security_groups decide what reaches the tasks and what
+  # they reach. The execution role is what Amazon ECS pulls the image with,
+  # writes the container's logs to awslogs_group with, and reads the
+  # execution key's secret with, so the operator allows it
+  # secretsmanager:GetSecretValue on it, and kms:Decrypt on a customer
+  # managed key encrypting it; no IAM policy is emitted. target_group_arn
+  # registers each task's port, infra.port, with a target group of the
+  # operator's load balancer, whose listener and health check are the
+  # operator's. Any other infra.overrides key halts the build, by the
+  # assertion below, since EcsFargateArguments refuses no key it does not
+  # read.
+  #
+  # The address. The Amazon ECS body outputs the service's name and ARN and
+  # no address, so the address a consumer reaches the server at is the
+  # operator's deterministic pointer: infra.overrides.host, a DNS name or an
+  # IP literal alone, which the operator points outside the Release at an
+  # address answering on infra.port, such as the operator's load balancer
+  # with a listener on that port forwarding to the target group
+  # target_group_arn names. host publishes that name, port infra.port and
+  # protocol http, as helm/dify-sandbox publishes its Service. The compiler
+  # pipes the name as text and looks nothing up, and this Recipe emits no DNS
+  # record for it. While the Release sets no host, host is empty, so the
+  # operator sets it for Dify's API server and worker to reach the sandbox.
+  # The address is independent of a core/public-ingress attachment's
+  # infra.host, the public name the attachment's listener rule matches.
+  #
+  # Public ingress. A core/public-ingress attachment on the component, bound
+  # to terraform/public-ingress-ecs, publishes the server at the attachment's
+  # host name on the operator's Application Load Balancer: that FeatureRecipe
+  # renders a target group of target type ip in the VPC vpc_id names and a
+  # listener rule on the listener listener_arn names, at priority where it is
+  # set, and, where certificate_arn is set, adds that certificate to the
+  # listener, all as terraform/server-ecs describes. EcsFargateArguments
+  # registers the service's tasks' port with that target group, which
+  # replaces target_group_arn, so target_group_arn beside the attachment
+  # halts, naming both, and so does a second attachment. The sandbox checks
+  # the execution key on every request but its health check, so a published
+  # sandbox runs the code of whoever holds that key. Without a
+  # core/public-ingress attachment nothing reads the public-ingress keys, so
+  # each halts the build by name, and each is checked for its form, by the
+  # assertions below.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the locals native_ingress, listener_arn, vpc_id, priority and
+  # certificate_arn, each written as terraform/server-ecs writes it.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.worker_timeout and values.enable_network, delivered as
+  #     WORKER_TIMEOUT and ENABLE_NETWORK as the locals below say;
+  #     infra.engine_version as the tag of langgenius/dify-sandbox, the image
+  #     the task runs, since the Component declares no infra.image; infra.port
+  #     as the container's port, as SANDBOX_PORT, the variable the sandbox
+  #     listens on, and as the port published; infra.compute.cpu and
+  #     infra.compute.memory as the Fargate size
+  #     EcsFargateArguments#/mappings/ServiceArguments chooses; the overrides
+  #     above; the ssrf_proxy connection and the code_execution_key slot, as
+  #     below; env entries of an inject block, each a variable; a
+  #     core/referenced-secret attachment on the component beside the
+  #     execution key, one more variable, and a core/referenced-secret-set
+  #     attachment, one more for each key it lists, each read from the AWS
+  #     Secrets Manager secret it names; and a core/public-ingress
+  #     attachment, as above.
+  #   refused — values.python_packages, an infra.overrides key this Recipe
+  #     does not read, a public-ingress key without the attachment or of
+  #     another form, a host that is no bare DNS name or IP literal, and an
+  #     attachment at code_execution_key other than a core/referenced-secret
+  #     naming API_KEY, by the assertions below; more than one ssrf_proxy
+  #     connection, and one whose target publishes no host or no port, where
+  #     the artifact proxy-url below renders; infra.replicas and
+  #     infra.published_port, which the Component does not declare, so aggrega
+  #     pull refuses each by name, and EcsFargateArguments renders the
+  #     service's desired count as 1, as helm/dify-sandbox runs one replica;
+  #     and, by EcsFargateArguments, a size no Fargate task size meets, a
+  #     component name Amazon ECS does not take, an arg or custom-mechanism
+  #     inject entry, since no command line is rendered, a variable another
+  #     source delivers, target_group_arn beside a core/public-ingress
+  #     attachment and a second such attachment, and a referenced secret
+  #     naming no Secrets Manager secret's ARN.
+  #   not read — nothing else: the Component declares no other value or infra
+  #     key.
+  #
+  # The requirements file. The sandbox installs the requirements it reads
+  # from /dependencies/python-requirements.txt before it accepts work, a file
+  # its image keeps empty, and no variable names them; helm/dify-sandbox
+  # mounts the declared ones there. Fargate writes no file into a container,
+  # and EcsFargateArguments delivers none, so the requirements could reach
+  # the sandbox only as a file this realization cannot place: a
+  # values.python_packages listing any halts the build, by the assertion
+  # below, rather than starting a sandbox without them.
+  #
+  # The ssrf_proxy connection. The sandbox's own outbound client reads
+  # HTTP_PROXY and HTTPS_PROXY, each http://<host>:<port> of the forward proxy
+  # its egress leaves through, as helm/dify-sandbox composes them. No shared
+  # default writes a value composed from several keys, so both travel as the
+  # artifact proxy-url below, which writes the host and the port the
+  # connection's target publishes as ${uses["<alias>"].host} and
+  # ${uses["<alias>"].port}; the Service body reads it with templatefile
+  # against uses, the keys each connection publishes, where a neighbour's
+  # reference resolves. The proxy may run in this boundary, or in another
+  # whose proxy publishes its address as a literal. The URLs are composed from
+  # the keys host and port whatever an inject block on the connection
+  # dictates: helm/dify-sandbox requires that block and composes the URLs from
+  # the variables it names, where here its variables are delivered as they
+  # are, beside the URLs, which the sandbox does not read; whether a
+  # connection writes an inject block is not visible to an assertion of this
+  # Recipe, so the difference is said here rather than refused. While the
+  # route renders, the body's config also carries uses, so a target
+  # publishing a key it declares sensitive halts the build (E0291), as the
+  # terraform provider refuses to write such a value into a module input; no
+  # Component the ssrf_proxy socket admits publishes one.
+  #
+  # The execution key. The sandbox reads its key from API_KEY, and from the
+  # configuration file its image holds while API_KEY is unset, where the key
+  # is the development literal dify-sandbox, the one helm/dify-sandbox writes
+  # while code_execution_key is unattached. A Recipe's locals read neither an
+  # attachment nor a connection, so no route here can write that literal for
+  # an unattached slot alone; the sandbox keeps its image's key instead, the
+  # same text, at the Component's default engine_version, and the variable is
+  # left unset. A core/referenced-secret attached at code_execution_key, its
+  # values.key API_KEY, becomes API_KEY, read by Amazon ECS from
+  # <secret ARN>:API_KEY::, the key API_KEY of the AWS Secrets Manager secret
+  # the attachment names, when it starts a task, so the key is never written
+  # into the configuration or the Terraform state. helm/dify-sandbox delivers
+  # whatever the slot holds as API_KEY: here a core/referenced-secret is a
+  # variable named after its values.key, and any other attachment delivers
+  # nothing the container reads, so either would leave the sandbox on its
+  # image's key while the slot reads as attached; the assertion below refuses
+  # both by name.
+  #
+  # The probes. The sandbox answers GET /health without the execution key,
+  # which helm/dify-sandbox's readiness and liveness probes request.
+  # EcsFargateArguments refuses a probe path on Amazon ECS, which runs a
+  # container health check as a command inside the container, so none is
+  # declared; the health check of a target group the tasks register with
+  # decides when a load balancer sends a task requests, and is the
+  # operator's.
+  locals:
+    # The locals EcsFargateArguments reads. DELIBERATE NEAR-DUPLICATE: the
+    # same facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import; helm/dify-sandbox is
+    # their source, the image and the names it delivers each value and
+    # setting under, and a change to one is made to each. The port is
+    # infra.port; no connection key is delivered as it is published, no
+    # connection carries a credential, and no probe and no GPU, which
+    # EcsFargateArguments refuses on Amazon ECS.
+    default_image: 'langgenius/dify-sandbox:{{ .infra.engine_version }}'
+    value_env: '{"values.worker_timeout": "WORKER_TIMEOUT", "values.enable_network": "ENABLE_NETWORK"}'
+    # The variables no shared default writes, each the text of an artifact
+    # below: GIN_MODE release, as helm/dify-sandbox fixes it; SANDBOX_PORT,
+    # infra.port; and HTTP_PROXY and HTTPS_PROXY, the proxy's URL. A variable
+    # an inject block delivers as well halts the build, naming both.
+    artifact_env: '{"GIN_MODE": "gin-mode", "SANDBOX_PORT": "sandbox-port", "HTTP_PROXY": "proxy-url", "HTTPS_PROXY": "proxy-url"}'
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's registration with the target group the attachment's
+    # FeatureRecipe renders, written by EcsFargateArguments.
+    # terraform/public-ingress-ecs compares this value with its own, and halts
+    # on a host declaring another or none; the value is the contract between
+    # the two, written as terraform/server-ecs writes it, and a change to one
+    # is made to the other.
+    native_ingress: Amazon ECS load balancer registration
+    # The public-ingress keys, as the Release writes them under
+    # infra.overrides: listener_arn, vpc_id and certificate_arn each empty
+    # while the Release writes none or writes other than a string, and
+    # priority the whole number written, empty while the Release writes none
+    # or other than a number. The assertions below halt on a value of another
+    # form, so no value the Release writes is dropped here. Each is named after
+    # the infra.overrides key it reads, and written as terraform/server-ecs
+    # writes it.
+    listener_arn: '{{ $v := optional (optional .infra "overrides" dict) "listener_arn" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    vpc_id: '{{ $v := optional (optional .infra "overrides" dict) "vpc_id" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    priority: '{{ $v := optional (optional .infra "overrides" dict) "priority" "" }}{{ if or (kindIs "int" $v) (kindIs "int64" $v) (kindIs "float64" $v) }}{{ int64 $v }}{{ end }}'
+    certificate_arn: '{{ $v := optional (optional .infra "overrides" dict) "certificate_arn" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    # The name the Release gives the server under infra.overrides.host, or
+    # empty while it gives none. Only a string is read here; any other value
+    # is refused by the assertion below rather than published.
+    operator_host: '{{ $h := optional (optional .infra "overrides" dict) "host" "" }}{{ if typeIs "string" $h }}{{ $h }}{{ end }}'
+
+  # The public-ingress keys are read by the FeatureRecipe a core/public-ingress
+  # attachment binds, so each is checked here, where the Release's
+  # infra.overrides is read: without such an attachment, and in a form the
+  # resource argument it sets does not take. An attachment is found by its
+  # Feature's type, with any version it was authored with set aside.
+  assertions:
+    overrides_known: >-
+      {{- $known := list "cluster" "subnet_ids" "vpc_security_groups" "execution_role_arn" "task_role_arn" "assign_public_ip" "target_group_arn" "awslogs_group" "listener_arn" "vpc_id" "priority" "certificate_arn" "host" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads cluster, subnet_ids, vpc_security_groups, execution_role_arn, task_role_arn, assign_public_ip, target_group_arn, awslogs_group, listener_arn, vpc_id, priority, certificate_arn and host from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    python_packages_not_delivered: >-
+      {{- if optional .values "python_packages" "" -}}
+      {{- fail (printf "values.python_packages of %q lists requirements, which the sandbox installs only from the file /dependencies/python-requirements.txt, and Fargate writes no file into a container, so this realization cannot deliver them and the sandbox would start without them: remove values.python_packages from %q for this target" .metadata.instance_id .metadata.instance_id) -}}
+      {{- end -}}
+    code_execution_key_reaches_api_key: >-
+      {{- with optional (default dict .features) "code_execution_key" dict -}}
+      {{- $type := first (splitList ":" (toString (optional . "type" ""))) -}}
+      {{- $key := toString (optional (optional . "values" dict) "key" "") -}}
+      {{- if not (and (eq $type "core/referenced-secret") (eq $key "API_KEY")) -}}
+      {{- fail (printf "the code_execution_key slot of %q holds a %s attachment naming values.key %q, and the sandbox reads its execution key from API_KEY alone, which this realization delivers only from a core/referenced-secret naming values.key API_KEY, read by Amazon ECS from the key API_KEY of the AWS Secrets Manager secret it names; any other attachment would leave the sandbox on the key its image holds, dify-sandbox. Attach core/referenced-secret at code_execution_key with values.key API_KEY, or remove the attachment" $.metadata.instance_id $type $key) -}}
+      {{- end -}}
+      {{- end -}}
+    operator_host_is_bare: >-
+      {{- $h := optional (optional .infra "overrides" dict) "host" "" -}}
+      {{- if not (kindIs "invalid" $h) -}}
+      {{- $bare := typeIs "string" $h -}}
+      {{- if $bare }}{{ $bare = not (or (regexMatch `[/@\s]` $h) (eq (len (splitList ":" $h)) 2) (contains "]:" $h)) }}{{ end -}}
+      {{- if not $bare -}}
+      {{- fail (printf `infra.overrides.host is the address a consumer of this server reaches it at, given as a DNS name or an IP literal alone, and "%v" is not one: set it in the Release to the bare name, with no scheme, path, user or port — the port is infra.port` $h) -}}
+      {{- end -}}
+      {{- end -}}
+    # DELIBERATE NEAR-DUPLICATE of terraform/server-ecs's assertions of the
+    # same names, byte for byte: EcsFargateArguments and EcsFargateModule read
+    # none of the public-ingress keys, so without these a certificate_arn that
+    # is no string or a priority that is no whole number would be dropped
+    # unseen by the locals above, and no catalog kind holds an assertion for
+    # Recipes to share. scripts/vendor-validate.sh, the vendor gate of the
+    # catalog's repository, refuses a copy differing from the host's (THE
+    # HOST'S ASSERTIONS in its --help); a change to one is made to each.
+    ingress_keys_need_the_attachment: >-
+      {{- $o := optional .infra "overrides" dict -}}
+      {{- $public := false -}}
+      {{- range $name, $a := (default dict .features) -}}
+      {{- if eq (first (splitList ":" (toString (optional $a "type" "")))) "core/public-ingress" }}{{ $public = true }}{{ end -}}
+      {{- end -}}
+      {{- if not $public -}}
+      {{- range $k := list "listener_arn" "vpc_id" "priority" "certificate_arn" -}}
+      {{- if hasKey $o $k -}}
+      {{- fail (printf "the component %q sets infra.overrides.%s, which the FeatureRecipe of a core/public-ingress attachment reads to publish the server on the operator's load balancer, and %q carries no core/public-ingress attachment, so nothing would read it: remove infra.overrides.%s from the Release, or attach core/public-ingress to %q" $.metadata.instance_id $k $.metadata.instance_id $k $.metadata.instance_id) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+    ingress_keys_are_well_formed: >-
+      {{- $o := optional .infra "overrides" dict -}}
+      {{- range $k := list "listener_arn" "vpc_id" "certificate_arn" -}}
+      {{- if hasKey $o $k -}}
+      {{- $v := index $o $k -}}
+      {{- if not (and (typeIs "string" $v) $v) -}}
+      {{- fail (printf "infra.overrides.%s of %q is %s, and this realization reads it as a non-empty string: set it in the Release to that string, or remove it" $k $.metadata.instance_id (toJson $v)) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+      {{- if hasKey $o "priority" -}}
+      {{- $n := index $o "priority" -}}
+      {{- if not (and (or (kindIs "int" $n) (kindIs "int64" $n) (and (kindIs "float64" $n) (eq (float64 (int64 $n)) $n))) (ge (int64 $n) 1) (le (int64 $n) 50000)) -}}
+      {{- fail (printf "infra.overrides.priority of %q is %s, and a listener rule's priority is a whole number from 1 to 50000: set it in the Release to one no other rule on the listener holds, or remove it to let the provider give the rule the next priority after the listener's highest" $.metadata.instance_id (toJson $n)) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the task definition, its container's variables, the
+    # execution key Amazon ECS reads from AWS Secrets Manager among them, and
+    # the service.
+    service:
+      $import: EcsFargateModule:1.2.0#/artifacts/Service
+    # The value of GIN_MODE: the web framework the sandbox serves with runs in
+    # its release mode, logging no request, as helm/dify-sandbox sets it.
+    gin-mode: release
+    # The value of SANDBOX_PORT: infra.port, which the sandbox listens on.
+    sandbox-port: '{{ .infra.port }}'
+    # The value of HTTP_PROXY and HTTPS_PROXY: the URL of the one proxy the
+    # ssrf_proxy socket reaches, its host and port written as references into
+    # uses, which the body resolves. More than one connection there, or a
+    # target publishing no host or no port, halts the build, naming it, since
+    # the URL would name no proxy.
+    proxy-url: |-
+      {{- $proxies := list -}}
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "ssrf_proxy" }}{{ $proxies = append $proxies $alias }}{{ end }}{{ end -}}
+      {{- if gt (len $proxies) 1 -}}
+      {{- fail (printf "core/ai-agent/dify-sandbox %q composes HTTP_PROXY and HTTPS_PROXY from the one proxy its ssrf_proxy socket reaches, and the connections %s reach it there: keep one of them" .context.instance_id (join " and " $proxies)) -}}
+      {{- end -}}
+      {{- range $alias := $proxies -}}
+      {{- $published := default dict (optional (index $.context.uses $alias) "provides" dict) -}}
+      {{- range $key := list "host" "port" -}}
+      {{- if not (toString (optional $published $key "")) -}}
+      {{- fail (printf "the ssrf_proxy connection %s of %q reaches a target publishing no %s, and the sandbox's HTTP_PROXY and HTTPS_PROXY are http://<host>:<port> of that proxy, composed from the host and port it publishes: wire the socket to a proxy publishing both" $alias $.context.instance_id $key) -}}
+      {{- end -}}
+      {{- end -}}
+      http://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}
+      {{- end -}}
+
+  # The address the operator gives under infra.overrides.host, as "The
+  # address" above sets out: an empty host while it gives none.
+  provides:
+    host: "{{ .locals.operator_host }}"
+    port: "{{ .infra.port }}"
+    protocol: "http"
+
+  valuesMapping:
+    $import: EcsFargateArguments:1.2.0#/mappings/ServiceArguments
