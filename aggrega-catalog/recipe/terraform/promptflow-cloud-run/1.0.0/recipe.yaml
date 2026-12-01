@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: promptflow-cloud-run
+  version: 1.0.0
+  description: >
+    A Prompt flow agent application as one Cloud Run worker pool running the
+    image the Release names in infra.image as one instance sized from
+    infra.compute, on the catalog's shared Cloud Run body. Reach for it in a
+    Google Cloud project with a VPC network: the project, region, network and
+    service account are the operator's, each required under infra.overrides.
+
+    The model wired into the model socket reaches the application as
+    OPENAI_BASE_URL and OPENAI_MODEL. The key a core/referenced-secret holds at
+    the model connection's credential slot reaches it as OPENAI_API_KEY, which
+    Cloud Run reads from the Secret Manager secret version it names, so the key
+    never enters the configuration or the Terraform state; a connection carrying
+    none delivers no key. The agent's own values reach it as
+    PROMPTFLOW_FLOW_ENTRYPOINT. A model connection writing an inject block
+    receives exactly the names it dictates, in place of OPENAI_BASE_URL and
+    OPENAI_MODEL, and a credential on it halts the build. The component's own
+    inject block delivers its env and file entries, and one reading a value
+    alone replaces that value's default name. An infra.overrides key this Recipe
+    does not read is refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-agent/promptflow:1.1.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's WorkerPool body documents, and each is read as
+  # terraform/worker-cloud-run reads it, under the same name: the project, the
+  # network and the identity the worker pool runs as are provisioned outside
+  # this Release, and this Recipe never chooses one for the operator.
+  # private_network is the network's resource link,
+  # projects/<project>/global/networks/<name>; egress to a private address goes
+  # through it by Direct VPC egress, so a model reached at a private address is
+  # reached there. service_account is the email of the account the application
+  # runs as, and it reads each secret delivered below, so the operator grants it
+  # the Secret Manager Secret Accessor role on them; no IAM binding is emitted.
+  # Any other infra.overrides key halts the build, by the assertion below, since
+  # CloudRunArguments refuses no key it does not read.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.flow_entrypoint, delivered as the locals below say;
+  #     infra.image (required: the catalog names no image for the Prompt flow
+  #     application code); infra.compute.cpu and infra.compute.memory as the
+  #     size CloudRunArguments#/mappings/WorkerPoolArguments chooses; the
+  #     overrides above; the model connection, as below; env and file entries of
+  #     an inject block, each a variable or a file mounted from a secret volume;
+  #     and a core/referenced-secret attachment on the component, one more
+  #     variable read from the Secret Manager secret version it names.
+  #   refused — an infra.overrides key this Recipe does not read, by the
+  #     assertion below; infra.replicas, which the Component does not declare,
+  #     so aggrega pull refuses it by name, and CloudRunArguments renders the
+  #     worker pool's instance count as 1, as helm/promptflow runs one replica;
+  #     and, by CloudRunArguments, a size no worker pool size meets, a component
+  #     name Cloud Run does not take, a variable Cloud Run reserves, a file path
+  #     it cannot mount, an arg or custom-mechanism inject entry, a
+  #     core/public-ingress attachment, since a worker pool takes no requests,
+  #     and a core/referenced-secret-set attachment.
+  #   not read — values.display_name, values.description, values.models,
+  #     values.tools_allowed, values.datastores and values.agents_allowed, which
+  #     describe the agent to its readers; and the model connection's
+  #     values.unauthenticated, a statement the Component's own assertion reads,
+  #     which changes nothing rendered.
+  #
+  # The model connection. While it writes no inject block, the connection
+  # delivers OPENAI_BASE_URL, the endpoint the client SDK reads, and
+  # OPENAI_MODEL, the model name for the application's own code, from the keys
+  # its target publishes; and a core/referenced-secret attached on it as
+  # credential becomes OPENAI_API_KEY, read by Cloud Run from the Secret Manager
+  # secret version the attachment names when it starts an instance, so the key
+  # is never written into the configuration or the Terraform state. A connection
+  # carrying no credential delivers no key, for a model that checks none. A
+  # connection writing an inject block receives exactly the names it dictates
+  # instead: on Cloud Run OPENAI_BASE_URL and OPENAI_MODEL are defaults it gives
+  # up, where helm/promptflow delivers OPENAI_BASE_URL beside the dictated
+  # names, so such a block dictates them too where the application reads them,
+  # and a credential it carries halts the build, since no inject entry reads an
+  # attachment. Whether a connection writes an inject block is not visible to an
+  # assertion of this Recipe, so the difference is said here rather than
+  # refused.
+  #
+  # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+  # facts are written in this product's Recipe on each other container service,
+  # because a Recipe's locals take no import; helm/promptflow is their source, the
+  # names it delivers each value and connection key under, and a change to one
+  # is made to each. No default image, since the Release names the
+  # application's; no container port and no probe, as helm/promptflow declares
+  # neither; no GPU.
+  locals:
+    value_env: '{"values.flow_entrypoint": "PROMPTFLOW_FLOW_ENTRYPOINT"}'
+    socket_env: '{"model": {"OPENAI_BASE_URL": "endpoint", "OPENAI_MODEL": "model"}}'
+    socket_secret_env: '{"model": {"OPENAI_API_KEY": "credential"}}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The WorkerPool body: the worker pool, the secrets holding its files and
+    # the variables Cloud Run reads from Secret Manager.
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/WorkerPool
+
+  # The component publishes nothing across an edge, so nothing is emitted for
+  # one.
+  provides: {}
+
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/WorkerPoolArguments
