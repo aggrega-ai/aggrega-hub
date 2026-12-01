@@ -1,0 +1,323 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: mastra-ecs
+  version: 1.0.0
+  description: >
+    A server built by Mastra as one Amazon ECS service on Fargate keeping one
+    task of the image the Release names in infra.image running, listening on
+    infra.port, which it receives as PORT beside MASTRA_HOST set to 0.0.0.0, at
+    the smallest Fargate size meeting infra.compute, on the catalog's shared
+    Amazon ECS body. Reach for it in an AWS account with an ECS cluster and a
+    VPC: the cluster, subnets, security groups and execution role are the
+    operator's, each required under infra.overrides.
+
+    It publishes host and endpoint from infra.overrides.host, the name the
+    operator points at an address answering on infra.port, such as a load
+    balancer forwarding to the target group target_group_arn names; unset, both
+    are empty, and so is agent_card_url, which with host and values.agent_id set
+    is the address of that agent's Agent2Agent card. core/public-ingress, bound
+    to terraform/public-ingress-ecs, publishes it at a host name on the
+    operator's Application Load Balancer. The model wired into the model socket
+    reaches it as OPENAI_BASE_URL, and the key a core/referenced-secret holds at
+    that connection's credential slot as OPENAI_API_KEY, which Amazon ECS reads
+    from the AWS Secrets Manager secret it names when it starts a task, so the
+    key never enters the configuration or the Terraform state. A set
+    values.agent_id reaches it as MASTRA_AGENT_ID. A tools connection, a file
+    entry and an infra.overrides key this Recipe does not read are refused by
+    name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-agent/mastra:1.1.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   cluster             - string (config.cluster), required
+  #   subnet_ids          - []string (config.subnet_ids), required
+  #   vpc_security_groups - []string (config.security_groups), required
+  #   execution_role_arn  - string (config.execution_role_arn), required
+  #   task_role_arn       - string (config.task_role_arn)
+  #   assign_public_ip    - bool (config.assign_public_ip; default false)
+  #   target_group_arn    - string (config.target_group_arn)
+  #   awslogs_group       - string (config.awslogs_group)
+  #   listener_arn        - string (the listener rule's listener_arn), with core/public-ingress
+  #   vpc_id              - string (the target group's vpc_id), with core/public-ingress
+  #   priority            - integer (the listener rule's priority), with core/public-ingress
+  #   certificate_arn     - string (the listener certificate's certificate_arn), with core/public-ingress
+  #   host                - string (published as provides.host and in provides.endpoint; not passed to the body)
+  #
+  # Each key marked "with core/public-ingress" is read into this Recipe's
+  # local of the same name, which terraform/public-ingress-ecs reads and
+  # writes to the argument named in brackets, of its aws_lb_listener_rule,
+  # aws_lb_target_group or aws_lb_listener_certificate; host is read into the
+  # local operator_host; every other key is passed to the key of the body's
+  # config named in brackets, which EcsFargateModule's Service body documents.
+  # Each is read as terraform/server-ecs reads it, under the same name, host
+  # as terraform/valkey-elasticache and the other Recipes publishing an
+  # address read it: the cluster, the network, the roles and the load balancer
+  # are provisioned outside this Release, and this Recipe never chooses one
+  # for the operator. The execution role is what Amazon ECS pulls the image
+  # with, writes the container's logs to awslogs_group with, and reads each
+  # secret delivered below with, so the operator allows it
+  # secretsmanager:GetSecretValue on them, and kms:Decrypt on a customer
+  # managed key encrypting one; no IAM policy is emitted. target_group_arn
+  # registers each task's port, infra.port, with a target group of the
+  # operator's load balancer, whose listener and health check are the
+  # operator's. Any other infra.overrides key halts the build, by the
+  # assertion overrides_known below, since EcsFargateArguments refuses no key
+  # it does not read.
+  #
+  # The address. The Amazon ECS body outputs the service's name and ARN and no
+  # address, so the address a consumer reaches the server at is the operator's
+  # deterministic pointer: infra.overrides.host, a DNS name or an IP literal
+  # alone, which the operator points outside the Release at an address
+  # answering on infra.port, such as the operator's load balancer with a
+  # listener on that port forwarding to the target group target_group_arn
+  # names. host publishes that name, port infra.port, endpoint
+  # http://<host>:<port>, an IPv6 literal written in brackets there, and
+  # protocol http, as helm/mastra publishes its Service. agent_card_url is
+  # that endpoint followed by /api/.well-known/<agent_id>/agent-card.json,
+  # Mastra's route under its API prefix, while values.agent_id and host are
+  # both set, and empty otherwise. The compiler pipes the name as text and
+  # looks nothing up, and this Recipe emits no DNS record for it. While the
+  # Release sets no host, host, endpoint and agent_card_url are empty, so the
+  # operator sets host for a consumer to reach the server. The address is
+  # independent of a core/public-ingress attachment's infra.host, the public
+  # name the attachment's listener rule matches.
+  #
+  # Public ingress. A core/public-ingress attachment on the component, bound
+  # to terraform/public-ingress-ecs, publishes the server at the attachment's
+  # host name on the operator's Application Load Balancer: that FeatureRecipe
+  # renders a target group of target type ip in the VPC vpc_id names and a
+  # listener rule on the listener listener_arn names, at priority where it is
+  # set, and, where certificate_arn is set, adds that certificate to the
+  # listener, all as terraform/server-ecs describes. EcsFargateArguments
+  # registers the service's tasks' port with that target group, which replaces
+  # target_group_arn, so target_group_arn beside the attachment halts, naming
+  # both, and so does a second attachment. Mastra's routes answer any caller
+  # unless the application authenticates them, so the Component refuses that
+  # attachment until infra.routes_authenticated says the application does.
+  # Without a core/public-ingress attachment nothing reads the public-ingress
+  # keys, so each halts the build by name, and each is checked for its form,
+  # by the assertions below.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the locals native_ingress, listener_arn, vpc_id, priority and
+  # certificate_arn, each written as terraform/server-ecs writes it.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.agent_id (while it is set), delivered as the locals
+  #     below say; infra.image (required: the catalog names no image for the
+  #     server `mastra build` produces); infra.port as the container's port,
+  #     which the application receives as PORT, the variable Mastra's server
+  #     reads, and as the port published; infra.compute.cpu and
+  #     infra.compute.memory as the Fargate size
+  #     EcsFargateArguments#/mappings/ServiceArguments chooses; the overrides
+  #     above; the model connection, as below; env entries of an inject block,
+  #     each a variable; a core/referenced-secret attachment on the component,
+  #     one more variable, and a core/referenced-secret-set attachment, one
+  #     more for each key it lists, each read from the AWS Secrets Manager
+  #     secret it names; and a core/public-ingress attachment, as above.
+  #   refused — a tools connection, an infra.overrides key this Recipe does
+  #     not read, a public-ingress key without the attachment or of another
+  #     form, and a host that is no bare DNS name or IP literal, by the
+  #     assertions below; infra.replicas, which the Component does not
+  #     declare, so aggrega pull refuses it by name, and EcsFargateArguments
+  #     renders the service's desired count as 1, as helm/mastra runs one
+  #     replica; and, by EcsFargateArguments, infra.published_port, a Docker
+  #     Compose setting, a size no Fargate task size meets, a component name
+  #     Amazon ECS does not take, a file, arg or custom-mechanism inject
+  #     entry, since Fargate writes no file into the container and no command
+  #     line is rendered, a variable another source delivers, PORT and
+  #     MASTRA_HOST among them, target_group_arn beside a core/public-ingress
+  #     attachment and a second such attachment, and a referenced secret
+  #     naming no Secrets Manager secret's ARN.
+  #   not read — infra.routes_authenticated, which the Component's own
+  #     assertion reads; values.display_name, values.description,
+  #     values.models, values.tools_allowed, values.datastores and
+  #     values.agents_allowed, which describe the agent to its readers; and
+  #     the model connection's values.unauthenticated, a statement the
+  #     Component's own assertion reads, which changes nothing rendered.
+  #
+  # The model connection. Mastra's model router reads the address of an
+  # openai/ model from OPENAI_BASE_URL and the key from OPENAI_API_KEY, and
+  # its code names the model, so while the connection writes no inject block
+  # it delivers OPENAI_BASE_URL from the endpoint its target publishes, and no
+  # model name; a core/referenced-secret attached on it as credential becomes
+  # OPENAI_API_KEY, read by Amazon ECS from <secret ARN>:<key>::, the key the
+  # attachment names of the AWS Secrets Manager secret it names, when it
+  # starts a task, so the key is never written into the configuration or the
+  # Terraform state. A connection carrying no credential delivers no key, for
+  # a model that checks none. A connection writing an inject block receives
+  # exactly the names it dictates instead: on Amazon ECS OPENAI_BASE_URL is a
+  # default it gives up, where helm/mastra delivers it beside the dictated
+  # names, so such a block dictates it too where the application reads it, and
+  # a credential it carries halts the build, since no inject entry reads an
+  # attachment. Whether a connection writes an inject block is not visible to
+  # an assertion of this Recipe, so the difference is said here rather than
+  # refused.
+  #
+  # The tools socket. helm/mastra names each tool's variables after its
+  # connection's alias, AGGREGA_TOOL_<ALIAS>_URL and its credential and header
+  # beside it, and reads a credential or an endpoint secret on each
+  # connection. The locals EcsFargateArguments reads name a socket's variables
+  # once for every connection on it, so no tool would reach the application
+  # under a name it reads: a tools connection halts the build, by the
+  # assertion tools_not_delivered below, rather than reaching the container
+  # under no name.
+  #
+  # The probes. helm/mastra declares one readiness probe, an HTTP request to
+  # /health, which Mastra documents and serves before any authentication the
+  # application configures. EcsFargateArguments refuses a probe path on Amazon
+  # ECS, which runs a container health check as a command inside the
+  # container, so no probe path is declared. The health check of the target
+  # group the tasks register with decides when a load balancer sends a task
+  # requests, and /health is the path to give it.
+  #
+  # PORT and MASTRA_HOST. helm/mastra sets PORT to infra.port and MASTRA_HOST
+  # to 0.0.0.0 whatever the Release says, fixed variables no own value or
+  # connection carries; Amazon ECS hands a container no port variable of its
+  # own, so both travel through artifact_env, from the artifacts port and
+  # mastra-host this Recipe renders. An inject block delivering either name as
+  # well halts the build, naming both. While the route renders, the body's
+  # config also carries uses, each key the model connection's target
+  # publishes, so a target publishing a key it declares sensitive halts the
+  # build (E0291), as the terraform provider refuses to write such a value
+  # into a module input; no model Component the model socket admits publishes
+  # one. A port or a host the application's own code sets in its server
+  # configuration takes precedence over PORT and MASTRA_HOST.
+  #
+  # The locals EcsFargateArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+  # facts are written in this product's Recipe on each other container
+  # service, because a Recipe's locals take no import; helm/mastra is their
+  # source, the names it delivers each value and connection key under, and a
+  # change to one is made to each. No default image, since the Release names
+  # the application's; the port is infra.port, as helm/mastra declares it; no
+  # probe and no GPU, which EcsFargateArguments refuses on Amazon ECS.
+  locals:
+    value_env: '{"values.agent_id": "MASTRA_AGENT_ID"}'
+    socket_env: '{"model": {"OPENAI_BASE_URL": "endpoint"}}'
+    socket_secret_env: '{"model": {"OPENAI_API_KEY": "credential"}}'
+    artifact_env: '{"MASTRA_HOST": "mastra-host", "PORT": "port"}'
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's registration with the target group the attachment's
+    # FeatureRecipe renders, written by EcsFargateArguments.
+    # terraform/public-ingress-ecs compares this value with its own, and halts
+    # on a host declaring another or none; the value is the contract between
+    # the two, written as terraform/server-ecs writes it, and a change to one
+    # is made to the other.
+    native_ingress: Amazon ECS load balancer registration
+    # The public-ingress keys, as the Release writes them under
+    # infra.overrides: listener_arn, vpc_id and certificate_arn each empty
+    # while the Release writes none or writes other than a string, and
+    # priority the whole number written, empty while the Release writes none
+    # or other than a number. The assertions below halt on a value of another
+    # form, so no value the Release writes is dropped here. Each is named after
+    # the infra.overrides key it reads, and written as terraform/server-ecs
+    # writes it.
+    listener_arn: '{{ $v := optional (optional .infra "overrides" dict) "listener_arn" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    vpc_id: '{{ $v := optional (optional .infra "overrides" dict) "vpc_id" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    priority: '{{ $v := optional (optional .infra "overrides" dict) "priority" "" }}{{ if or (kindIs "int" $v) (kindIs "int64" $v) (kindIs "float64" $v) }}{{ int64 $v }}{{ end }}'
+    certificate_arn: '{{ $v := optional (optional .infra "overrides" dict) "certificate_arn" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    # The name the Release gives the server under infra.overrides.host, or
+    # empty while it gives none. Only a string is read here; any other value
+    # is refused by the assertion below rather than published.
+    operator_host: '{{ $h := optional (optional .infra "overrides" dict) "host" "" }}{{ if typeIs "string" $h }}{{ $h }}{{ end }}'
+
+  # The public-ingress keys are read by the FeatureRecipe a core/public-ingress
+  # attachment binds, so each is checked here, where the Release's
+  # infra.overrides is read: without such an attachment, and in a form the
+  # resource argument it sets does not take.
+  assertions:
+    overrides_known: >-
+      {{- $known := list "cluster" "subnet_ids" "vpc_security_groups" "execution_role_arn" "task_role_arn" "assign_public_ip" "target_group_arn" "awslogs_group" "listener_arn" "vpc_id" "priority" "certificate_arn" "host" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads cluster, subnet_ids, vpc_security_groups, execution_role_arn, task_role_arn, assign_public_ip, target_group_arn, awslogs_group, listener_arn, vpc_id, priority, certificate_arn and host from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    tools_not_delivered: >-
+      {{- range $alias, $connection := (optional .uses "tools" dict) -}}
+      {{- fail (printf "the tools connection %s of %q reaches %q, and this realization delivers no tools connection: a tool reaches the application under variables named after its connection's alias, AGGREGA_TOOL_<ALIAS>_URL among them, and the Amazon ECS arguments name a socket's variables once for every connection on it, so the tool would reach the application under no name it reads. Remove the connection from %q for this target" $alias $.metadata.instance_id $connection.target $.metadata.instance_id) -}}
+      {{- end -}}
+    operator_host_is_bare: >-
+      {{- $h := optional (optional .infra "overrides" dict) "host" "" -}}
+      {{- if not (kindIs "invalid" $h) -}}
+      {{- $bare := typeIs "string" $h -}}
+      {{- if $bare }}{{ $bare = not (or (regexMatch `[/@\s]` $h) (eq (len (splitList ":" $h)) 2) (contains "]:" $h)) }}{{ end -}}
+      {{- if not $bare -}}
+      {{- fail (printf `infra.overrides.host is the address a consumer of this server reaches it at, given as a DNS name or an IP literal alone, and "%v" is not one: set it in the Release to the bare name, with no scheme, path, user or port — the port is infra.port` $h) -}}
+      {{- end -}}
+      {{- end -}}
+    # DELIBERATE NEAR-DUPLICATE of terraform/server-ecs's assertions of the
+    # same names, byte for byte: EcsFargateArguments and EcsFargateModule read
+    # none of the public-ingress keys, so without these a certificate_arn that
+    # is no string or a priority that is no whole number would be dropped
+    # unseen by the locals above, and no catalog kind holds an assertion for
+    # Recipes to share. scripts/vendor-validate.sh, the vendor gate of the
+    # catalog's repository, refuses a copy differing from the host's (THE
+    # HOST'S ASSERTIONS in its --help); a change to one is made to each.
+    ingress_keys_need_the_attachment: >-
+      {{- $o := optional .infra "overrides" dict -}}
+      {{- $public := false -}}
+      {{- range $name, $a := (default dict .features) -}}
+      {{- if eq (first (splitList ":" (toString (optional $a "type" "")))) "core/public-ingress" }}{{ $public = true }}{{ end -}}
+      {{- end -}}
+      {{- if not $public -}}
+      {{- range $k := list "listener_arn" "vpc_id" "priority" "certificate_arn" -}}
+      {{- if hasKey $o $k -}}
+      {{- fail (printf "the component %q sets infra.overrides.%s, which the FeatureRecipe of a core/public-ingress attachment reads to publish the server on the operator's load balancer, and %q carries no core/public-ingress attachment, so nothing would read it: remove infra.overrides.%s from the Release, or attach core/public-ingress to %q" $.metadata.instance_id $k $.metadata.instance_id $k $.metadata.instance_id) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+    ingress_keys_are_well_formed: >-
+      {{- $o := optional .infra "overrides" dict -}}
+      {{- range $k := list "listener_arn" "vpc_id" "certificate_arn" -}}
+      {{- if hasKey $o $k -}}
+      {{- $v := index $o $k -}}
+      {{- if not (and (typeIs "string" $v) $v) -}}
+      {{- fail (printf "infra.overrides.%s of %q is %s, and this realization reads it as a non-empty string: set it in the Release to that string, or remove it" $k $.metadata.instance_id (toJson $v)) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+      {{- if hasKey $o "priority" -}}
+      {{- $n := index $o "priority" -}}
+      {{- if not (and (or (kindIs "int" $n) (kindIs "int64" $n) (and (kindIs "float64" $n) (eq (float64 (int64 $n)) $n))) (ge (int64 $n) 1) (le (int64 $n) 50000)) -}}
+      {{- fail (printf "infra.overrides.priority of %q is %s, and a listener rule's priority is a whole number from 1 to 50000: set it in the Release to one no other rule on the listener holds, or remove it to let the provider give the rule the next priority after the listener's highest" $.metadata.instance_id (toJson $n)) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the task definition, its container's variables, those
+    # Amazon ECS reads from AWS Secrets Manager among them, and the service.
+    service:
+      $import: EcsFargateModule:1.2.0#/artifacts/Service
+    # The value of MASTRA_HOST, which helm/mastra fixes.
+    mastra-host: '0.0.0.0'
+    # The value of PORT: infra.port, which the server listens on.
+    port: '{{ .infra.port }}'
+
+  # The address the operator gives under infra.overrides.host, as "The
+  # address" above sets out: empty host, endpoint and agent_card_url while it
+  # gives none.
+  provides:
+    host: "{{ .locals.operator_host }}"
+    port: "{{ .infra.port }}"
+    endpoint: '{{ with .locals.operator_host }}http://{{ if and (contains ":" .) (not (hasPrefix "[" .)) }}[{{ . }}]{{ else }}{{ . }}{{ end }}:{{ $.infra.port }}{{ end }}'
+    protocol: "http"
+    agent_card_url: '{{ $id := optional .values "agent_id" "" }}{{ with .locals.operator_host }}{{ if $id }}http://{{ if and (contains ":" .) (not (hasPrefix "[" .)) }}[{{ . }}]{{ else }}{{ . }}{{ end }}:{{ $.infra.port }}/api/.well-known/{{ $id }}/agent-card.json{{ end }}{{ end }}'
+
+  valuesMapping:
+    $import: EcsFargateArguments:1.2.0#/mappings/ServiceArguments
