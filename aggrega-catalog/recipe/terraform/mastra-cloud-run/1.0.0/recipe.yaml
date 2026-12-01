@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: mastra-cloud-run
+  version: 1.0.0
+  description: >
+    A server built by Mastra as one Cloud Run service running the image the
+    Release names in infra.image on infra.port, which Cloud Run hands it as
+    PORT beside MASTRA_HOST set to 0.0.0.0, as one instance sized from
+    infra.compute, on the catalog's shared Cloud Run body. Reach for it in a
+    Google Cloud project with a VPC network: the project, region, network and
+    service account are the operator's, each required under infra.overrides.
+    Its startup and liveness probes request Mastra's /health route. It
+    publishes the service's URL as endpoint, with its host, port 443 and
+    protocol https, and, where values.agent_id is set, the address of that
+    agent's Agent2Agent card as agent_card_url.
+
+    Its ingress is internal, so a caller in the project's VPC networks with
+    the Cloud Run Invoker role reaches it; core/public-ingress, bound to
+    terraform/public-ingress-cloud-run, publishes it at a host name through a
+    load balancer. The model wired into the model socket reaches it as
+    OPENAI_BASE_URL, and the key a core/referenced-secret holds at that
+    connection's credential slot as OPENAI_API_KEY, which Cloud Run reads from
+    the Secret Manager secret version it names, so the key never enters the
+    configuration or the Terraform state. A set values.agent_id reaches it as
+    MASTRA_AGENT_ID. A tools connection and an infra.overrides key this Recipe
+    does not read are refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-agent/mastra:1.1.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's Service body documents, and each is read as
+  # terraform/server-cloud-run reads it, under the same name: the project, the
+  # network and the identity the service runs as are provisioned outside this
+  # Release, and this Recipe never chooses one for the operator. private_network
+  # is the network's resource link, projects/<project>/global/networks/<name>;
+  # egress to a private address goes through it by Direct VPC egress.
+  # service_account is the email of the account the application runs as, and it
+  # reads each secret delivered below, so the operator grants it the Secret
+  # Manager Secret Accessor role on them; no IAM binding is emitted. Any other
+  # infra.overrides key halts the build, by the assertion below, since
+  # CloudRunArguments refuses no key it does not read.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the locals native_ingress, project_id and region, each written as
+  # terraform/server-cloud-run writes it.
+  #
+  # Who reaches the server. The service's ingress is internal, fixed in the
+  # body, and Cloud Run checks every request for the Cloud Run Invoker role,
+  # which this Recipe grants to nobody: the operator grants it outside the
+  # Release to the identities that may call. A core/public-ingress attachment,
+  # bound to terraform/public-ingress-cloud-run, publishes the server at the
+  # attachment's host name through an external Application Load Balancer that
+  # FeatureRecipe renders from the locals project_id and region; the Service
+  # body opens the service's ingress to the load balancer and grants allUsers
+  # the Cloud Run Invoker role, since the load balancer forwards each request
+  # without an identity token. Mastra's routes answer any caller unless the
+  # application authenticates them, so the Component refuses that attachment
+  # until infra.routes_authenticated says the application does.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.agent_id (while it is set), delivered as the locals
+  #     below say; infra.image (required: the catalog names no image for the
+  #     server `mastra build` produces); infra.port as the container's port,
+  #     which Cloud Run hands the container as PORT, the variable Mastra's
+  #     server reads; infra.compute.cpu and infra.compute.memory as the size
+  #     CloudRunArguments#/mappings/ServiceArguments chooses; the overrides
+  #     above; the model connection, as below; env and file entries of an inject
+  #     block, each a variable or a file mounted from a secret volume; a
+  #     core/referenced-secret attachment on the component, one more variable
+  #     read from the Secret Manager secret version it names; and a
+  #     core/public-ingress attachment, as above.
+  #   refused — a tools connection and an infra.overrides key this Recipe does
+  #     not read, by the assertions below; infra.replicas, which the Component
+  #     does not declare, so aggrega pull refuses it by name, and
+  #     CloudRunArguments renders the service's instance count as 1, as
+  #     helm/mastra runs one replica; and, by CloudRunArguments, a size no Cloud
+  #     Run size meets, a component name Cloud Run does not take, a variable
+  #     Cloud Run reserves, PORT among them, a file path it cannot mount, an arg
+  #     or custom-mechanism inject entry, and a core/referenced-secret-set
+  #     attachment.
+  #   not read — infra.routes_authenticated, which the Component's own assertion
+  #     reads; values.display_name, values.description, values.models,
+  #     values.tools_allowed, values.datastores and values.agents_allowed, which
+  #     describe the agent to its readers; and the model connection's
+  #     values.unauthenticated, a statement the Component's own assertion reads,
+  #     which changes nothing rendered.
+  #
+  # The model connection. Mastra's model router reads the address of an openai/
+  # model from OPENAI_BASE_URL and the key from OPENAI_API_KEY, and its code
+  # names the model, so while the connection writes no inject block it delivers
+  # OPENAI_BASE_URL from the endpoint its target publishes, and no model name; a
+  # core/referenced-secret attached on it as credential becomes OPENAI_API_KEY,
+  # read by Cloud Run from the Secret Manager secret version the attachment
+  # names when it starts an instance, so the key is never written into the
+  # configuration or the Terraform state. A connection carrying no credential
+  # delivers no key, for a model that checks none. A connection writing an
+  # inject block receives exactly the names it dictates instead: on Cloud Run
+  # OPENAI_BASE_URL is a default it gives up, where helm/mastra delivers it
+  # beside the dictated names, so such a block dictates it too where the
+  # application reads it, and a credential it carries halts the build, since no
+  # inject entry reads an attachment. Whether a connection writes an inject
+  # block is not visible to an assertion of this Recipe, so the difference is
+  # said here rather than refused.
+  #
+  # The tools socket. helm/mastra names each tool's variables after its
+  # connection's alias, AGGREGA_TOOL_<ALIAS>_URL and its credential and header
+  # beside it, and reads a credential or an endpoint secret on each connection.
+  # The locals CloudRunArguments reads name a socket's variables once for every
+  # connection on it, so no tool would reach the application under a name it
+  # reads: a tools connection halts the build, by the assertion below, rather
+  # than reaching the container under no name.
+  #
+  # The probes. helm/mastra declares one readiness probe, an HTTP request to
+  # /health, which Mastra documents and serves before any authentication the
+  # application configures. A Cloud Run service has no readiness probe:
+  # probe_path gives it a startup probe and a liveness probe, both HTTP requests
+  # to /health on infra.port, so the instance is also restarted when /health
+  # stops answering, where helm declares no liveness probe.
+  #
+  # MASTRA_HOST. helm/mastra sets MASTRA_HOST to 0.0.0.0 whatever the Release
+  # says, a fixed variable no own value or connection carries, so it travels
+  # through artifact_env from an artifact this Recipe renders. A port or a host
+  # the application's own code sets in its server configuration takes precedence
+  # over PORT and MASTRA_HOST.
+  #
+  # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+  # facts are written in this product's Recipe on each other container service,
+  # because a Recipe's locals take no import; helm/mastra is their source, the
+  # names it delivers each value and connection key under, and a change to one
+  # is made to each. No default image, since the Release names the
+  # application's; the port is infra.port, and the probe path /health, as
+  # helm/mastra declares them; no GPU.
+  locals:
+    value_env: '{"values.agent_id": "MASTRA_AGENT_ID"}'
+    socket_env: '{"model": {"OPENAI_BASE_URL": "endpoint"}}'
+    socket_secret_env: '{"model": {"OPENAI_API_KEY": "credential"}}'
+    artifact_env: '{"MASTRA_HOST": "mastra-host"}'
+    probe_path: /health
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's ingress and its invoker binding, written by CloudRunModule's
+    # Service body. terraform/public-ingress-cloud-run reads it and halts when
+    # it is empty, and when it is not exactly this value; the value is the
+    # contract between the two, and a change to one is made to the other.
+    native_ingress: Cloud Run ingress and invoker
+    # The project and the region the service runs in, infra.overrides.project_id
+    # and infra.overrides.region as the Release writes them, each empty while
+    # the Release writes none or writes other than a string; CloudRunArguments
+    # requires both, and halts on either missing. A FeatureRecipe attached to
+    # the server reads them to place what it renders beside the service, and
+    # halts when either is empty. Each is named after the infra.overrides key it
+    # reads.
+    project_id: '{{ $v := optional (optional .infra "overrides" dict) "project_id" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    region: '{{ $v := optional (optional .infra "overrides" dict) "region" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    tools_not_delivered: >-
+      {{- range $alias, $connection := (optional .uses "tools" dict) -}}
+      {{- fail (printf "the tools connection %s of %q reaches %q, and this realization delivers no tools connection: a tool reaches the application under variables named after its connection's alias, AGGREGA_TOOL_<ALIAS>_URL among them, and the Cloud Run arguments name a socket's variables once for every connection on it, so the tool would reach the application under no name it reads. Remove the connection from %q for this target" $alias $.metadata.instance_id $connection.target $.metadata.instance_id) -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the service, the secrets holding its files, the
+    # variables Cloud Run reads from Secret Manager and, with
+    # core/public-ingress, the public invoker binding.
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/Service
+    # The address the server listens on, every interface: Mastra's documented
+    # default is localhost, which Cloud Run could not reach. helm/mastra sets it
+    # the same, as MASTRA_HOST.
+    mastra-host: '0.0.0.0'
+
+  # The service's run.app URL, read off the body's uri output, and its parts:
+  # the host is the URL's third /-separated field, the separator read from the
+  # URL itself so the expression holds no quoted text, and Cloud Run serves the
+  # URL over HTTPS on 443 whatever port the container listens on. A caller
+  # inside the project's VPC networks reaches it there. agent_card_url is the
+  # address of the Agent2Agent card of the agent values.agent_id names, on that
+  # URL, and empty while it is unset.
+  provides:
+    host: "${split(substr(module.{{ .context.instance_id }}.service.uri, 6, 1), module.{{ .context.instance_id }}.service.uri)[2]}"
+    port: "443"
+    endpoint: "${module.{{ .context.instance_id }}.service.uri}"
+    protocol: "https"
+    agent_card_url: '{{ with optional .values "agent_id" "" }}${module.{{ $.context.instance_id }}.service.uri}/api/.well-known/{{ . }}/agent-card.json{{ end }}'
+
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/ServiceArguments
