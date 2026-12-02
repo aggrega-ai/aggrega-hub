@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: ArtifactLibrary
+metadata:
+  name: FmsGuardrailsOrchestratorConfig
+  version: 1.0.0
+  description: >
+    The configuration file of an FMS Guardrails Orchestrator, as one bundle
+    every Recipe running core/security/fms-guardrails-orchestrator imports, so
+    the orchestrator is configured alike whichever target it runs on.
+
+    Config writes the file: the OpenAI-compatible server the orchestrator
+    forwards chat requests to, from infra.upstream_host and
+    infra.upstream_port, and the one detector wired to the detector socket,
+    registered under values.detector_id as a text-contents detector over the
+    whole text at the host and port it publishes, filtered at
+    values.default_threshold. A second detector stops the build.
+
+    The importing Recipe picks the delivery with the local config_delivery:
+    config_map, one ConfigMap holding the file under the key config.yaml, for
+    a Kubernetes target; compose_configs, one compose config named by the
+    local config_name, which the bundle checks; or terraform_template, the
+    file alone, for a Terraform module that reads it with templatefile, the
+    detector's address written from the keys the connection publishes.
+spec:
+  artifacts:
+    # The bundle. The configuration the orchestrator reads from the path
+    # ORCHESTRATOR_CONFIG names, as one bundle every Recipe running
+    # core/security/fms-guardrails-orchestrator imports. The orchestrator takes
+    # its upstream and its detectors from this one file, so the text lives here
+    # once rather than as a copy in each Recipe that a later edit could leave
+    # behind.
+    #
+    # What it writes. openai names the server the orchestrator forwards chat
+    # completions to; with it present the orchestrator serves its chat route.
+    # detectors registers the one detector wired on the detector socket, at the
+    # host and port it publishes, under values.detector_id: the guardrails
+    # detector API's text-contents type, applied to the whole text with no
+    # chunker, filtered at values.default_threshold when a caller names no
+    # threshold. No passthrough_headers are listed, so none of a caller's
+    # headers reaches the detector or the upstream. The configuration registers
+    # one detector, so a second wired to the socket would leave one of them
+    # unregistered without saying which: the edges are counted here, where each
+    # carries its socket, and the build stops on a second one.
+    #
+    # How the file reaches the workload. The importing Recipe chooses through
+    # the local config_delivery. With config_map the bundle emits one ConfigMap
+    # carrying the file under the key config.yaml, named after the name the
+    # Recipe's provider gives the component followed by -config, the name the
+    # importing Recipe's volume sources; a local cannot read that name, so the
+    # suffix is written in this bundle and in that volume, and the two change
+    # together. With compose_configs it emits one compose config, for the
+    # compose target, which delivers a config as one file at the path it is
+    # mounted at; it is named by the local config_name, which the importing
+    # Recipe declares as the instance name followed by -config and its volume
+    # sources, and the bundle stops the build when that local is missing or
+    # differs. With terraform_template it emits the file alone, for a Terraform
+    # module that reads it with templatefile against uses, each connection's
+    # published keys by its alias, and mounts it: the detector's host and port
+    # are written as ${uses["<alias>"].host} and ${uses["<alias>"].port}, which
+    # resolve to what the detector publishes, its address a reference into
+    # another module included, and a ${ or %{ in infra.upstream_host is written
+    # $${ or %%{ so it reaches the file as text. That delivery stops the build
+    # when the detector publishes no host or no port. Any other value, or none,
+    # stops the build.
+    #
+    # The template reads the importing Recipe's context: .infra.upstream_host,
+    # .infra.upstream_port, .values.detector_id and .values.default_threshold
+    # from the Component, .context.instance_id, .context.rendered_name with
+    # config_map, the locals named above, and, for each connection on the
+    # detector socket, its alias and what its target publishes.
+    Config:
+      config.yaml: |
+        {{- $bundle := "FmsGuardrailsOrchestratorConfig#/artifacts/Config" }}
+        {{- $configName := printf "%s-config" .context.instance_id }}
+        {{- $have := "" }}
+        {{- /* How the file reaches the importing Recipe's workload, which that Recipe chooses because its workload
+          mounts it: "config_map", one ConfigMap carrying it under the key config.yaml, for a Kubernetes target;
+          "compose_configs", one compose config, for the compose target; or "terraform_template", the file alone,
+          for a Terraform module that reads it with templatefile. Any other value stops the build. */}}
+        {{- $have = toString (optional .locals "config_delivery" "") }}
+        {{- if not $have }}
+        {{- fail (printf "the Recipe importing %s does not declare the local config_delivery, which takes \"config_map\", \"compose_configs\" or \"terraform_template\": whether this bundle delivers the orchestrator's configuration file as a ConfigMap, for a Kubernetes target, as a compose config, for the compose target, or as a file a Terraform module reads with templatefile; declare it as one of the three" $bundle) }}
+        {{- else if not (has $have (list "config_map" "compose_configs" "terraform_template")) }}
+        {{- fail (printf "the Recipe importing %s declares the local config_delivery as %q, but it takes \"config_map\", \"compose_configs\" or \"terraform_template\": whether this bundle delivers the orchestrator's configuration file as a ConfigMap, for a Kubernetes target, as a compose config, for the compose target, or as a file a Terraform module reads with templatefile; declare it as one of the three" $bundle $have) }}
+        {{- end }}
+        {{- $compose := eq $have "compose_configs" }}
+        {{- $tf := eq $have "terraform_template" }}
+        {{- /* The name the importing Recipe's workload mounts what this bundle emits by: the compose config's, which a
+          local names, or the ConfigMap's, which is named after the component's rendered name. */}}
+        {{- if $compose }}
+        {{- $have = toString (optional .locals "config_name" "") }}
+        {{- if not $have }}
+        {{- fail (printf "the Recipe importing %s does not declare the local config_name, which is the name of the compose config its workload mounts the orchestrator's configuration file from, which this bundle emits; declare it as %q" $bundle $configName) }}
+        {{- else if ne $have $configName }}
+        {{- fail (printf "the Recipe importing %s declares the local config_name as %q, but that local is the name of the compose config its workload mounts the orchestrator's configuration file from, which this bundle emits, and this bundle's side of it is %q; declare it as %q" $bundle $have $configName $configName) }}
+        {{- end }}
+        {{- else if not $tf }}
+        {{- if not .context.rendered_name }}
+        {{- fail (printf "the Recipe importing %s declares the local config_delivery as \"config_map\", but its provider reports no rendered name for %q, and the ConfigMap is named after it; declare \"compose_configs\" on the compose target, or import this bundle from a Recipe whose provider names the component" $bundle .context.instance_id) }}
+        {{- end }}
+        {{- end }}
+        {{- /* The detector wired on the detector socket. The configuration registers one, so a second stops the build. */}}
+        {{- $detector := dict }}
+        {{- $detectorAlias := "" }}
+        {{- $wired := 0 }}
+        {{- range $alias, $edge := .context.uses }}
+        {{- if eq $edge.socket "detector" }}{{ $detector = $edge }}{{ $detectorAlias = $alias }}{{ $wired = add1 $wired }}{{ end }}
+        {{- end }}
+        {{- if gt $wired 1 }}
+        {{- fail (printf "%d components are wired to the orchestrator's detector socket, but its configuration registers one detector; wire a single detector to the detector socket" $wired) }}
+        {{- end }}
+        {{- /* What the body below writes for the upstream and the detector. With terraform_template the detector's
+          address is a reference into uses, which templatefile resolves, and the upstream host is the author's text with
+          each ${ and %{ doubled, which templatefile reads as those characters; otherwise both are written as they
+          are. */}}
+        {{- $upstreamHost := toJson (toString .infra.upstream_host) }}
+        {{- $detectorHost := "" }}
+        {{- $detectorPort := "" }}
+        {{- if $tf }}
+        {{- $published := default dict (optional $detector "provides" dict) }}
+        {{- range $key := list "host" "port" }}
+        {{- if not (toString (optional $published $key "")) }}
+        {{- fail (printf "the detector connection %s of %q reaches %q, which publishes no %s, and the orchestrator's configuration registers the detector at the host and port it publishes: wire the detector socket to a target publishing both" $detectorAlias $.context.instance_id (toString (optional $detector "target" "")) $key) }}
+        {{- end }}
+        {{- end }}
+        {{- $upstreamHost = toJson (toString .infra.upstream_host | replace "${" "$${" | replace "%{" "%%{") }}
+        {{- $detectorHost = printf `"${uses["%s"].host}"` $detectorAlias }}
+        {{- $detectorPort = printf `${uses["%s"].port}` $detectorAlias }}
+        {{- else }}
+        {{- $detectorHost = toJson (toString $detector.provides.host) }}
+        {{- $detectorPort = toString $detector.provides.port }}
+        {{- end }}
+        {{- /* The envelope. The configuration below is written once and wrapped by the envelope the importing Recipe
+          chose: a compose config's content or a ConfigMap key, both block scalars holding it at one indentation, or
+          nothing, the file written at the left margin. In the compose fragment the config's content key sits one
+          column deeper than its name, the shallowest place a block scalar of that indentation can hang from; the
+          compose target reads the fragment's configs and writes them into the compose file, so that column reaches no
+          emitted byte. $p is the indentation each line of the configuration takes. */}}
+        {{- $p := "    " }}
+        {{- if $tf }}
+        {{- $p = "" }}
+        {{- else if $compose -}}
+        configs:
+          {{ $configName }}:
+           content: |
+        {{- else -}}
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: {{ .context.rendered_name }}-config
+        data:
+          config.yaml: |
+        {{- end }}
+        {{- if not $tf }}{{ "\n" }}{{ end }}{{ $p }}openai:
+        {{ $p }}  service:
+        {{ $p }}    hostname: {{ $upstreamHost }}
+        {{ $p }}    port: {{ .infra.upstream_port }}
+        {{ $p }}detectors:
+        {{ $p }}  {{ .values.detector_id }}:
+        {{ $p }}    type: text_contents
+        {{ $p }}    service:
+        {{ $p }}      hostname: {{ $detectorHost }}
+        {{ $p }}      port: {{ $detectorPort }}
+        {{ $p }}    chunker_id: whole_doc_chunker
+        {{ $p }}    default_threshold: {{ .values.default_threshold }}
