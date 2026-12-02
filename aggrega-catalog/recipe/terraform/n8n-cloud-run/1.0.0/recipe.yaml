@@ -1,0 +1,273 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: n8n-cloud-run
+  version: 1.0.0
+  description: >
+    The n8n automation platform as one Cloud Run service running the image
+    the Release names in infra.image on infra.port, one instance sized from
+    infra.compute, on the catalog's shared Cloud Run body. Reach for it in a
+    Google Cloud project with a VPC network: the project, region, network and
+    service account are the operator's, each required under infra.overrides.
+
+    The model wired into the model socket reaches the platform as
+    OPENAI_BASE_URL, and the key a core/referenced-secret holds at that
+    connection's credential slot as OPENAI_API_KEY, which Cloud Run reads
+    from the Secret Manager secret version it names.
+    N8N_BLOCK_ENV_ACCESS_IN_NODE is true unless allow_env_access_in_nodes is
+    true, infra.external_base_url becomes the editor address and the webhook
+    base, and metrics_enabled turns n8n's metrics on and publishes their
+    address.
+
+    The data directory lives in the instance's in-memory filesystem, so
+    everything authored in the editor is lost when the instance stops, as on
+    the helm Recipe's scratch volume. A flow_definition is refused by name:
+    n8n imports a workflow only through its import command, which no
+    start-up of the platform's runs. A tools or vector_store connection is
+    refused by name, its variables being named after its alias.
+
+    Its ingress is internal, and Cloud Run checks every request for the Cloud
+    Run Invoker role; core/public-ingress, bound to
+    terraform/public-ingress-cloud-run, publishes it through a load balancer.
+    An infra.overrides key this Recipe does not read is refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-agent/n8n:1.2.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's Service body documents, and each is read as
+  # terraform/server-cloud-run reads it, under the same name: the project,
+  # the network and the identity the service runs as are provisioned outside
+  # this Release, and this Recipe never chooses one for the operator.
+  # private_network is the network's resource link,
+  # projects/<project>/global/networks/<name>; egress to a private address
+  # goes through it by Direct VPC egress, so a model reached at a private
+  # address is reached there. service_account is the email of the account
+  # the platform runs as, and it reads each secret delivered below, so the
+  # operator grants it the Secret Manager Secret Accessor role on them; no
+  # IAM binding is emitted. Any other infra.overrides key halts the build, by
+  # the assertion below, since CloudRunArguments refuses no key it does not
+  # read.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the locals native_ingress, project_id and region, each written as
+  # terraform/server-cloud-run writes it.
+  #
+  # Who reaches the server. The service's ingress is internal, fixed in the
+  # body, and Cloud Run checks every request for the Cloud Run Invoker role,
+  # which this Recipe grants to nobody: the operator grants it outside the
+  # Release to the identities that may call. A browser opening the editor, an
+  # outside service calling a webhook and a Prometheus server scraping the
+  # metrics present no identity token, so each is refused until the operator
+  # grants the role or a core/public-ingress attachment, bound to
+  # terraform/public-ingress-cloud-run, publishes the server at the
+  # attachment's host name through an external Application Load Balancer that
+  # FeatureRecipe renders from the locals project_id and region; the Service
+  # body then opens the service's ingress to the load balancer and grants
+  # allUsers the Cloud Run Invoker role, since the load balancer forwards each
+  # request without an identity token.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — infra.image (required: the catalog names no image for n8n,
+  #     as helm/n8n names none); infra.port as the container's port, which Cloud
+  #     Run hands the container as PORT, and as N8N_PORT, the port n8n listens
+  #     on, while it is not 5678, n8n's own default, as helm/n8n delivers it;
+  #     values.allow_env_access_in_nodes, values.metrics_enabled and
+  #     infra.external_base_url, as the locals below say; infra.compute.cpu
+  #     and infra.compute.memory as the size
+  #     CloudRunArguments#/mappings/ServiceArguments chooses; the overrides
+  #     above; the model connection, as below; env and file entries of an
+  #     inject block, each a variable or a file mounted from a secret volume; a
+  #     core/referenced-secret attachment on the component, one more variable
+  #     read from the Secret Manager secret version it names; and a
+  #     core/public-ingress attachment, as above.
+  #   refused — an infra.overrides key this Recipe does not read, a tools or
+  #     vector_store connection and values.flow_definition, by the assertions
+  #     below; infra.replicas, which the Component does not declare, so aggrega
+  #     pull refuses it by name, and CloudRunArguments renders the service's
+  #     instance count as 1, as helm/n8n runs one replica; and, by
+  #     CloudRunArguments, infra.published_port, a Docker Compose setting, a
+  #     size no Cloud Run size meets, a component name Cloud Run does not take,
+  #     a variable Cloud Run reserves, PORT among them, a variable another
+  #     source delivers, a file path it cannot mount, an arg or
+  #     custom-mechanism inject entry, and a core/referenced-secret-set
+  #     attachment.
+  #   not read — infra.storage.size and infra.source_version, which only
+  #     helm/n8n-chart reads, the one sizing the volume that chart keeps and
+  #     the other naming the chart's version; values.workflow_id, which no
+  #     setting of the platform reads, as helm/n8n reads it nowhere;
+  #     values.display_name, values.description, values.models,
+  #     values.tools_allowed, values.datastores and values.agents_allowed,
+  #     which describe the platform to its readers; and the model connection's
+  #     values.unauthenticated, a statement the Component's own assertion
+  #     reads, which changes nothing rendered.
+  #
+  # The model connection. While it writes no inject block, the connection
+  # delivers OPENAI_BASE_URL, the endpoint its target publishes, and a
+  # core/referenced-secret attached on it as credential becomes
+  # OPENAI_API_KEY, read by Cloud Run from the Secret Manager secret version
+  # the attachment names when it starts an instance, so the key is never
+  # written into the configuration or the Terraform state. A connection
+  # carrying no credential delivers no key. A workflow reads either through
+  # n8n's $env only while values.allow_env_access_in_nodes is true. A
+  # connection writing an inject block receives exactly the names it
+  # dictates instead: on Cloud Run OPENAI_BASE_URL is a default it gives up,
+  # as on helm/n8n, and a credential it carries halts the build, since no
+  # inject entry reads an attachment, where helm/n8n delivers the key beside
+  # the dictated names; whether a connection writes an inject block is not
+  # visible to an assertion of this Recipe, so the difference is said here
+  # rather than refused.
+  #
+  # The tools and vector_store sockets. helm/n8n names each connection's
+  # variables after its alias, AGGREGA_TOOL_<ALIAS>_URL and
+  # AGGREGA_VECTOR_STORE_<ALIAS>_URL among them, with a credential, an
+  # endpoint secret and a store's parts beside them. The locals
+  # CloudRunArguments reads name a socket's variables once for every
+  # connection on it, so no tool or store would reach the platform under a
+  # name a workflow reads: a connection on either socket halts the build, by
+  # the assertions below, rather than reaching the container under no name.
+  #
+  # The workflow definition. helm/n8n imports values.flow_definition with
+  # n8n import:workflow, run by an init container before the platform starts
+  # on every start. No setting of n8n imports a workflow when the platform
+  # starts (n8n's environment variable reference, workflows, lists none), and
+  # the Service body runs one container, so a definition would reach nothing:
+  # it halts the build, by the assertion below. Author or import the workflow
+  # through the editor instead.
+  #
+  # The data directory. n8n keeps its database, the workflows and
+  # credentials authored in the editor and the encryption key it generates
+  # in its data directory. helm/n8n keeps that directory on a scratch volume;
+  # here it lives in the instance's writable filesystem, which Cloud Run
+  # holds in memory and drops when the instance stops, so the same state is
+  # lost on a restart, and what n8n writes counts against infra.compute.memory.
+  #
+  # The routes. N8N_BLOCK_ENV_ACCESS_IN_NODE, and N8N_METRICS, N8N_PORT and
+  # the base URLs where they are delivered, are values no shared
+  # default writes, so each travels as an artifact below, which the local
+  # artifact_env names and the Service body reads as that variable's value;
+  # an inject block delivering one of those names as well halts the build,
+  # naming both. While a route renders, config carries uses, every key each
+  # connection publishes, so a connection whose target publishes a key it
+  # declares sensitive halts the build, whether or not an artifact reads it:
+  # the terraform provider refuses the module input config with E0291. No
+  # model or gateway Component the model socket admits publishes one.
+  #
+  # The probes. n8n answers GET /healthz once it is reachable, so it is the
+  # probe path: the service takes a startup and a liveness probe on it, where
+  # helm/n8n declares a startup and a liveness probe on /healthz and a
+  # readiness probe on /healthz/readiness, which Cloud Run has no probe for.
+  locals:
+    # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+    # facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import; helm/n8n is their
+    # source, the probe path and the names it delivers each value and
+    # connection key under, and a change to one is made to each. No default
+    # image, since the Release names the image; the port is infra.port; no
+    # own value delivered as it stands, and no GPU.
+    socket_env: '{"model": {"OPENAI_BASE_URL": "endpoint"}}'
+    socket_secret_env: '{"model": {"OPENAI_API_KEY": "credential"}}'
+    probe_path: /healthz
+    # The variables no shared default writes, each the text of an artifact
+    # below: N8N_BLOCK_ENV_ACCESS_IN_NODE always; N8N_METRICS while
+    # values.metrics_enabled is true; N8N_PORT while infra.port is not 5678;
+    # and N8N_EDITOR_BASE_URL, N8N_WEBHOOK_URL and WEBHOOK_URL while
+    # infra.external_base_url is set, the webhook base under both names n8n
+    # has read it by, as helm/n8n writes them.
+    artifact_env: '{"N8N_BLOCK_ENV_ACCESS_IN_NODE": "block-env-access"{{ if optional .values "metrics_enabled" false }}, "N8N_METRICS": "metrics-on"{{ end }}{{ if ne (toString .infra.port) "5678" }}, "N8N_PORT": "listen-port"{{ end }}{{ if optional .infra "external_base_url" "" }}, "N8N_EDITOR_BASE_URL": "external-base-url", "N8N_WEBHOOK_URL": "external-base-url", "WEBHOOK_URL": "external-base-url"{{ end }}}'
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's ingress and its invoker binding, written by CloudRunModule's
+    # Service body. terraform/public-ingress-cloud-run reads it and halts
+    # when it is empty, and when it is not exactly this value; the value is
+    # the contract between the two, and a change to one is made to the
+    # other.
+    native_ingress: Cloud Run ingress and invoker
+    # The project and the region the service runs in,
+    # infra.overrides.project_id and infra.overrides.region as the Release
+    # writes them, each empty while the Release writes none or writes other
+    # than a string; CloudRunArguments requires both, and halts on either
+    # missing. A FeatureRecipe attached to the server reads them to place
+    # what it renders beside the service, and halts when either is empty.
+    # Each is named after the infra.overrides key it reads.
+    project_id: '{{ $v := optional (optional .infra "overrides" dict) "project_id" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    region: '{{ $v := optional (optional .infra "overrides" dict) "region" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+
+  # An attachment is found by its Feature's type, with any version it was
+  # authored with set aside.
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    tools_not_delivered: >-
+      {{- range $alias, $connection := (optional .uses "tools" dict) -}}
+      {{- fail (printf "the tools connection %s of %q reaches %q, and this realization delivers no tools connection: a tool reaches the platform under variables named after its connection's alias, AGGREGA_TOOL_<ALIAS>_URL among them, and the Cloud Run arguments name a socket's variables once for every connection on it, so the tool would reach the platform under no name a workflow reads. Remove the connection from %q for this target" $alias $.metadata.instance_id $connection.target $.metadata.instance_id) -}}
+      {{- end -}}
+    vector_store_not_delivered: >-
+      {{- range $alias, $connection := (optional .uses "vector_store" dict) -}}
+      {{- fail (printf "the vector_store connection %s of %q reaches %q, and this realization delivers no vector_store connection: a store reaches the platform under variables named after its connection's alias, AGGREGA_VECTOR_STORE_<ALIAS>_URL among them, and the Cloud Run arguments name a socket's variables once for every connection on it, so the store would reach the platform under no name a workflow reads. Remove the connection from %q for this target" $alias $.metadata.instance_id $connection.target $.metadata.instance_id) -}}
+      {{- end -}}
+    flow_definition_not_imported: >-
+      {{- if optional .values "flow_definition" "" -}}
+      {{- fail (printf "the n8n platform %q is given values.flow_definition, and n8n imports a workflow only through n8n import:workflow, which no start-up of the platform runs: its helm Recipe runs that command in an init container, and this realization runs the platform's one container, so the definition would reach nothing. Remove flow_definition for this target, and author or import the workflow through the editor" .metadata.instance_id) -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the service, the secrets holding its files, the
+    # variables Cloud Run reads from Secret Manager and, with
+    # core/public-ingress, the public invoker binding.
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/Service
+    # The value of N8N_BLOCK_ENV_ACCESS_IN_NODE: true, so a workflow reads
+    # nothing of the platform's environment through $env, unless
+    # values.allow_env_access_in_nodes is true, when every workflow, and every
+    # user who can edit one, reads every variable, the delivered credentials
+    # included. n8n's 2.x releases block unless the variable is false, and
+    # its 1.x releases only where it is true, so it is always delivered, as
+    # helm/n8n delivers it.
+    block-env-access: '{{ if optional .values "allow_env_access_in_nodes" false }}false{{ else }}true{{ end }}'
+    # The value of N8N_METRICS, while values.metrics_enabled is true: n8n
+    # then serves its metrics at /metrics on its port, without a sign-in.
+    metrics-on: '{{ if optional .values "metrics_enabled" false }}true{{ end }}'
+    # The value of N8N_PORT, while infra.port is not n8n's own default.
+    listen-port: '{{ if ne (toString .infra.port) "5678" }}{{ .infra.port }}{{ end }}'
+    # The value of N8N_EDITOR_BASE_URL, N8N_WEBHOOK_URL and WEBHOOK_URL:
+    # infra.external_base_url as the Release writes it, each ${ and %{
+    # doubled, which templatefile reads as those characters.
+    external-base-url: '{{ with optional .infra "external_base_url" "" }}{{ . | replace "${" "$${" | replace "%{" "%%{" }}{{ end }}'
+
+  # The address n8n serves its metrics at while values.metrics_enabled is
+  # true: /metrics on the service's run.app URL, read off the body's uri
+  # output, which Cloud Run serves over HTTPS on 443 whatever port the
+  # container listens on; empty while the value is false. A scrape presents
+  # an identity holding the Cloud Run Invoker role, as above.
+  provides:
+    metrics_endpoint: "{{ if optional .values \"metrics_enabled\" false }}${module.{{ .context.instance_id }}.service.uri}/metrics{{ end }}"
+
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/ServiceArguments
