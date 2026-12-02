@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: supertokens-cloud-run
+  version: 1.0.0
+  description: >
+    A SuperTokens core as one Cloud Run service running
+    supertokens/supertokens-postgresql:<infra.engine_version> on infra.port as
+    one instance sized from infra.compute, on the catalog's shared Cloud Run
+    body. Reach for it in a Google Cloud project with a VPC network: the
+    project, region, network and service account are the operator's, each
+    required under infra.overrides.
+
+    The backend connection reaches it as POSTGRESQL_HOST, POSTGRESQL_PORT,
+    POSTGRESQL_USER and POSTGRESQL_DATABASE_NAME, and the password a
+    core/referenced-secret holds at its credential slot as POSTGRESQL_PASSWORD,
+    which Cloud Run reads from the Secret Manager secret version it names, so
+    the password never enters the configuration or the Terraform state. The
+    core's own values reach it as ACCESS_TOKEN_VALIDITY, REFRESH_TOKEN_VALIDITY
+    and PASSWORD_HASHING_ALG, and infra.log_level as LOG_LEVEL. A
+    core/referenced-secret naming values.key API_KEYS at api_key is the key a
+    caller presents; any other attachment there is refused by name. Its ingress
+    is internal, so a caller in the project's VPC networks with the Cloud Run
+    Invoker role reaches it; core/public-ingress, bound to
+    terraform/public-ingress-cloud-run, publishes it at a host name through a
+    load balancer. It publishes the service's URL as endpoint, with its host,
+    port 443 and protocol https. An infra.overrides key this Recipe does not
+    read is refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/security/supertokens:1.0.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's Service body documents, and each is read as
+  # terraform/server-cloud-run reads it, under the same name: the project, the
+  # network and the identity the service runs as are provisioned outside this
+  # Release, and this Recipe never chooses one for the operator. private_network
+  # is the network's resource link, projects/<project>/global/networks/<name>;
+  # egress to a private address goes through it by Direct VPC egress.
+  # service_account is the email of the account the application runs as, and it
+  # reads each secret delivered below, so the operator grants it the Secret
+  # Manager Secret Accessor role on them; no IAM binding is emitted. Any other
+  # infra.overrides key halts the build, by the assertion below, since
+  # CloudRunArguments refuses no key it does not read.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the locals native_ingress, project_id and region, each written as
+  # terraform/server-cloud-run writes it.
+  #
+  # Who reaches the server. The service's ingress is internal, fixed in the
+  # body, and Cloud Run checks every request for the Cloud Run Invoker role,
+  # which this Recipe grants to nobody: the operator grants it outside the
+  # Release to the identities that may call. A core/public-ingress attachment,
+  # bound to terraform/public-ingress-cloud-run, publishes the server at the
+  # attachment's host name through an external Application Load Balancer that
+  # FeatureRecipe renders from the locals project_id and region; the Service
+  # body opens the service's ingress to the load balancer and grants allUsers
+  # the Cloud Run Invoker role, since the load balancer forwards each request
+  # without an identity token.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.access_token_validity_seconds,
+  #     values.refresh_token_validity_minutes and
+  #     values.password_hashing_algorithm, delivered as the locals below say;
+  #     values.telemetry_enabled, as DISABLE_TELEMETRY; infra.port as the
+  #     container's port and as SUPERTOKENS_PORT; infra.engine_version as the
+  #     tag of the image the catalog names; infra.log_level as LOG_LEVEL;
+  #     infra.compute.cpu and infra.compute.memory as the size
+  #     CloudRunArguments#/mappings/ServiceArguments chooses; the overrides
+  #     above; the backend connection, as below; env and file entries of an
+  #     inject block, each a variable or a file mounted from a secret volume; a
+  #     core/referenced-secret attachment on the component or at the backend
+  #     credential slot, one more variable read from the Secret Manager secret
+  #     version it names; and a core/public-ingress attachment, as above.
+  #   refused — an infra.overrides key this Recipe does not read, by the
+  #     assertion below; infra.replicas, which the Component does not declare,
+  #     so aggrega pull refuses it by name, and CloudRunArguments renders the
+  #     service's instance count as 1, as helm/supertokens runs one replica;
+  #     and, by CloudRunArguments, a size no Cloud Run size meets, a component
+  #     name Cloud Run does not take, a variable Cloud Run reserves, PORT among
+  #     them, a file path it cannot mount, an arg or custom-mechanism inject
+  #     entry, and a core/referenced-secret-set attachment.
+  #   not read — nothing the Component declares; helm/supertokens's development
+  #     password is not delivered, as below.
+  #
+  # The backend connection. helm/supertokens composes its database settings from
+  # variables the edge's inject block dictates and halts when it dictates none.
+  # While the connection writes no inject block, this Recipe delivers
+  # POSTGRESQL_HOST, POSTGRESQL_PORT, POSTGRESQL_USER and
+  # POSTGRESQL_DATABASE_NAME from the host, port, user and database keys its
+  # target publishes, and a core/referenced-secret attached on it as credential
+  # becomes POSTGRESQL_PASSWORD, read by Cloud Run from the Secret Manager
+  # secret version the attachment names when it starts an instance. A connection
+  # writing an inject block receives exactly the names it dictates instead: the
+  # four variables are defaults it gives up, so such a block dictates the ones
+  # the core reads, and a credential it carries halts the build, since no inject
+  # entry reads an attachment. Whether a connection writes an inject block is
+  # not visible to an assertion of this Recipe, so the difference is said here
+  # rather than refused, as helm halts on a connection that dictates nothing.
+  #
+  # The development password. helm/supertokens delivers the literal apppass as
+  # POSTGRESQL_PASSWORD while the credential slot is unattached. A Recipe's
+  # locals cannot tell an attached slot from an unattached one, so a literal
+  # route would collide with the attachment's own variable, and this Recipe
+  # drops it: with no credential attached, no password variable reaches the
+  # container, and the core runs on the password its image holds.
+  #
+  # The fixed variables. helm/supertokens sets SUPERTOKENS_HOST to 0.0.0.0,
+  # SUPERTOKENS_PORT to infra.port, LOG_LEVEL to infra.log_level and
+  # DISABLE_TELEMETRY to the negation of values.telemetry_enabled, none of which
+  # an own value or a connection carries as written, so they travel through
+  # artifact_env from artifacts this Recipe renders. The core reads
+  # SUPERTOKENS_PORT and not PORT, so the variable Cloud Run sets does not move
+  # it.
+  #
+  # The API key. helm/supertokens delivers any attachment at api_key as
+  # API_KEYS. Cloud Run delivers a core/referenced-secret under its values.key
+  # and a core/random-password under none, and either would leave the core open
+  # while the slot reads as attached, so the assertion api_key_reaches_api_keys
+  # refuses every attachment but a core/referenced-secret naming values.key
+  # API_KEYS.
+  #
+  # The probes. helm/supertokens declares a readiness probe, an HTTP request to
+  # /hello, and a liveness probe that only opens a TCP connection to the port,
+  # since /hello depends on the backend and the core creates and migrates its
+  # tables before it serves. A Cloud Run service has no readiness probe, and
+  # probe_path would give it an HTTP startup probe and an HTTP liveness probe on
+  # /hello at Cloud Run's default timings, which CloudRunModule does not change:
+  # three attempts ten seconds apart from the moment the container starts, so a
+  # core that has not answered within about 30 seconds is restarted, and a
+  # running one is restarted whenever its backend keeps /hello from answering
+  # three times, the restart loop helm's TCP liveness probe avoids. So no
+  # probe_path is declared: the service keeps Cloud Run's default startup probe,
+  # a TCP connection to infra.port allowed 240 seconds, and no liveness probe
+  # (Google's "Configure container health checks" page).
+  #
+  # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+  # facts are written in this product's Recipe on each other container service,
+  # because a Recipe's locals take no import; helm/supertokens is their source,
+  # the names it delivers each value and connection key under, and a change to
+  # one is made to each.
+  locals:
+    default_image: 'supertokens/supertokens-postgresql:{{ .infra.engine_version }}'
+    value_env: '{"values.access_token_validity_seconds": "ACCESS_TOKEN_VALIDITY", "values.refresh_token_validity_minutes": "REFRESH_TOKEN_VALIDITY", "values.password_hashing_algorithm": "PASSWORD_HASHING_ALG"}'
+    socket_env: '{"backend": {"POSTGRESQL_HOST": "host", "POSTGRESQL_PORT": "port", "POSTGRESQL_USER": "user", "POSTGRESQL_DATABASE_NAME": "database"}}'
+    socket_secret_env: '{"backend": {"POSTGRESQL_PASSWORD": "credential"}}'
+    artifact_env: '{"SUPERTOKENS_HOST": "supertokens-host", "SUPERTOKENS_PORT": "supertokens-port", "LOG_LEVEL": "log-level", "DISABLE_TELEMETRY": "disable-telemetry"}'
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's ingress and its invoker binding, written by CloudRunModule's
+    # Service body. terraform/public-ingress-cloud-run reads it and halts when
+    # it is empty, and when it is not exactly this value; the value is the
+    # contract between the two, and a change to one is made to the other.
+    native_ingress: Cloud Run ingress and invoker
+    # The project and the region the service runs in, infra.overrides.project_id
+    # and infra.overrides.region as the Release writes them, each empty while
+    # the Release writes none or writes other than a string; CloudRunArguments
+    # requires both, and halts on either missing. A FeatureRecipe attached to
+    # the server reads them to place what it renders beside the service, and
+    # halts when either is empty. Each is named after the infra.overrides key it
+    # reads.
+    project_id: '{{ $v := optional (optional .infra "overrides" dict) "project_id" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    region: '{{ $v := optional (optional .infra "overrides" dict) "region" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    api_key_reaches_api_keys: >-
+      {{- with optional (default dict .features) "api_key" dict -}}
+      {{- $type := first (splitList ":" (toString (optional . "type" ""))) -}}
+      {{- $key := toString (optional (optional . "values" dict) "key" "") -}}
+      {{- if not (and (eq $type "core/referenced-secret") (eq $key "API_KEYS")) -}}
+      {{- fail (printf "the api_key slot of %q holds a %s attachment naming values.key %q, and the core reads the keys a caller presents from API_KEYS alone, which this realization delivers only from a core/referenced-secret naming values.key API_KEYS, read by Cloud Run from the Secret Manager secret version it names; any other attachment would leave the core open while the slot reads as attached. Attach core/referenced-secret at api_key with values.key API_KEYS, or remove the attachment" $.metadata.instance_id $type $key) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the service, the secrets holding its files, the
+    # variables Cloud Run reads from Secret Manager and, with
+    # core/public-ingress, the public invoker binding.
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/Service
+    # The fixed variables the core reads, each from an artifact: the address it
+    # listens on, every interface; the port it listens on; the level it logs at;
+    # and whether it sends telemetry, the negation of values.telemetry_enabled.
+    supertokens-host: '0.0.0.0'
+    supertokens-port: '{{ .infra.port }}'
+    log-level: '{{ .infra.log_level }}'
+    disable-telemetry: '{{ if .values.telemetry_enabled }}false{{ else }}true{{ end }}'
+
+  # The service's run.app URL, read off the body's uri output, and its parts:
+  # the host is the URL's third /-separated field, the separator read from the
+  # URL itself so the expression holds no quoted text, and Cloud Run serves the
+  # URL over HTTPS on 443 whatever port the container listens on. A caller
+  # inside the project's VPC networks reaches it there.
+  provides:
+    host: "${split(substr(module.{{ .context.instance_id }}.service.uri, 6, 1), module.{{ .context.instance_id }}.service.uri)[2]}"
+    port: "443"
+    endpoint: "${module.{{ .context.instance_id }}.service.uri}"
+    protocol: "https"
+
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/ServiceArguments
