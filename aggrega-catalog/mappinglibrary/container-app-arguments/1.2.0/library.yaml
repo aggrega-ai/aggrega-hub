@@ -15,7 +15,8 @@ metadata:
     Each entry names the app or job after the component, places it in the
     operator's Container Apps environment and resource group from
     infra.overrides, with the operator's identities and registry, sizes it to
-    a Consumption size from infra.compute, and delivers env entries as
+    a Consumption size from infra.compute, or, beside a GPU, as asked on the
+    GPU workload profile named in infra.overrides, and delivers env entries as
     variables and file entries as files, refusing by name what this
     realization cannot take. What differs between importers is read from the
     locals each declares.
@@ -79,9 +80,11 @@ spec:
     #                   each variable to the key of the target's provides it
     #                   carries. Locals cannot read connections, so the
     #                   names travel as this table, read here with fromJson.
-    #                   A key the target declares sensitive is written,
-    #                   as every value is, into the service definition
-    #                   and the Terraform state;
+    #                   A key the target declares sensitive halts the build:
+    #                   the terraform provider refuses the module input
+    #                   config with E0291, and such a credential travels
+    #                   through socket_secret_env or a referenced secret
+    #                   instead;
     #   socket_secret_env
     #                   a JSON object mapping each socket whose connections
     #                   carry a referenced secret the Recipe delivers by
@@ -95,10 +98,16 @@ spec:
     #                   probe on a job. While it is not declared, an app with
     #                   a port keeps a readiness probe opening a TCP
     #                   connection to it, and no other probe is rendered;
-    #   gpu             refused where it is declared: this realization runs
-    #                   every app and job on its environment's Consumption
-    #                   workload profile, which gives a container no GPU, and
-    #                   names no GPU workload profile of the operator's;
+    #   gpu             {"count": 1}: the container runs with the GPU of
+    #                   the GPU workload profile named by
+    #                   infra.overrides.workload_profile_name, which is
+    #                   then required and other than Consumption, the
+    #                   environment's default profile, which gives a
+    #                   container no GPU. Container Apps gives the first
+    #                   container of each replica the profile's GPU, and
+    #                   the container asks for none itself, so the local
+    #                   says only that one is needed. While it is not
+    #                   declared, no GPU is sought;
     #   artifact_files  a JSON object mapping each path a file is mounted at,
     #                   absolute, to the artifact holding the file
     #                   (The routes, below);
@@ -198,11 +207,14 @@ spec:
     # artifact, and a variable's final newline, so a text whose first line
     # must open with # cannot travel this way. uses carries every key a
     # connection publishes, a key its target declares sensitive among them,
-    # and an artifact reading such a key writes its value into the service
-    # definition and the Terraform state, as a socket_env default carrying
-    # one does. A referenced secret, the component's own or one a connection
-    # carries at a slot socket_secret_env names, reaches the container as a
-    # variable read from the secret store, never through uses.
+    # so a route beside a connection whose target publishes such a key halts
+    # the build, whether or not an artifact reads it: the terraform provider
+    # refuses the module input config with E0291, as it does for a
+    # socket_env default naming such a key. A route product therefore
+    # connects only to targets publishing none, and a credential it needs
+    # reaches the container from the secret store: a referenced secret, the
+    # component's own or one a connection carries at a slot
+    # socket_secret_env names, read as a variable, never through uses.
     #
     # A file artifact_files names is held to the rules of a file entry
     # above, together with the files the pipe carries, and one at a path the
@@ -231,6 +243,16 @@ spec:
     # build cannot see: a larger size fails when Terraform applies. A size
     # the table adds later is not chosen until it is listed here. A quantity
     # this entry cannot read, and a pair no size meets, halt naming it.
+    # Where the Recipe declares gpu, the container runs on the operator's GPU
+    # workload profile, whose sizes are not that table's: the CPU
+    # infra.compute asks for is rounded up to a multiple of 0.25 vCPU and
+    # the memory to a multiple of 0.5 GiB, each written as Container Apps
+    # stores it, and the profile's own bounds, which the build cannot see,
+    # are judged by Azure when Terraform applies: a Consumption GPU profile
+    # gives each replica up to 8 vCPU with 56 GiB beside an NVIDIA T4 and up
+    # to 24 vCPU with 220 GiB beside an NVIDIA A100, as Microsoft's
+    # "Workload profiles in Azure Container Apps" lists them, and a
+    # Dedicated one the size of its node, less what the runtime reserves.
     #
     # infra.overrides is read for resource_group_name and
     # container_app_environment_id, each required and a string, the
@@ -262,7 +284,12 @@ spec:
     # environment's default profile, the default kind of environment, so a
     # workload-profiles environment needs it set to Consumption for a
     # re-apply to plan no change, and leaves it unset on a Consumption-only
-    # environment, where no profile applies.
+    # environment, where no profile applies. Beside the local gpu it is
+    # required and names a GPU workload profile the operator added to the
+    # environment, a Consumption GPU type or a Dedicated GPU one; a name
+    # other than Consumption is taken as such a profile, since whether the
+    # profile it names holds a GPU is the environment's, which the build
+    # cannot see.
     #
     # A connection's referenced secret. socket_secret_env names, for each
     # socket, the variables a connection on it delivers by default and the
@@ -365,6 +392,8 @@ spec:
     # identity and registry checks, and the same reading of a job's replica
     # timeout. No catalog kind composes part of a values mapping into
     # another, so each is held in both; a change to one is made to the other.
+    # The reading of the local gpu and the sizes beside it are this library's
+    # alone: ContainerAppParameters refuses gpu.
 
     # A container app, for ContainerAppModule#/artifacts/App. Container Apps
     # sets CONTAINER_APP_NAME, CONTAINER_APP_REVISION, CONTAINER_APP_HOSTNAME,
@@ -477,8 +506,20 @@ spec:
       {{- fail (printf "the Recipe importing %s declares the local artifact_env as %s, and this entry reads it as a JSON object mapping each variable to the artifact holding its value, named by its path in the component's module directory, relative and written plainly, such as {\"DATABASE_URL\": \"database-url.tpl\"}: declare it so" $entry .) }}
       {{- end }}
       {{- end }}
+      {{- $gpu := false }}
       {{- with toString (optional .locals "gpu" "") }}
-      {{- fail (printf "the Recipe importing %s declares the local gpu as %s, and this realization runs every Container Apps app and job on its environment's Consumption workload profile, which gives a container no GPU, and names no GPU workload profile: leave gpu out of the Recipe realizing the component on Container Apps, or map the component to a realization that runs it with a GPU" $entry .) }}
+      {{- $g := fromJson . }}
+      {{- if not (and (kindIs "map" $g) (eq (len $g) 1) (eq (toString (optional $g "count" "")) "1")) }}
+      {{- fail (printf "the Recipe importing %s declares the local gpu as %s, and this entry reads it as {\"count\": 1}: a Container Apps %s takes the GPU of the GPU workload profile it is placed on, one to each replica. Declare it so, or leave it out for no GPU" $entry . $resource) }}
+      {{- end }}
+      {{- $gpu = true }}
+      {{- $gpuOverrides := optional $.infra "overrides" dict }}
+      {{- $profile := optional $gpuOverrides "workload_profile_name" "" }}
+      {{- if not (and (typeIs "string" $profile) $profile (ne $profile "Consumption")) }}
+      {{- $named := "none" }}
+      {{- if hasKey $gpuOverrides "workload_profile_name" }}{{ $named = toJson $profile }}{{ end }}
+      {{- fail (printf "the component %q runs with a GPU, which a Container Apps %s takes only from a GPU workload profile of its environment, and infra.overrides.workload_profile_name names %s, where the environment's Consumption profile gives a container no GPU: set it in the Release to the name of a GPU workload profile the operator added to the environment, of a Consumption GPU type such as Consumption-GPU-NC8as-T4 or a Dedicated GPU type such as NC24-A100" $id $resource $named) }}
+      {{- end }}
       {{- end }}
       {{- $port := toString (optional .locals "container_port" "") }}
       {{- $portFrom := "the local container_port of the Recipe realizing it" }}
@@ -581,9 +622,18 @@ spec:
       {{- fail (printf "infra.compute.memory of %q is %q, and this realization reads it as a Kubernetes memory quantity in whole mebibytes or gibibytes, such as 128Mi or 1Gi: set infra.compute.memory in the Release to one of those forms, or remove it to take the component's default" $id $m) }}
       {{- end }}
       {{- $size := list }}
+      {{- if $gpu }}
+      {{- $quarters := max 1 (div (add $mc 249) 250) }}
+      {{- $halves := max 1 (div (add $mib 511) 512) }}
+      {{- $cpu := printf "%d.%s" (div $quarters 4) (index (list "0" "25" "5" "75") (mod $quarters 4)) }}
+      {{- $memory := printf "%dGi" (div $halves 2) }}
+      {{- if eq (mod $halves 2) 1 }}{{ $memory = printf "%d.5Gi" (div $halves 2) }}{{ end }}
+      {{- $size = list $cpu $memory }}
+      {{- else }}
       {{- range list (list 250 512 "0.25" "0.5Gi") (list 500 1024 "0.5" "1Gi") (list 750 1536 "0.75" "1.5Gi") (list 1000 2048 "1.0" "2Gi") (list 1250 2560 "1.25" "2.5Gi") (list 1500 3072 "1.5" "3Gi") (list 1750 3584 "1.75" "3.5Gi") (list 2000 4096 "2.0" "4Gi") (list 2250 4608 "2.25" "4.5Gi") (list 2500 5120 "2.5" "5Gi") (list 2750 5632 "2.75" "5.5Gi") (list 3000 6144 "3.0" "6Gi") (list 3250 6656 "3.25" "6.5Gi") (list 3500 7168 "3.5" "7Gi") (list 3750 7680 "3.75" "7.5Gi") (list 4000 8192 "4.0" "8Gi") }}
       {{- if and (not $size) (ge (index . 0) $mc) (ge (index . 1) $mib) }}
       {{- $size = list (index . 2) (index . 3) }}
+      {{- end }}
       {{- end }}
       {{- end }}
       {{- if not $size }}
@@ -973,8 +1023,20 @@ spec:
       {{- fail (printf "the Recipe importing %s declares the local artifact_env as %s, and this entry reads it as a JSON object mapping each variable to the artifact holding its value, named by its path in the component's module directory, relative and written plainly, such as {\"DATABASE_URL\": \"database-url.tpl\"}: declare it so" $entry .) }}
       {{- end }}
       {{- end }}
+      {{- $gpu := false }}
       {{- with toString (optional .locals "gpu" "") }}
-      {{- fail (printf "the Recipe importing %s declares the local gpu as %s, and this realization runs every Container Apps app and job on its environment's Consumption workload profile, which gives a container no GPU, and names no GPU workload profile: leave gpu out of the Recipe realizing the component on Container Apps, or map the component to a realization that runs it with a GPU" $entry .) }}
+      {{- $g := fromJson . }}
+      {{- if not (and (kindIs "map" $g) (eq (len $g) 1) (eq (toString (optional $g "count" "")) "1")) }}
+      {{- fail (printf "the Recipe importing %s declares the local gpu as %s, and this entry reads it as {\"count\": 1}: a Container Apps %s takes the GPU of the GPU workload profile it is placed on, one to each replica. Declare it so, or leave it out for no GPU" $entry . $resource) }}
+      {{- end }}
+      {{- $gpu = true }}
+      {{- $gpuOverrides := optional $.infra "overrides" dict }}
+      {{- $profile := optional $gpuOverrides "workload_profile_name" "" }}
+      {{- if not (and (typeIs "string" $profile) $profile (ne $profile "Consumption")) }}
+      {{- $named := "none" }}
+      {{- if hasKey $gpuOverrides "workload_profile_name" }}{{ $named = toJson $profile }}{{ end }}
+      {{- fail (printf "the component %q runs with a GPU, which a Container Apps %s takes only from a GPU workload profile of its environment, and infra.overrides.workload_profile_name names %s, where the environment's Consumption profile gives a container no GPU: set it in the Release to the name of a GPU workload profile the operator added to the environment, of a Consumption GPU type such as Consumption-GPU-NC8as-T4 or a Dedicated GPU type such as NC24-A100" $id $resource $named) }}
+      {{- end }}
       {{- end }}
       {{- $port := toString (optional .locals "container_port" "") }}
       {{- $portFrom := "the local container_port of the Recipe realizing it" }}
@@ -1077,9 +1139,18 @@ spec:
       {{- fail (printf "infra.compute.memory of %q is %q, and this realization reads it as a Kubernetes memory quantity in whole mebibytes or gibibytes, such as 128Mi or 1Gi: set infra.compute.memory in the Release to one of those forms, or remove it to take the component's default" $id $m) }}
       {{- end }}
       {{- $size := list }}
+      {{- if $gpu }}
+      {{- $quarters := max 1 (div (add $mc 249) 250) }}
+      {{- $halves := max 1 (div (add $mib 511) 512) }}
+      {{- $cpu := printf "%d.%s" (div $quarters 4) (index (list "0" "25" "5" "75") (mod $quarters 4)) }}
+      {{- $memory := printf "%dGi" (div $halves 2) }}
+      {{- if eq (mod $halves 2) 1 }}{{ $memory = printf "%d.5Gi" (div $halves 2) }}{{ end }}
+      {{- $size = list $cpu $memory }}
+      {{- else }}
       {{- range list (list 250 512 "0.25" "0.5Gi") (list 500 1024 "0.5" "1Gi") (list 750 1536 "0.75" "1.5Gi") (list 1000 2048 "1.0" "2Gi") (list 1250 2560 "1.25" "2.5Gi") (list 1500 3072 "1.5" "3Gi") (list 1750 3584 "1.75" "3.5Gi") (list 2000 4096 "2.0" "4Gi") (list 2250 4608 "2.25" "4.5Gi") (list 2500 5120 "2.5" "5Gi") (list 2750 5632 "2.75" "5.5Gi") (list 3000 6144 "3.0" "6Gi") (list 3250 6656 "3.25" "6.5Gi") (list 3500 7168 "3.5" "7Gi") (list 3750 7680 "3.75" "7.5Gi") (list 4000 8192 "4.0" "8Gi") }}
       {{- if and (not $size) (ge (index . 0) $mc) (ge (index . 1) $mib) }}
       {{- $size = list (index . 2) (index . 3) }}
+      {{- end }}
       {{- end }}
       {{- end }}
       {{- if not $size }}
