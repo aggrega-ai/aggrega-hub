@@ -1,0 +1,251 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: dify-worker-beat-cloud-run
+  version: 1.0.0
+  # metadata.license is deliberately absent. The Dify platform this Recipe
+  # realizes is published under a modified Apache License 2.0 carrying
+  # additional conditions, and no single SPDX identifier names those terms;
+  # the licensing class sits on the Component's upstream-licensing label. The
+  # SPDX header at the top of this file states the terms of the file itself.
+  description: >
+    The Dify scheduler, which enqueues Dify's periodic tasks onto the queue
+    the task worker takes them from, as one Cloud Run worker pool running
+    langgenius/dify-api at infra.engine_version in its beat mode, one
+    instance sized from infra.compute, on the catalog's shared Cloud Run
+    body: one instance, since a second scheduler would enqueue every
+    periodic task twice. Reach for it in a Google Cloud project with a VPC
+    network: the project, region, network and service account are the
+    operator's, each required under infra.overrides.
+
+    The backend's host, port, user and database reach it as DB_HOST, DB_PORT,
+    DB_USERNAME and DB_DATABASE, and the password a core/referenced-secret
+    holds at that connection's credential slot as DB_PASSWORD, which Cloud
+    Run reads from the Secret Manager secret version it names. The cache's
+    host and port reach it as REDIS_HOST and REDIS_PORT, and the broker URL
+    is composed from them, over TLS for a cache publishing valkey-tls or
+    redis-tls. By default nothing it schedules reaches Dify's vendor.
+
+    The scheduler opens no port, so nothing reaches it, and it calls no
+    other Dify service. An infra.overrides key this Recipe does not read is
+    refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-agent/dify-worker-beat:1.1.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's WorkerPool body documents, and each is read as
+  # terraform/worker-cloud-run reads it, under the same name: the project,
+  # the network and the identity the worker pool runs as are provisioned
+  # outside this Release, and this Recipe never chooses one for the operator.
+  # private_network is the network's resource link,
+  # projects/<project>/global/networks/<name>; egress to a private address
+  # goes through it by Direct VPC egress, so a Cloud SQL or Memorystore
+  # address in that network is reached there. service_account is the email
+  # of the account the scheduler runs as, and it reads the password's
+  # secret, so the operator grants it the Secret Manager Secret Accessor role
+  # on it; no IAM binding is emitted. Any other infra.overrides key halts the
+  # build, by the assertion below, since CloudRunArguments refuses no key it
+  # does not read.
+  #
+  # Who it reaches. The scheduler talks to the backend and the cache alone,
+  # each at the private address its target publishes, and to no other Dify
+  # service, so the Cloud Run Invoker check on Dify's other services does
+  # not concern it. A worker pool takes no requests, so nothing reaches it.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — infra.engine_version as the tag of langgenius/dify-api, the
+  #     image the server and the task worker run too, since the Component
+  #     declares no infra.image; infra.log_level, infra.telemetry_enabled and
+  #     infra.marketplace_enabled, as the artifacts below say;
+  #     infra.compute.cpu and infra.compute.memory as the size
+  #     CloudRunArguments#/mappings/WorkerPoolArguments chooses; the overrides
+  #     above; the backend and cache connections, as below; env and file
+  #     entries of an inject block, each a variable or a file mounted from a
+  #     secret volume; and a core/referenced-secret attachment on the
+  #     component, one more variable read from the Secret Manager secret
+  #     version it names.
+  #   refused — an infra.overrides key this Recipe does not read, and a
+  #     backend credential other than a core/referenced-secret, by the
+  #     assertions below; a cache publishing a protocol served over TLS other
+  #     than valkey-tls or redis-tls, where the artifact redis-use-ssl below
+  #     renders; infra.replicas, which the Component does not declare, so
+  #     aggrega pull refuses it by name, and CloudRunArguments renders the
+  #     worker pool's instance count as 1, as helm/dify-worker-beat runs one
+  #     replica; and, by CloudRunArguments, a size no worker pool size meets, a
+  #     component name Cloud Run does not take, a variable Cloud Run reserves,
+  #     a variable another source delivers, a file path it cannot mount, an
+  #     arg or custom-mechanism inject entry, a core/public-ingress
+  #     attachment, since a worker pool takes no requests, a
+  #     core/referenced-secret-set attachment, a server_ca on the cache
+  #     connection, a referenced secret at a connection's slot no local below
+  #     names, and two cache or two backend connections, which would deliver
+  #     REDIS_HOST or DB_HOST twice.
+  #   not read — the backend connection's values.unauthenticated, a statement
+  #     the Component's own assertion reads, which changes nothing rendered.
+  #
+  # The backend connection. While it writes no inject block, the connection
+  # delivers DB_HOST, DB_PORT, DB_USERNAME and DB_DATABASE from the host,
+  # port, user and database its target publishes, the names the scheduler
+  # reads, and a core/referenced-secret attached on it as credential becomes
+  # DB_PASSWORD, read by Cloud Run from the Secret Manager secret version the
+  # attachment names when it starts an instance, so the password is never
+  # written into the configuration or the Terraform state. Any other
+  # attachment there delivers nothing the container reads, so it halts the
+  # build, by the assertion below; core/random-password on the connection,
+  # the Component's suggestion for a generated password, is one. A
+  # connection carrying no credential delivers no DB_PASSWORD, where
+  # helm/dify-worker-beat writes the development literal apppass: the
+  # scheduler then presents Dify's own default, an empty password, which
+  # suits a backend that takes none. helm/dify-worker-beat reads those
+  # variables from an inject block the connection writes under the same
+  # names; here they are defaults the connection gives up when it writes
+  # one, receiving exactly the names it dictates, and a credential it
+  # carries then halts the build, since no inject entry reads an attachment.
+  # Whether a connection writes an inject block is not visible to an
+  # assertion of this Recipe, so the difference is said here rather than
+  # refused.
+  #
+  # The cache connection. While it writes no inject block, the connection
+  # delivers REDIS_HOST and REDIS_PORT from the host and port its target
+  # publishes, which an inject block replaces as on the backend connection.
+  # The broker URL and the cache's database are written by the artifacts
+  # below from the keys and values of the one cache connection, whatever an
+  # inject block dictates. DELIBERATE NEAR-DUPLICATE: the artifacts
+  # redis-db, celery-broker-url, redis-use-ssl and redis-ssl-cert-reqs are
+  # written alike in the Cloud Run Recipes of the Dify server, the task
+  # worker and the scheduler, since an artifact belongs to one Recipe and
+  # their helm Recipes compose the same settings; a change to one is made
+  # to each.
+  #
+  # The routes. The variables below that no shared default writes travel as
+  # artifacts the local artifact_env names, each read by the WorkerPool body
+  # as that variable's value; an inject block delivering one of those names
+  # as well halts the build, naming both. While a route renders, config
+  # carries uses, every key each connection publishes, so a connection whose
+  # target publishes a key it declares sensitive halts the build, whether or
+  # not an artifact reads it: the terraform provider refuses the module input
+  # config with E0291. No datastore Component the backend and cache sockets
+  # admit publishes one.
+  #
+  # The probes. The scheduler opens no port, and helm/dify-worker-beat
+  # declares no probe, so none is declared here.
+  locals:
+    # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+    # facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import;
+    # helm/dify-worker-beat is their source, the image and the names it
+    # delivers each setting and connection key under, and a change to one is
+    # made to each. No container port and no probe, as helm/dify-worker-beat
+    # declares neither; no own value, and no GPU.
+    default_image: 'langgenius/dify-api:{{ .infra.engine_version }}'
+    socket_env: '{"backend": {"DB_HOST": "host", "DB_PORT": "port", "DB_USERNAME": "user", "DB_DATABASE": "database"}, "cache": {"REDIS_HOST": "host", "REDIS_PORT": "port"}}'
+    socket_secret_env: '{"backend": {"DB_PASSWORD": "credential"}}'
+    # The variables no shared default writes, each the text of an artifact
+    # below: the scheduler's mode and log level, the migration flag, the
+    # backend's type, the broker and the cache's settings, and, while each
+    # infra switch is false, the setting keeping the vendor unreached.
+    artifact_env: '{"MODE": "mode", "LOG_LEVEL": "log-level", "MIGRATION_ENABLED": "migration-enabled", "DB_TYPE": "db-type", "CELERY_BACKEND": "celery-backend", "REDIS_DB": "redis-db", "CELERY_BROKER_URL": "celery-broker-url", "REDIS_USE_SSL": "redis-use-ssl", "REDIS_SSL_CERT_REQS": "redis-ssl-cert-reqs"{{ if not (optional .infra "telemetry_enabled" false) }}, "DISABLE_TELEMETRY": "telemetry-off"{{ end }}{{ if not (optional .infra "marketplace_enabled" false) }}, "MARKETPLACE_ENABLED": "marketplace-off"{{ end }}}'
+
+  # An attachment is found by its Feature's type, with any version it was
+  # authored with set aside.
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    connection_credentials_reach_the_container: >-
+      {{- range $alias, $connection := (optional .uses "backend" dict) -}}
+      {{- with optional $connection.features "credential" dict -}}
+      {{- $type := first (splitList ":" (toString (optional . "type" ""))) -}}
+      {{- if ne $type "core/referenced-secret" -}}
+      {{- fail (printf "the backend connection %s of %q carries a %s attachment as its credential, and this realization delivers a connection's credential only from a core/referenced-secret, read by Cloud Run from the Secret Manager secret version it names; any other attachment there reaches no container, so the scheduler would present no password. Attach core/referenced-secret naming the secret version that holds the password, or remove the credential" $alias $.metadata.instance_id $type) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The WorkerPool body: the worker pool, the secrets holding its files and
+    # the variables Cloud Run reads from Secret Manager.
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/WorkerPool
+    # The value of MODE: the shared API image runs the scheduler in its beat
+    # mode, as helm/dify-worker-beat sets it.
+    mode: beat
+    # The value of LOG_LEVEL: infra.log_level.
+    log-level: '{{ .infra.log_level }}'
+    # The value of MIGRATION_ENABLED: false, since the server alone applies
+    # the schema upgrade, and the flag is read ahead of the mode.
+    migration-enabled: 'false'
+    # The value of DB_TYPE: the backend socket is wired to PostgreSQL.
+    db-type: postgresql
+    # The value of CELERY_BACKEND: the task results go to the cache.
+    celery-backend: redis
+    # The value of REDIS_DB: the cache connection's values.db_index.
+    redis-db: '{{ range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" }}{{ $edge.values.db_index }}{{ end }}{{ end }}'
+    # The value of CELERY_BROKER_URL: redis://, or rediss:// over TLS, then
+    # the host and the port the cache publishes, written as references into
+    # uses, which the body resolves, and the connection's
+    # values.broker_db_index.
+    celery-broker-url: |-
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" -}}
+      {{- if has (toString (optional (default dict $edge.provides) "protocol" "")) (list "valkey-tls" "redis-tls") }}rediss{{ else }}redis{{ end }}://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}/{{ $edge.values.broker_db_index }}
+      {{- end }}{{ end -}}
+    # The value of REDIS_USE_SSL: true for a cache publishing valkey-tls or
+    # redis-tls, which accepts TLS connections alone, and otherwise false,
+    # Dify's own default, written since a local cannot read the connection's
+    # protocol. Any other protocol ending in -tls names a cache served over
+    # TLS that the scheduler is not taught to reach, and halts rather than
+    # connecting in plaintext, as helm/dify-worker-beat halts.
+    redis-use-ssl: |-
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" -}}
+      {{- $proto := toString (optional (default dict $edge.provides) "protocol" "") -}}
+      {{- if has $proto (list "valkey-tls" "redis-tls") }}true{{ else if hasSuffix "-tls" $proto -}}
+      {{- fail (printf "the cache connection %s of %q reaches %q, which publishes protocol %s, a cache served over TLS that the Dify scheduler does not reach: it speaks the Redis protocol, over TLS to a cache publishing valkey-tls or redis-tls; wire a Redis-protocol cache to the cache socket" $alias $.context.instance_id $edge.target $proto) -}}
+      {{- else }}false{{ end -}}
+      {{- end }}{{ end -}}
+    # The value of REDIS_SSL_CERT_REQS: over TLS, CERT_REQUIRED, so the cache
+    # client and the broker check the cache's certificate and the name dialed
+    # against the image's default trust store; otherwise CERT_NONE, Dify's own
+    # default.
+    redis-ssl-cert-reqs: '{{ range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" }}{{ if has (toString (optional (default dict $edge.provides) "protocol" "")) (list "valkey-tls" "redis-tls") }}CERT_REQUIRED{{ else }}CERT_NONE{{ end }}{{ end }}{{ end }}'
+    # The value of DISABLE_TELEMETRY, while infra.telemetry_enabled is false:
+    # the scheduler neither schedules nor enqueues at start the daily usage
+    # event the worker would post to otel.dify.ai.
+    telemetry-off: '{{ if not (optional .infra "telemetry_enabled" false) }}true{{ end }}'
+    # The value of MARKETPLACE_ENABLED, while infra.marketplace_enabled is
+    # false: the scheduler does not enqueue the plugin upgrade check, whose run
+    # on the worker fetches the plugin list from marketplace.dify.ai.
+    marketplace-off: '{{ if not (optional .infra "marketplace_enabled" false) }}false{{ end }}'
+
+  # The component publishes nothing across an edge, so nothing is emitted for
+  # one.
+  provides: {}
+
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/WorkerPoolArguments
