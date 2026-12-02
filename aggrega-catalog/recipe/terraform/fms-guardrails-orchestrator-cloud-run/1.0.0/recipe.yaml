@@ -1,0 +1,249 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: fms-guardrails-orchestrator-cloud-run
+  version: 1.0.0
+  description: >
+    The FMS Guardrails Orchestrator as one Cloud Run service running the image
+    the Release names in infra.image on infra.port as one instance sized from
+    infra.compute, on the catalog's shared Cloud Run body. Reach for it in a
+    Google Cloud project with a VPC network: the project, region, network and
+    service account are the operator's, each required under infra.overrides.
+
+    Its configuration file, from the FmsGuardrailsOrchestratorConfig bundle,
+    is mounted from a Secret Manager secret: the upstream server in
+    infra.upstream_host and infra.upstream_port, and the detector wired on the
+    detector socket, registered under values.detector_id at the host and port
+    it publishes. The orchestrator calls both over plain HTTP, so a detector
+    publishing another protocol is refused by name. Its ingress is internal,
+    so a caller in the project's VPC networks with the Cloud Run Invoker role
+    reaches it; core/public-ingress, bound to
+    terraform/public-ingress-cloud-run, publishes it at a host name through a
+    load balancer. It publishes the service's URL as endpoint, with its host,
+    port 443, protocol https and the detector's id. An infra.overrides key
+    this Recipe does not read is refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/security/fms-guardrails-orchestrator:1.1.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's Service body documents, and each is read as
+  # terraform/server-cloud-run reads it, under the same name: the project, the
+  # network and the identity the service runs as are provisioned outside this
+  # Release, and this Recipe never chooses one for the operator. private_network
+  # is the network's resource link, projects/<project>/global/networks/<name>;
+  # egress to a private address goes through it by Direct VPC egress, the way
+  # the orchestrator reaches its detector and its upstream at private addresses.
+  # service_account is the email of the account the application runs as, and it
+  # reads each secret delivered below, the one holding the configuration file
+  # among them, so the operator grants it the Secret Manager Secret Accessor
+  # role on them; no IAM binding is emitted. Any other infra.overrides key halts
+  # the build, by the assertion below, since CloudRunArguments refuses no key it
+  # does not read.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the locals native_ingress, project_id and region, each written as
+  # terraform/server-cloud-run writes it.
+  #
+  # Who reaches the server. The service's ingress is internal, fixed in the
+  # body, and Cloud Run checks every request for the Cloud Run Invoker role,
+  # which this Recipe grants to nobody: the operator grants it outside the
+  # Release to the identities that may call. A core/public-ingress attachment,
+  # bound to terraform/public-ingress-cloud-run, publishes the server at the
+  # attachment's host name through an external Application Load Balancer that
+  # FeatureRecipe renders from the locals project_id and region; the Service
+  # body opens the service's ingress to the load balancer and grants allUsers
+  # the Cloud Run Invoker role, since the load balancer forwards each request
+  # without an identity token. The orchestrator authenticates no caller, so
+  # with that attachment anyone reaching the host name can have a request
+  # forwarded to the upstream with no detector applied.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.detector_id and values.default_threshold, written into
+  #     the configuration file; infra.image (required: the catalog names no
+  #     image of the orchestrator); infra.port as the container's port and as
+  #     HTTP_PORT; infra.health_port as HEALTH_HTTP_PORT; infra.upstream_host
+  #     and infra.upstream_port, written into the configuration file;
+  #     infra.compute.cpu and infra.compute.memory as the size
+  #     CloudRunArguments#/mappings/ServiceArguments chooses; the overrides
+  #     above; the detector connection, as below; env and file entries of an
+  #     inject block, each a variable or a file mounted from a secret volume; a
+  #     core/referenced-secret attachment on the component, one more variable
+  #     read from the Secret Manager secret version it names; and a
+  #     core/public-ingress attachment, as above.
+  #   refused — an infra.overrides key this Recipe does not read, by the
+  #     assertion below; a detector publishing a protocol other than http, or
+  #     none, by the TargetProtocol check imported below; a second detector, and
+  #     a detector publishing no host or no port, by the
+  #     FmsGuardrailsOrchestratorConfig bundle; infra.replicas, which the
+  #     Component does not declare, so aggrega pull refuses it by name, and
+  #     CloudRunArguments renders the service's instance count as 1, as
+  #     helm/fms-guardrails-orchestrator runs one replica; and, by
+  #     CloudRunArguments, a size no Cloud Run size meets, a component name
+  #     Cloud Run does not take, a variable Cloud Run reserves, PORT among them,
+  #     a variable or a file an inject block delivers where this Recipe delivers
+  #     one, a file path it cannot mount, an arg or custom-mechanism inject
+  #     entry, and a core/referenced-secret-set attachment.
+  #   not read — nothing the Component declares.
+  #
+  # The configuration file. The FmsGuardrailsOrchestratorConfig bundle, which
+  # every Recipe of this Component imports, writes it once for every target:
+  # the upstream server, and the one detector wired on the detector socket,
+  # registered under values.detector_id at the host and port it publishes, as
+  # the guardrails detector API's text-contents type over the whole text,
+  # filtered at values.default_threshold. With config_delivery set to
+  # terraform_template the bundle writes the detector's host and port as
+  # ${uses["<alias>"].host} and ${uses["<alias>"].port}, and the Service body
+  # reads the file with templatefile against uses, the keys each connection
+  # publishes, where a neighbour's address resolves. artifact_files mounts it
+  # at /etc/fms-guardrails-orchestrator/config.yaml, a Secret Manager secret
+  # volume at /etc/fms-guardrails-orchestrator, a directory the image does not
+  # use, and ORCHESTRATOR_CONFIG names that path, as
+  # helm/fms-guardrails-orchestrator mounts and names it. While the route
+  # renders, the body's config also carries uses, so a target publishing a key
+  # it declares sensitive halts the build (E0291), as the terraform provider
+  # refuses to write such a value into a module input; no Component the
+  # detector socket admits publishes one.
+  #
+  # The detector's protocol. The configuration names the detector by host and
+  # port with no TLS, so the orchestrator calls it over plain HTTP, as it does
+  # the upstream. A detector on Cloud Run publishes https on 443, and the
+  # orchestrator's plain request there would fail when it runs; the
+  # TargetProtocol check, which helm and compose do not carry because a
+  # detector on those targets publishes http, refuses a detector publishing
+  # anything but http, naming it. The detector this Component is written for,
+  # core/security/trustyai-huggingface-detector, publishes http on Kubernetes
+  # and Docker Compose. The upstream is the operator's pointer, a host and a
+  # port the orchestrator reaches over plain HTTP, which no check can see.
+  #
+  # The ports. helm/fms-guardrails-orchestrator hands the orchestrator its API
+  # port and its health port as HTTP_PORT and HEALTH_HTTP_PORT, which the
+  # orchestrator reads, and none of which an own value or a connection carries,
+  # so both travel through artifact_env from artifacts this Recipe renders.
+  # Cloud Run sends requests to infra.port, the container's port, and sets PORT
+  # to it, which the orchestrator does not read. The health port is a second
+  # listener inside the container, which Cloud Run neither publishes nor
+  # probes.
+  #
+  # The probes. helm/fms-guardrails-orchestrator asks the health route, on the
+  # health port, for readiness and liveness. Cloud Run probes the container's
+  # one port, where the orchestrator serves no health route, so no probe_path
+  # is declared: the service keeps Cloud Run's default startup probe, a TCP
+  # connection to infra.port allowed 240 seconds, and no liveness probe
+  # (Google's "Configure container health checks" page).
+  locals:
+    # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+    # facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import;
+    # helm/fms-guardrails-orchestrator is their source, the names it delivers
+    # each setting under and the path it mounts the configuration file at, and
+    # a change to one is made to each. The image is the Release's and the port
+    # infra.port; no value or connection key is delivered as it is, no
+    # connection carries a credential, and no GPU.
+    #
+    # Where the configuration file is mounted and where ORCHESTRATOR_CONFIG
+    # points, read by artifact_files and by the artifact config-path below.
+    config_path: /etc/fms-guardrails-orchestrator/config.yaml
+    # The variables no shared default writes, each the text of an artifact
+    # below: HTTP_PORT, infra.port; HEALTH_HTTP_PORT, infra.health_port; and
+    # ORCHESTRATOR_CONFIG, config_path. A variable an inject block delivers as
+    # well halts the build, naming both.
+    artifact_env: '{"HTTP_PORT": "http-port", "HEALTH_HTTP_PORT": "health-port", "ORCHESTRATOR_CONFIG": "config-path"}'
+    # The configuration file, the bundle's entry imported under config below.
+    artifact_files: '{"{{ .locals.config_path }}": "config/config.yaml"}'
+    # How the FmsGuardrailsOrchestratorConfig bundle delivers the configuration
+    # file: the file alone, read with templatefile by the Service body.
+    config_delivery: terraform_template
+    # What the TargetProtocol check reads: the detector socket's connections
+    # must reach a target publishing http.
+    check_socket: detector
+    check_protocol: http
+    check_reason: "the orchestrator's configuration names the detector by host and port with no TLS, so the orchestrator calls it over plain HTTP"
+    check_example: core/security/trustyai-huggingface-detector
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's ingress and its invoker binding, written by CloudRunModule's
+    # Service body. terraform/public-ingress-cloud-run reads it and halts when
+    # it is empty, and when it is not exactly this value; the value is the
+    # contract between the two, and a change to one is made to the other.
+    native_ingress: Cloud Run ingress and invoker
+    # The project and the region the service runs in, infra.overrides.project_id
+    # and infra.overrides.region as the Release writes them, each empty while
+    # the Release writes none or writes other than a string; CloudRunArguments
+    # requires both, and halts on either missing. A FeatureRecipe attached to
+    # the server reads them to place what it renders beside the service, and
+    # halts when either is empty. Each is named after the infra.overrides key it
+    # reads.
+    project_id: '{{ $v := optional (optional .infra "overrides" dict) "project_id" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    region: '{{ $v := optional (optional .infra "overrides" dict) "region" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the service, the secrets holding its files, the
+    # variables Cloud Run reads from Secret Manager and, with
+    # core/public-ingress, the public invoker binding.
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/Service
+    # The orchestrator's configuration file, from the bundle every Recipe of
+    # this Component imports, so the configuration has one text on every
+    # target; artifact_files mounts it.
+    config:
+      $import: FmsGuardrailsOrchestratorConfig:1.0.0#/artifacts/Config
+    # The check that every connection on the detector socket reaches a target
+    # publishing http. It writes no file.
+    target-protocol:
+      $import: TargetProtocol:1.0.0#/artifacts/Check
+    # The value of HTTP_PORT: infra.port, which the orchestrator serves its API
+    # on and Cloud Run sends requests to.
+    http-port: '{{ .infra.port }}'
+    # The value of HEALTH_HTTP_PORT: infra.health_port, which the orchestrator
+    # serves its health route on.
+    health-port: '{{ .infra.health_port }}'
+    # The value of ORCHESTRATOR_CONFIG: the path the configuration file is
+    # mounted at.
+    config-path: '{{ .locals.config_path }}'
+
+  # The service's run.app URL, read off the body's uri output, and its parts:
+  # the host is the URL's third /-separated field, the separator read from the
+  # URL itself so the expression holds no quoted text, and Cloud Run serves the
+  # URL over HTTPS on 443 whatever port the container listens on. A caller
+  # inside the project's VPC networks reaches it there. detector_id is the id
+  # the wired detector is registered under, which a caller names.
+  provides:
+    host: "${split(substr(module.{{ .context.instance_id }}.service.uri, 6, 1), module.{{ .context.instance_id }}.service.uri)[2]}"
+    port: "443"
+    endpoint: "${module.{{ .context.instance_id }}.service.uri}"
+    detector_id: "{{ .values.detector_id }}"
+    protocol: "https"
+
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/ServiceArguments
