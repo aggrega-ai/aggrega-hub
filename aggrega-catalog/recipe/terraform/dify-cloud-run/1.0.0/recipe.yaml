@@ -1,0 +1,549 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: dify-cloud-run
+  version: 1.0.0
+  # metadata.license is deliberately absent. The Dify platform this Recipe
+  # realizes is published under a modified Apache License 2.0 carrying
+  # additional conditions, and no single SPDX identifier names those terms;
+  # the licensing class sits on the Component's upstream-licensing label. The
+  # SPDX header at the top of this file states the terms of the file itself.
+  description: >
+    The Dify API and console server as one Cloud Run service running
+    langgenius/dify-api at infra.engine_version in its api mode on
+    infra.port, one instance sized from infra.compute, on the catalog's
+    shared Cloud Run body; it applies Dify's schema migrations at start.
+    Reach for it in a Google Cloud project with a VPC network: the project,
+    region, network and service account are the operator's, each required
+    under infra.overrides.
+
+    The backend's and the cache's keys reach it as the variables Dify reads;
+    the broker, vector-store, sandbox, plugin-runtime and proxy URLs are
+    composed from the keys their connections publish. Its secrets are each a
+    core/referenced-secret, read by Cloud Run from the Secret Manager secret
+    version it names; inner_api_key and the plugin_daemon connection's key
+    are required, since this Recipe writes no development literal. By
+    default nothing reaches Dify's vendor. values.app_definition is refused
+    by name: Dify imports no application at start.
+
+    Its ingress is internal, and Cloud Run checks every request for the Cloud
+    Run Invoker role. Browsers, the front end's server side and the plugin
+    runtime call it with no identity token, so they reach it only through
+    core/public-ingress, bound to terraform/public-ingress-cloud-run, which
+    lets every caller in. An infra.overrides key this Recipe does not read
+    is refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-agent/dify:1.1.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's Service body documents, and each is read as
+  # terraform/server-cloud-run reads it, under the same name: the project,
+  # the network and the identity the service runs as are provisioned outside
+  # this Release, and this Recipe never chooses one for the operator.
+  # private_network is the network's resource link,
+  # projects/<project>/global/networks/<name>; egress to a private address
+  # goes through it by Direct VPC egress, so a Cloud SQL, Memorystore or
+  # other private address in that network is reached there. service_account
+  # is the email of the account the server runs as, and it reads each secret
+  # delivered below, so the operator grants it the Secret Manager Secret
+  # Accessor role on them; no IAM binding is emitted. Any other
+  # infra.overrides key halts the build, by the assertion below, since
+  # CloudRunArguments refuses no key it does not read.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the locals native_ingress, project_id and region, each written as
+  # terraform/server-cloud-run writes it.
+  #
+  # Who reaches the server. The service's ingress is internal, fixed in the
+  # body, and Cloud Run checks every request for the Cloud Run Invoker role,
+  # which this Recipe grants to nobody. No caller Dify has presents an
+  # identity token, each read at Dify 1.17.0 and its plugin runtime at
+  # 0.6.10: a browser calls the console and application APIs directly; the
+  # front end's server-side rendering sends the browser's cookie and CSRF
+  # token and no Authorization header (web/service/server.ts); the plugin
+  # runtime calls the internal API with X-Inner-Api-Key alone
+  # (internal/core/dify_invocation/calldify/http_request.go). So each is
+  # refused until a core/public-ingress attachment, bound to
+  # terraform/public-ingress-cloud-run, publishes the server at the
+  # attachment's host name through an external Application Load Balancer that
+  # FeatureRecipe renders from the locals project_id and region; the Service
+  # body then opens the service's ingress to the load balancer and grants
+  # allUsers the Cloud Run Invoker role, since the load balancer forwards each
+  # request without an identity token, and every caller passes the check.
+  # A working installation therefore attaches core/public-ingress to the
+  # server, as to the front end: no caller Dify has presents an identity
+  # token, so without it the invoker check refuses every one of them.
+  # Cloud Run counts a call from another Cloud Run service at the run.app
+  # address as internal only where it travels through the VPC network (Cloud
+  # Run's private networking documentation), which the operator arranges
+  # with Private Google Access and DNS resolving run.app to
+  # private.googleapis.com.
+  #
+  # Whom it reaches. It calls the sandbox with the execution key in X-Api-Key
+  # alone (api/core/helper/code_executor/code_executor.py) and the plugin
+  # runtime with its key in X-Api-Key alone (api/core/plugin/impl/base.py),
+  # so a sandbox or a plugin runtime running on Cloud Run refuses those calls
+  # unless it carries core/public-ingress, as the server does; one reached at
+  # a private address in the network, through Direct VPC egress, takes them.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.vector_index_prefix, values.top_k_max,
+  #     values.max_parallel_limit, values.max_iterations, values.max_tools and
+  #     values.indexing_max_segmentation_tokens, delivered as the locals below
+  #     say; infra.engine_version as the tag of langgenius/dify-api, the image
+  #     the task worker and the scheduler run too, since the Component
+  #     declares no infra.image; infra.port as the container's port, which
+  #     Cloud Run hands the container as PORT, and as DIFY_PORT, the port the
+  #     server binds; infra.log_level, infra.telemetry_enabled,
+  #     infra.marketplace_enabled, infra.external_base_url and
+  #     infra.console_url, as the artifacts below say; infra.compute.cpu and
+  #     infra.compute.memory as the size
+  #     CloudRunArguments#/mappings/ServiceArguments chooses; the overrides
+  #     above; the secret_key and inner_api_key slots and the connections, as
+  #     below; env and file entries of an inject block, each a variable or a
+  #     file mounted from a secret volume; a core/referenced-secret attachment
+  #     on the component, one more variable read from the Secret Manager secret
+  #     version it names; and a core/public-ingress attachment, as above.
+  #   refused — an infra.overrides key this Recipe does not read,
+  #     values.app_definition, an owner_password attachment, a secret_key or
+  #     inner_api_key attachment other than a core/referenced-secret naming
+  #     the variable it fills, an unattached inner_api_key, a connection's
+  #     credential other than a core/referenced-secret, a plugin_daemon
+  #     connection carrying none, and an infra.console_url carrying a path, by
+  #     the assertions below; more than one vector_store, sandbox or
+  #     ssrf_proxy connection, a target on one of them or on the plugin_daemon
+  #     connection publishing no host or no port, or, for the vector store, no
+  #     grpc_port,
+  #     a vector store whose engine label is not vector or which publishes a
+  #     protocol other than http, and a cache publishing a protocol served over
+  #     TLS other than valkey-tls or redis-tls, where the artifacts below
+  #     render; infra.replicas, which the Component does not declare, so
+  #     aggrega pull refuses it by name, and CloudRunArguments renders the
+  #     service's instance count as 1, as helm/dify runs one replica; and, by
+  #     CloudRunArguments, infra.published_port, a Docker Compose setting, a
+  #     size no Cloud Run size meets, a component name Cloud Run does not take,
+  #     a variable Cloud Run reserves, PORT among them, a variable another
+  #     source delivers, a file path it cannot mount, an arg or
+  #     custom-mechanism inject entry, a core/referenced-secret-set attachment,
+  #     a server_ca on the cache connection, a referenced secret at a
+  #     connection's slot no local below names, and two cache, two backend or
+  #     two plugin_daemon connections, which would deliver REDIS_HOST, DB_HOST
+  #     or PLUGIN_DAEMON_KEY twice, each plugin_daemon connection carrying its
+  #     key.
+  #   not read — infra.owner_email, which only the import of
+  #     values.app_definition reads; values.display_name, values.description,
+  #     values.models, values.tools_allowed, values.datastores and
+  #     values.agents_allowed, which describe the platform to its readers; and
+  #     the backend, sandbox and plugin_daemon connections'
+  #     values.unauthenticated, a statement the Component's own assertion
+  #     reads, which changes nothing rendered.
+  #
+  # The application import. helm/dify imports values.app_definition with a
+  # one-shot Job that signs in and posts it to Dify's console import, and
+  # compose/dify with a service that runs once. Dify's environment reference
+  # lists no setting importing an application at start (MIGRATION_ENABLED
+  # runs the schema migrations and nothing more), and the Service body runs
+  # one container, so a definition would reach nothing: it halts the build,
+  # by the assertion below, and so does an owner_password attachment, which
+  # only that import reads.
+  #
+  # The secrets. Each is read by Cloud Run from the Secret Manager secret
+  # version a core/referenced-secret names, when it starts an instance, so
+  # none is ever written into the configuration or the Terraform state; any
+  # other attachment delivers nothing the container reads, so it halts the
+  # build, by the assertions below, core/random-password among them, the
+  # Component's suggestion for a generated key. A Recipe's locals read no
+  # attachment, so no route here can write helm/dify's development literal
+  # for an unattached slot alone.
+  #   - secret_key, which the Component requires, attached with values.key
+  #     SECRET_KEY, becomes SECRET_KEY.
+  #   - inner_api_key, attached with values.key INNER_API_KEY_FOR_PLUGIN,
+  #     becomes that variable, the key the server's internal API checks the
+  #     plugin runtime's calls against (api/controllers/inner_api/wraps.py).
+  #     Dify's own default there, inner-api-key, is not the literal helm/dify
+  #     writes, dify-plugin-inner-api-key, which the catalog's other
+  #     realizations of the plugin runtime present, so an unattached slot
+  #     halts the build rather than refusing the runtime's calls when they are
+  #     made.
+  #   - The backend connection's credential becomes DB_PASSWORD. A connection
+  #     carrying none delivers no DB_PASSWORD, where helm/dify writes the
+  #     development literal apppass: the server then presents Dify's own
+  #     default, an empty password, which suits a backend that takes none.
+  #   - The sandbox connection's credential becomes CODE_EXECUTION_API_KEY.
+  #     A connection carrying none delivers no key: the server then presents
+  #     Dify's own default, dify-sandbox, the literal helm/dify writes, and the
+  #     key the sandbox's image holds.
+  #   - The plugin_daemon connection's credential becomes PLUGIN_DAEMON_KEY.
+  #     Dify's own default there, plugin-api-key, is not the literal helm/dify
+  #     writes, dify-plugin-daemon-server-key, so a plugin_daemon connection
+  #     carrying no credential halts the build. Attach the same credential on
+  #     the runtime, the server and the task worker.
+  # A connection writing an inject block gives up the defaults below, and a
+  # credential it carries then halts the build, since no inject entry reads
+  # an attachment; whether a connection writes an inject block is not visible
+  # to an assertion of this Recipe, so the difference is said here rather
+  # than refused.
+  #
+  # The connections. While it writes no inject block, the backend connection
+  # delivers DB_HOST, DB_PORT, DB_USERNAME and DB_DATABASE from the host,
+  # port, user and database its target publishes, and the cache connection
+  # REDIS_HOST and REDIS_PORT from its host and port, the names the server
+  # reads; helm/dify reads them from an inject block the connection writes
+  # under the same names, which here takes the place of the defaults. Every
+  # other connection setting is composed by an artifact below from the keys
+  # and values of the one connection on its socket, written as references
+  # into uses, which the body resolves, whatever an inject block on the
+  # connection dictates; the variables such a block names are delivered as
+  # they are, beside them:
+  #   - the cache: REDIS_DB from values.db_index and CELERY_BROKER_URL from
+  #     the host, the port and values.broker_db_index, over rediss:// for a
+  #     cache publishing valkey-tls or redis-tls, with REDIS_USE_SSL and
+  #     REDIS_SSL_CERT_REQS CERT_REQUIRED, so the client checks the cache's
+  #     certificate and the name dialed against the image's default trust
+  #     store; otherwise REDIS_USE_SSL false and REDIS_SSL_CERT_REQS
+  #     CERT_NONE, Dify's own defaults, written since a local cannot read the
+  #     connection's protocol;
+  #   - the vector store: VECTOR_STORE from values.engine, and both drivers'
+  #     addresses, WEAVIATE_ENDPOINT and QDRANT_URL as
+  #     http://<host>:<port>, WEAVIATE_GRPC_ENDPOINT as
+  #     grpc://<host>:<grpc_port> and QDRANT_GRPC_PORT as the grpc_port the
+  #     store publishes: helm/dify writes the named driver's alone, and a local
+  #     cannot read the connection's values.engine, so here the other driver's
+  #     carry the same address, which Dify reads only under the driver
+  #     VECTOR_STORE names;
+  #   - the sandbox: CODE_EXECUTION_ENDPOINT, and the plugin runtime:
+  #     PLUGIN_DAEMON_URL, each the scheme the target publishes as its
+  #     protocol, http where it publishes none, then its host and port: a
+  #     service on Cloud Run publishes https on 443, which helm/dify's
+  #     http://<host>:<port> would not reach;
+  #   - the proxy: SSRF_PROXY_HTTP_URL and SSRF_PROXY_HTTPS_URL, each
+  #     http://<host>:<port> of the forward proxy, as helm/dify composes them.
+  # helm/dify also writes PLUGIN_DIFY_INNER_API_URL, its own address, which
+  # no setting of the server reads (api/configs, read at Dify 1.17.0: the
+  # plugin runtime takes the server's address as DIFY_INNER_API_URL of its
+  # own), so it is not written.
+  # DELIBERATE NEAR-DUPLICATE: the artifacts composing the cache's, the
+  # vector store's, the sandbox's, the plugin runtime's and the proxy's
+  # settings are written alike in the Cloud Run Recipes of the Dify server,
+  # the task worker and, for the cache, the scheduler, since an artifact
+  # belongs to one Recipe and their helm Recipes compose the same settings;
+  # a change to one is made to each.
+  #
+  # The routes. The variables above that no shared default writes travel as
+  # artifacts the local artifact_env names, each read by the Service body as
+  # that variable's value; an inject block delivering one of those names as
+  # well halts the build, naming both. While a route renders, config carries
+  # uses, every key each connection publishes, so a connection whose target
+  # publishes a key it declares sensitive halts the build, whether or not an
+  # artifact reads it: the terraform provider refuses the module input config
+  # with E0291. No datastore or agent Component the server's sockets admit
+  # publishes one.
+  #
+  # The probes. The server answers GET /health, so it is the probe path: the
+  # service takes a startup and a liveness probe on it, where helm/dify
+  # declares a readiness and a liveness probe on /health. The server applies
+  # outstanding schema migrations before it binds its port, and the wait for
+  # its backend is its own start-up and Cloud Run's restart of an instance
+  # that exits.
+  locals:
+    # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+    # facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import; helm/dify is their
+    # source, the image, the probe path and the names it delivers each value,
+    # setting and connection key under, and a change to one is made to each.
+    # The port is infra.port; no GPU.
+    default_image: 'langgenius/dify-api:{{ .infra.engine_version }}'
+    value_env: '{"values.vector_index_prefix": "VECTOR_INDEX_NAME_PREFIX", "values.top_k_max": "TOP_K_MAX_VALUE", "values.max_parallel_limit": "MAX_PARALLEL_LIMIT", "values.max_iterations": "MAX_ITERATIONS_NUM", "values.max_tools": "MAX_TOOLS_NUM", "values.indexing_max_segmentation_tokens": "INDEXING_MAX_SEGMENTATION_TOKENS_LENGTH"}'
+    socket_env: '{"backend": {"DB_HOST": "host", "DB_PORT": "port", "DB_USERNAME": "user", "DB_DATABASE": "database"}, "cache": {"REDIS_HOST": "host", "REDIS_PORT": "port"}}'
+    socket_secret_env: '{"backend": {"DB_PASSWORD": "credential"}, "sandbox": {"CODE_EXECUTION_API_KEY": "credential"}, "plugin_daemon": {"PLUGIN_DAEMON_KEY": "credential"}}'
+    probe_path: /health
+    # The variables no shared default writes, each the text of an artifact
+    # below: the server's mode, log level and port, the migration flag, the
+    # backend's type, the cache's, the vector store's, the sandbox's, the
+    # plugin runtime's and the proxy's settings; while each infra switch is
+    # false, the settings keeping the vendor unreached; and, while
+    # infra.external_base_url or infra.console_url is set, the addresses
+    # composed from it, the console's from infra.console_url where both are.
+    artifact_env: '{{ $console := trimSuffix "/" (toString (optional .infra "console_url" "")) }}{"MODE": "mode", "LOG_LEVEL": "log-level", "DIFY_PORT": "listen-port", "MIGRATION_ENABLED": "migration-enabled", "DB_TYPE": "db-type", "CELERY_BACKEND": "celery-backend", "REDIS_DB": "redis-db", "CELERY_BROKER_URL": "celery-broker-url", "REDIS_USE_SSL": "redis-use-ssl", "REDIS_SSL_CERT_REQS": "redis-ssl-cert-reqs", "VECTOR_STORE": "vector-store", "WEAVIATE_ENDPOINT": "vector-http-url", "QDRANT_URL": "vector-http-url", "WEAVIATE_GRPC_ENDPOINT": "vector-grpc-url", "QDRANT_GRPC_PORT": "vector-grpc-port", "CODE_EXECUTION_ENDPOINT": "code-execution-endpoint", "PLUGIN_DAEMON_URL": "plugin-daemon-url", "SSRF_PROXY_HTTP_URL": "ssrf-proxy-url", "SSRF_PROXY_HTTPS_URL": "ssrf-proxy-url"{{ if not (optional .infra "telemetry_enabled" false) }}, "DISABLE_TELEMETRY": "telemetry-off", "CHECK_UPDATE_URL": "no-update-check", "HOSTED_FETCH_APP_TEMPLATES_MODE": "builtin-templates", "HOSTED_FETCH_PIPELINE_TEMPLATES_MODE": "builtin-templates", "CREATORS_PLATFORM_FEATURES_ENABLED": "creators-platform-off"{{ end }}{{ if not (optional .infra "marketplace_enabled" false) }}, "MARKETPLACE_ENABLED": "marketplace-off"{{ end }}{{ if optional .infra "external_base_url" "" }}, "CONSOLE_API_URL": "external-base-url"{{ if not $console }}, "CONSOLE_WEB_URL": "external-base-url"{{ end }}, "SERVICE_API_URL": "external-base-url", "APP_API_URL": "external-base-url", "APP_WEB_URL": "external-base-url", "FILES_URL": "external-base-url"{{ end }}{{ if $console }}, "CONSOLE_WEB_URL": "console-origin", "CONSOLE_CORS_ALLOW_ORIGINS": "console-origin"{{ end }}}'
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's ingress and its invoker binding, written by CloudRunModule's
+    # Service body. terraform/public-ingress-cloud-run reads it and halts
+    # when it is empty, and when it is not exactly this value; the value is
+    # the contract between the two, and a change to one is made to the
+    # other.
+    native_ingress: Cloud Run ingress and invoker
+    # The project and the region the service runs in,
+    # infra.overrides.project_id and infra.overrides.region as the Release
+    # writes them, each empty while the Release writes none or writes other
+    # than a string; CloudRunArguments requires both, and halts on either
+    # missing. A FeatureRecipe attached to the server reads them to place
+    # what it renders beside the service, and halts when either is empty.
+    # Each is named after the infra.overrides key it reads.
+    project_id: '{{ $v := optional (optional .infra "overrides" dict) "project_id" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    region: '{{ $v := optional (optional .infra "overrides" dict) "region" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+
+  # An attachment is found by its Feature's type, with any version it was
+  # authored with set aside.
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    app_definition_not_imported: >-
+      {{- if optional .values "app_definition" "" -}}
+      {{- fail (printf "the Dify server %q is given values.app_definition, and Dify imports no application at start: its helm and compose Recipes import one with a step that runs once beside the server, and this realization runs the server's one container, so the definition would reach nothing. Remove app_definition for this target, and import the application through the console" .metadata.instance_id) -}}
+      {{- end -}}
+      {{- if hasKey (default dict .features) "owner_password" -}}
+      {{- fail (printf "the owner_password slot of the Dify server %q holds an attachment, which only the import of values.app_definition reads, and this realization imports no application: remove the attachment for this target" .metadata.instance_id) -}}
+      {{- end -}}
+    own_secrets_reach_their_variables: >-
+      {{- range $slot, $var := dict "secret_key" "SECRET_KEY" "inner_api_key" "INNER_API_KEY_FOR_PLUGIN" -}}
+      {{- with optional (default dict $.features) $slot dict -}}
+      {{- $type := first (splitList ":" (toString (optional . "type" ""))) -}}
+      {{- $key := toString (optional (optional . "values" dict) "key" "") -}}
+      {{- if not (and (eq $type "core/referenced-secret") (eq $key $var)) -}}
+      {{- fail (printf "the %s slot of %q holds a %s attachment naming values.key %q, and the server reads that secret from %s alone, which this realization delivers only from a core/referenced-secret naming values.key %s, read by Cloud Run from the Secret Manager secret version it names; any other attachment would reach the server under another name or under none. Attach core/referenced-secret at %s with values.key %s" $slot $.metadata.instance_id $type $key $var $var $slot $var) -}}
+      {{- end -}}
+      {{- else -}}
+      {{- if eq $slot "inner_api_key" -}}
+      {{- fail (printf "the inner_api_key slot of %q is unattached, and the server checks the plugin runtime's calls against INNER_API_KEY_FOR_PLUGIN, which this realization delivers only from a core/referenced-secret: it writes no development literal for an unattached slot, and Dify's own default, inner-api-key, is not the key the catalog's realizations of the plugin runtime present. Attach core/referenced-secret at inner_api_key with values.key INNER_API_KEY_FOR_PLUGIN, naming the secret version the runtime presents" $.metadata.instance_id) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+    connection_credentials_reach_the_container: >-
+      {{- range $socket := list "backend" "sandbox" "plugin_daemon" -}}
+      {{- range $alias, $connection := (optional $.uses $socket dict) -}}
+      {{- with optional $connection.features "credential" dict -}}
+      {{- $type := first (splitList ":" (toString (optional . "type" ""))) -}}
+      {{- if ne $type "core/referenced-secret" -}}
+      {{- fail (printf "the %s connection %s of %q carries a %s attachment as its credential, and this realization delivers a connection's credential only from a core/referenced-secret, read by Cloud Run from the Secret Manager secret version it names; any other attachment there reaches no container. Attach core/referenced-secret naming the secret version that holds the credential, or remove it" $socket $alias $.metadata.instance_id $type) -}}
+      {{- end -}}
+      {{- else -}}
+      {{- if eq $socket "plugin_daemon" -}}
+      {{- fail (printf "the plugin_daemon connection %s of %q carries no credential, and the server presents its key to the plugin runtime as PLUGIN_DAEMON_KEY, which this realization delivers only from a core/referenced-secret on that connection: it writes no development literal for an unattached slot, and Dify's own default, plugin-api-key, is not the key the catalog's realizations of the plugin runtime hold. Attach core/referenced-secret as the connection's credential, naming the secret version that holds the runtime's key" $alias $.metadata.instance_id) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+    # The server admits the console's browser requests from infra.console_url
+    # compared as an origin, scheme, host and port, so an address carrying a
+    # path would admit no browser at all. Halt on one here, where the fix is one
+    # value in the Release; a trailing / alone is dropped when it is written.
+    # DELIBERATE NEAR-DUPLICATE of the same assertion in helm/dify and
+    # compose/dify: an assertion belongs to one Recipe, and no catalog kind
+    # holds one for several Recipes to share; a change to it is made to each.
+    console_url_is_an_origin: >-
+      {{- with optional .infra "console_url" "" -}}
+      {{- $u := urlParse . -}}
+      {{- if and $u.host $u.path (ne $u.path "/") -}}
+      {{- fail (printf "infra.console_url %q carries the path %q, but the Dify server admits the console's browser requests from an origin only, so no browser would be admitted; set it to the scheme, host and port the console is opened at, for example http://127.0.0.1:3001" . $u.path) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the service, the secrets holding its files, the
+    # variables Cloud Run reads from Secret Manager and, with
+    # core/public-ingress, the public invoker binding.
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/Service
+    # The value of MODE: the shared API image runs the server in its api mode,
+    # as helm/dify sets it.
+    mode: api
+    # The value of LOG_LEVEL: infra.log_level.
+    log-level: '{{ .infra.log_level }}'
+    # The value of DIFY_PORT: infra.port, the port the server binds, which the
+    # image's entrypoint reads.
+    listen-port: '{{ .infra.port }}'
+    # The value of MIGRATION_ENABLED: true, so the server applies outstanding
+    # schema migrations at start; the task worker and the scheduler set it
+    # false, so none of them runs the same upgrade beside it.
+    migration-enabled: 'true'
+    # The value of DB_TYPE: the backend socket is wired to PostgreSQL.
+    db-type: postgresql
+    # The value of CELERY_BACKEND: the task results go to the cache.
+    celery-backend: redis
+    # The value of REDIS_DB: the cache connection's values.db_index.
+    redis-db: '{{ range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" }}{{ $edge.values.db_index }}{{ end }}{{ end }}'
+    # The value of CELERY_BROKER_URL: redis://, or rediss:// over TLS, then
+    # the host and the port the cache publishes and the connection's
+    # values.broker_db_index.
+    celery-broker-url: |-
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" -}}
+      {{- if has (toString (optional (default dict $edge.provides) "protocol" "")) (list "valkey-tls" "redis-tls") }}rediss{{ else }}redis{{ end }}://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}/{{ $edge.values.broker_db_index }}
+      {{- end }}{{ end -}}
+    # The value of REDIS_USE_SSL: true for a cache publishing valkey-tls or
+    # redis-tls, otherwise false. Any other protocol ending in -tls names a
+    # cache served over TLS that the server is not taught to reach, and halts
+    # rather than connecting in plaintext, as helm/dify halts.
+    redis-use-ssl: |-
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" -}}
+      {{- $proto := toString (optional (default dict $edge.provides) "protocol" "") -}}
+      {{- if has $proto (list "valkey-tls" "redis-tls") }}true{{ else if hasSuffix "-tls" $proto -}}
+      {{- fail (printf "the cache connection %s of %q reaches %q, which publishes protocol %s, a cache served over TLS that the Dify server does not reach: it speaks the Redis protocol, over TLS to a cache publishing valkey-tls or redis-tls; wire a Redis-protocol cache to the cache socket" $alias $.context.instance_id $edge.target $proto) -}}
+      {{- else }}false{{ end -}}
+      {{- end }}{{ end -}}
+    # The value of REDIS_SSL_CERT_REQS: CERT_REQUIRED over TLS, otherwise
+    # CERT_NONE.
+    redis-ssl-cert-reqs: '{{ range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" }}{{ if has (toString (optional (default dict $edge.provides) "protocol" "")) (list "valkey-tls" "redis-tls") }}CERT_REQUIRED{{ else }}CERT_NONE{{ end }}{{ end }}{{ end }}'
+    # The value of VECTOR_STORE: the driver the one vector_store connection
+    # names in values.engine. More than one connection there halts the build,
+    # and so do a target whose datastore.aggrega.ai/engine label is not
+    # vector, since both drivers speak to a vector engine alone, one
+    # publishing a protocol other than http, which the server would reach in
+    # plaintext or not at all, and one publishing no host, port or
+    # grpc_port, the keys the addresses are composed from, as helm/dify halts
+    # on each.
+    vector-store: |-
+      {{- $stores := list -}}
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "vector_store" }}{{ $stores = append $stores $alias }}{{ end }}{{ end -}}
+      {{- if gt (len $stores) 1 -}}
+      {{- fail (printf "core/ai-agent/dify %q composes its vector-store settings from the one store its vector_store socket reaches, and the connections %s reach it there: keep one of them" .context.instance_id (join " and " $stores)) -}}
+      {{- end -}}
+      {{- range $alias := $stores -}}
+      {{- $edge := index $.context.uses $alias -}}
+      {{- $engine := toString (optional (default dict $edge.labels) "datastore.aggrega.ai/engine" "") -}}
+      {{- if ne $engine "vector" -}}
+      {{- fail (printf "the vector_store connection %s of %q reaches %q, whose datastore.aggrega.ai/engine label is %s, not vector: the Dify server's two drivers, Weaviate and Qdrant, speak to a vector engine alone; wire a vector store to the vector_store socket" $alias $.context.instance_id $edge.target (default "absent" $engine)) -}}
+      {{- end -}}
+      {{- $published := default dict $edge.provides -}}
+      {{- $proto := toString (optional $published "protocol" "") -}}
+      {{- if and $proto (ne $proto "http") -}}
+      {{- fail (printf "the vector_store connection %s of %q reaches %q, which publishes protocol %s, and the Dify server dials its %s driver at an http:// address, so it would reach that store in plaintext or not at all: wire a store publishing protocol http to the vector_store socket" $alias $.context.instance_id $edge.target $proto (toString $edge.values.engine)) -}}
+      {{- end -}}
+      {{- range $key := list "host" "port" "grpc_port" -}}
+      {{- if not (toString (optional $published $key "")) -}}
+      {{- fail (printf "the vector_store connection %s of %q reaches a target publishing no %s, and the server's vector-store addresses are composed from the host, port and grpc_port the store publishes: wire the socket to a store publishing all three" $alias $.context.instance_id $key) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- $edge.values.engine -}}
+      {{- end -}}
+    # The value of WEAVIATE_ENDPOINT and QDRANT_URL: http://<host>:<port> of
+    # the vector store.
+    vector-http-url: '{{ range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "vector_store" }}http://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}{{ end }}{{ end }}'
+    # The value of WEAVIATE_GRPC_ENDPOINT: grpc://<host>:<grpc_port>.
+    vector-grpc-url: '{{ range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "vector_store" }}grpc://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].grpc_port}{{ end }}{{ end }}'
+    # The value of QDRANT_GRPC_PORT: the grpc_port the store publishes.
+    vector-grpc-port: '{{ range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "vector_store" }}${uses["{{ $alias }}"].grpc_port}{{ end }}{{ end }}'
+    # The value of CODE_EXECUTION_ENDPOINT: the scheme, host and port of the
+    # one sandbox the sandbox socket reaches. More than one connection there,
+    # or a target publishing no host or no port, halts the build, naming it,
+    # since the URL would name no sandbox.
+    code-execution-endpoint: |-
+      {{- $targets := list -}}
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "sandbox" }}{{ $targets = append $targets $alias }}{{ end }}{{ end -}}
+      {{- if gt (len $targets) 1 -}}
+      {{- fail (printf "core/ai-agent/dify %q composes CODE_EXECUTION_ENDPOINT from the one sandbox its sandbox socket reaches, and the connections %s reach it there: keep one of them" .context.instance_id (join " and " $targets)) -}}
+      {{- end -}}
+      {{- range $alias := $targets -}}
+      {{- $published := default dict (optional (index $.context.uses $alias) "provides" dict) -}}
+      {{- range $key := list "host" "port" -}}
+      {{- if not (toString (optional $published $key "")) -}}
+      {{- fail (printf "the sandbox connection %s of %q reaches a target publishing no %s, and the server's CODE_EXECUTION_ENDPOINT is composed from the host and port the sandbox publishes: wire the socket to a sandbox publishing both" $alias $.context.instance_id $key) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- if toString (optional $published "protocol" "") }}${uses["{{ $alias }}"].protocol}{{ else }}http{{ end }}://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}
+      {{- end -}}
+    # The value of PLUGIN_DAEMON_URL: the scheme, host and port of the plugin
+    # runtime the plugin_daemon socket reaches. A target publishing no host or
+    # no port halts the build, naming it. A second connection there halts
+    # before this renders: each carries the runtime's key, which the
+    # assertion above requires, and CloudRunArguments refuses two keys
+    # delivered as PLUGIN_DAEMON_KEY.
+    plugin-daemon-url: |-
+      {{- $targets := list -}}
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "plugin_daemon" }}{{ $targets = append $targets $alias }}{{ end }}{{ end -}}
+      {{- range $alias := $targets -}}
+      {{- $published := default dict (optional (index $.context.uses $alias) "provides" dict) -}}
+      {{- range $key := list "host" "port" -}}
+      {{- if not (toString (optional $published $key "")) -}}
+      {{- fail (printf "the plugin_daemon connection %s of %q reaches a target publishing no %s, and the server's PLUGIN_DAEMON_URL is composed from the host and port the plugin runtime publishes: wire the socket to a runtime publishing both" $alias $.context.instance_id $key) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- if toString (optional $published "protocol" "") }}${uses["{{ $alias }}"].protocol}{{ else }}http{{ end }}://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}
+      {{- end -}}
+    # The value of SSRF_PROXY_HTTP_URL and SSRF_PROXY_HTTPS_URL:
+    # http://<host>:<port> of the one forward proxy the ssrf_proxy socket
+    # reaches, held to the same rules.
+    ssrf-proxy-url: |-
+      {{- $targets := list -}}
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "ssrf_proxy" }}{{ $targets = append $targets $alias }}{{ end }}{{ end -}}
+      {{- if gt (len $targets) 1 -}}
+      {{- fail (printf "core/ai-agent/dify %q composes SSRF_PROXY_HTTP_URL and SSRF_PROXY_HTTPS_URL from the one proxy its ssrf_proxy socket reaches, and the connections %s reach it there: keep one of them" .context.instance_id (join " and " $targets)) -}}
+      {{- end -}}
+      {{- range $alias := $targets -}}
+      {{- $published := default dict (optional (index $.context.uses $alias) "provides" dict) -}}
+      {{- range $key := list "host" "port" -}}
+      {{- if not (toString (optional $published $key "")) -}}
+      {{- fail (printf "the ssrf_proxy connection %s of %q reaches a target publishing no %s, and the server's SSRF_PROXY_HTTP_URL and SSRF_PROXY_HTTPS_URL are http://<host>:<port> of that proxy, composed from the host and port it publishes: wire the socket to a proxy publishing both" $alias $.context.instance_id $key) -}}
+      {{- end -}}
+      {{- end -}}
+      http://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}
+      {{- end -}}
+    # The values written while infra.telemetry_enabled is false, so the server
+    # reaches none of Dify's vendor hosts: DISABLE_TELEMETRY true stops the
+    # install event posted to otel.dify.ai when first-time setup runs;
+    # CHECK_UPDATE_URL empty answers the console's update check with the
+    # running version rather than asking updates.dify.ai, its artifact a
+    # comment line alone, which the body drops with the build provenance
+    # above it, leaving the variable empty; HOSTED_FETCH_APP_TEMPLATES_MODE
+    # and HOSTED_FETCH_PIPELINE_TEMPLATES_MODE builtin take the templates
+    # from the image rather than from tmpl.dify.ai; and
+    # CREATORS_PLATFORM_FEATURES_ENABLED false publishes nothing to
+    # creators.dify.ai.
+    telemetry-off: '{{ if not (optional .infra "telemetry_enabled" false) }}true{{ end }}'
+    no-update-check: |
+      {{ if not (optional .infra "telemetry_enabled" false) }}# CHECK_UPDATE_URL is empty: no update check reaches updates.dify.ai.{{ end }}
+    builtin-templates: '{{ if not (optional .infra "telemetry_enabled" false) }}builtin{{ end }}'
+    creators-platform-off: '{{ if not (optional .infra "telemetry_enabled" false) }}false{{ end }}'
+    # The value of MARKETPLACE_ENABLED, while infra.marketplace_enabled is
+    # false: no plugin is installed, upgraded or looked up from
+    # marketplace.dify.ai.
+    marketplace-off: '{{ if not (optional .infra "marketplace_enabled" false) }}false{{ end }}'
+    # The value of CONSOLE_API_URL, SERVICE_API_URL, APP_API_URL,
+    # APP_WEB_URL, FILES_URL and, while infra.console_url is unset,
+    # CONSOLE_WEB_URL, while infra.external_base_url is set: that address as
+    # the Release writes it, each ${ and %{ doubled, which templatefile reads
+    # as those characters.
+    external-base-url: '{{ with optional .infra "external_base_url" "" }}{{ . | replace "${" "$${" | replace "%{" "%%{" }}{{ end }}'
+    # The value of CONSOLE_WEB_URL and CONSOLE_CORS_ALLOW_ORIGINS, while
+    # infra.console_url is set: that address without a trailing /, the origin
+    # the server admits the console's browser requests from.
+    console-origin: '{{ with trimSuffix "/" (toString (optional .infra "console_url" "")) }}{{ . | replace "${" "$${" | replace "%{" "%%{" }}{{ end }}'
+
+  # The service's run.app URL, read off the body's uri output, and its parts:
+  # the host is the URL's third /-separated field, the separator read from
+  # the URL itself so the expression holds no quoted text, and Cloud Run
+  # serves the URL over HTTPS on 443 whatever port the container listens on.
+  provides:
+    host: "${split(substr(module.{{ .context.instance_id }}.service.uri, 6, 1), module.{{ .context.instance_id }}.service.uri)[2]}"
+    port: "443"
+    protocol: "https"
+
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/ServiceArguments
