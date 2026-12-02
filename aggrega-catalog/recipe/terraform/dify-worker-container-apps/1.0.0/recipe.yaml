@@ -1,0 +1,456 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: dify-worker-container-apps
+  version: 1.0.0
+  # metadata.license is deliberately absent. The Dify platform this Recipe
+  # realizes is published under a modified Apache License 2.0 carrying
+  # additional conditions, and no single SPDX identifier names those terms;
+  # the licensing class sits on the Component's upstream-licensing label. The
+  # SPDX header at the top of this file states the terms of the file itself.
+  description: >
+    The Dify task worker, which indexes datasets and runs the workflows and
+    tasks the server queues, as one Azure Container Apps app running
+    langgenius/dify-api at infra.engine_version in its worker mode, one
+    replica at the Consumption size meeting infra.compute, on the catalog's
+    shared Container Apps body. Reach for it in an Azure subscription with a
+    Container Apps environment: the environment and the resource group are the
+    operator's, each required under infra.overrides.
+
+    The backend's and the cache's keys reach it as the variables Dify reads;
+    the broker, vector-store, sandbox, plugin-runtime and proxy URLs are
+    composed from the keys their connections publish. The application secret,
+    the backend password, the sandbox key and the plugin runtime's key are
+    each a core/referenced-secret, read by Container Apps from the Key Vault
+    secret it names with the identity infra.overrides.identity_ids names
+    first; the plugin_daemon connection must carry its key, since this Recipe
+    writes no development literal.
+
+    The worker opens no port, so it has no ingress and nothing reaches it. An
+    infra.overrides key this Recipe does not read is refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-agent/dify-worker:1.1.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   resource_group_name          - string (config.resource_group_name), required
+  #   container_app_environment_id - string (config.container_app_environment_id), required
+  #   identity_ids                 - []string (config.identity_ids), required beside a referenced secret
+  #   registry_server              - string (config.registry_server)
+  #   registry_identity            - string (config.registry_identity)
+  #   registry_username            - string (config.registry_username)
+  #   registry_password_secret_id  - string (config.registry_password_secret_id)
+  #   registry_password_identity   - string (config.registry_password_identity)
+  #   workload_profile_name        - string (the app's workload_profile_name), written only while set
+  #   registry_password            - refused: the password is read from Key Vault
+  #
+  # Each key but workload_profile_name is passed to the key of the body's
+  # config named in brackets, which ContainerAppModule's App body documents;
+  # the App body reads workload_profile_name from infra.overrides itself. Each
+  # is read as terraform/worker-container-apps reads the keys it shares with
+  # it, under the same name: the environment, the resource group and the
+  # identities the app runs with are provisioned outside this Release, and this
+  # Recipe never chooses one for the operator. container_app_environment_id is
+  # the environment's resource ID,
+  # /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/managedEnvironments/<name>;
+  # the environment decides the network the app's egress leaves through, and so
+  # whether a backend, a cache, a sandbox or a plugin runtime at a private
+  # address is reached, and where the app's logs go. identity_ids are the
+  # resource IDs of user-assigned managed identities that already exist, and
+  # Container Apps reads each secret delivered below with the one named first,
+  # so the operator allows that identity to read them; no role assignment is
+  # emitted. A private image is pulled from registry_server with
+  # registry_identity, or with registry_username and the password Container
+  # Apps reads from the Key Vault secret registry_password_secret_id names,
+  # with the identity registry_password_identity names. workload_profile_name
+  # names the workload profile of the environment the app is placed on: Azure
+  # reports Consumption for an app placed on a workload-profiles environment's
+  # default profile, so on such an environment the operator sets Consumption
+  # for a re-apply to plan no change, and on a Consumption-only environment
+  # leaves it unset. Any other infra.overrides key halts the build, by the
+  # assertion below, since ContainerAppArguments refuses no key it does not
+  # read.
+  #
+  # Who it reaches. The app opens no port, so it has no ingress and nothing
+  # reaches the worker. It calls the sandbox with the execution key in
+  # X-Api-Key alone (api/core/helper/code_executor/code_executor.py) and the
+  # plugin runtime with its key in X-Api-Key alone
+  # (api/core/plugin/impl/base.py), both read at Dify 1.17.0, each at the
+  # address the callee's app publishes inside the environment; Container Apps
+  # checks no identity there, so the key each sends is the only check.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.vector_index_prefix and
+  #     values.indexing_max_segmentation_tokens, delivered as the locals below
+  #     say; infra.engine_version as the tag of langgenius/dify-api, the image
+  #     the server and the scheduler run too, since the Component declares no
+  #     infra.image; infra.log_level, infra.concurrency,
+  #     infra.telemetry_enabled and infra.marketplace_enabled, as the artifacts
+  #     below say; infra.compute.cpu and infra.compute.memory as the
+  #     Consumption size ContainerAppArguments#/mappings/AppArguments chooses;
+  #     the overrides above; the secret_key and inner_api_key slots and the
+  #     connections, as below; env and file entries of an inject block, each a
+  #     variable or a file mounted from a secret of the app; and a
+  #     core/referenced-secret attachment on the component, one more variable
+  #     read from the Key Vault secret it names.
+  #   refused — an infra.overrides key this Recipe does not read, a secret_key
+  #     or inner_api_key attachment other than a core/referenced-secret naming
+  #     the variable it fills, a connection's credential other than a
+  #     core/referenced-secret, and a plugin_daemon connection carrying none,
+  #     by the assertions below; more than one vector_store, sandbox or
+  #     ssrf_proxy connection, a target on one of them or on the plugin_daemon
+  #     connection publishing no host or no port, or, for the vector store, no
+  #     grpc_port, a vector store whose engine label is not vector or which
+  #     publishes a protocol other than http, and a cache publishing a protocol
+  #     served over TLS other than valkey-tls or redis-tls, where the artifacts
+  #     below render; infra.replicas, which the Component does not declare, so
+  #     aggrega pull refuses it by name, and ContainerAppArguments renders the
+  #     app's replica count as 1, as helm/dify-worker runs one replica; and, by
+  #     ContainerAppArguments, a size no Consumption size meets, a component
+  #     name Container Apps does not take for an app, a variable Container Apps
+  #     sets itself, a variable another source delivers, a file path that is
+  #     not absolute or lies beneath another file's, an arg or custom-mechanism
+  #     inject entry, registry_password, an override not of the form above, a
+  #     referenced secret naming no Key Vault secret's resource ID, a
+  #     core/public-ingress attachment, since an app with no port takes no
+  #     requests, a core/referenced-secret-set attachment, since Key Vault
+  #     holds one value in each secret, a server_ca on the cache connection, a
+  #     referenced secret at a connection's slot no local below names, and two
+  #     cache, two backend or two plugin_daemon connections, which would
+  #     deliver REDIS_HOST, DB_HOST or PLUGIN_DAEMON_KEY twice, each
+  #     plugin_daemon connection carrying its key.
+  #   not read — the backend, sandbox and plugin_daemon connections'
+  #     values.unauthenticated, a statement the Component's own assertion
+  #     reads, which changes nothing rendered.
+  #
+  # The secrets. Each is read by Container Apps from the Key Vault secret a
+  # core/referenced-secret names, with the identity
+  # infra.overrides.identity_ids names first, which the entry then requires, so
+  # none is ever written into the configuration or the Terraform state, and the
+  # App body reads the vault's address when Terraform plans, looking the vault
+  # up by its name and resource group in the subscription Terraform runs
+  # against, so a vault in another subscription fails the plan, naming the
+  # vault; any other attachment delivers nothing the container reads, so it
+  # halts the build, by the assertions below, core/random-password among them,
+  # the Component's suggestion for a generated key.
+  #   - secret_key, which the Component requires, attached with values.key
+  #     SECRET_KEY, becomes SECRET_KEY, the key the worker decrypts the stored
+  #     model-provider credentials under, the server's own.
+  #   - inner_api_key, attached with values.key INNER_API_KEY_FOR_PLUGIN,
+  #     becomes that variable, as helm/dify-worker delivers it. Dify reads it
+  #     in its internal API alone (api/controllers/inner_api/wraps.py), which
+  #     the server serves and the worker does not, so unattached it is left
+  #     unset, where helm/dify-worker writes a development literal.
+  #   - The backend connection's credential becomes DB_PASSWORD. A connection
+  #     carrying none delivers no DB_PASSWORD, where helm/dify-worker writes
+  #     the development literal apppass: the worker then presents Dify's own
+  #     default, an empty password, which suits a backend that takes none.
+  #   - The sandbox connection's credential becomes CODE_EXECUTION_API_KEY.
+  #     A connection carrying none delivers no key: the worker then presents
+  #     Dify's own default, dify-sandbox, the literal helm/dify-worker writes,
+  #     and the key the sandbox's image holds.
+  #   - The plugin_daemon connection's credential becomes PLUGIN_DAEMON_KEY,
+  #     the key the worker presents to the plugin runtime. Dify's own default
+  #     there, plugin-api-key, is not the literal helm/dify-worker writes,
+  #     dify-plugin-daemon-server-key, which the catalog's other realizations
+  #     of the server and the plugin runtime write, and a Recipe's locals read
+  #     no attachment, so no route here can write that literal for an
+  #     unattached slot alone: a plugin_daemon connection carrying no
+  #     credential halts the build, by the assertion below, rather than
+  #     presenting a key the runtime refuses when the call is made. Attach the
+  #     same credential on the runtime, the server and the worker.
+  # A connection writing an inject block gives up the defaults below, and a
+  # credential it carries then halts the build, since no inject entry reads
+  # an attachment; whether a connection writes an inject block is not visible
+  # to an assertion of this Recipe, so the difference is said here rather
+  # than refused.
+  #
+  # The connections. While it writes no inject block, the backend connection
+  # delivers DB_HOST, DB_PORT, DB_USERNAME and DB_DATABASE from the host,
+  # port, user and database its target publishes, and the cache connection
+  # REDIS_HOST and REDIS_PORT from its host and port, the names the worker
+  # reads; helm/dify-worker reads them from an inject block the connection
+  # writes under the same names, which here takes the place of the defaults.
+  # Every other connection setting is composed by an artifact below from the
+  # keys and values of the one connection on its socket, written as
+  # references into uses, which the body resolves, whatever an inject block
+  # on the connection dictates; the variables such a block names are
+  # delivered as they are, beside them:
+  #   - the cache: REDIS_DB from values.db_index and CELERY_BROKER_URL from
+  #     the host, the port and values.broker_db_index, over rediss:// for a
+  #     cache publishing valkey-tls or redis-tls, with REDIS_USE_SSL and
+  #     REDIS_SSL_CERT_REQS CERT_REQUIRED, so the client checks the cache's
+  #     certificate and the name dialed against the image's default trust
+  #     store; otherwise REDIS_USE_SSL false and REDIS_SSL_CERT_REQS
+  #     CERT_NONE, Dify's own defaults, written since a local cannot read the
+  #     connection's protocol;
+  #   - the vector store: VECTOR_STORE from values.engine, and both drivers'
+  #     addresses, WEAVIATE_ENDPOINT and QDRANT_URL as http://<host>:<port>,
+  #     WEAVIATE_GRPC_ENDPOINT as grpc://<host>:<grpc_port> and
+  #     QDRANT_GRPC_PORT as the grpc_port the store publishes: helm/dify-worker
+  #     writes the named driver's alone, and a local cannot read the
+  #     connection's values.engine, so here the other driver's carry the same
+  #     address, which Dify reads only under the driver VECTOR_STORE names;
+  #   - the sandbox: CODE_EXECUTION_ENDPOINT, and the plugin runtime:
+  #     PLUGIN_DAEMON_URL, each the scheme the target publishes as its
+  #     protocol, http where it publishes none, then its host and port: a
+  #     service on Container Apps publishes https on 443, which
+  #     helm/dify-worker's http://<host>:<port> would not reach;
+  #   - the proxy: SSRF_PROXY_HTTP_URL and SSRF_PROXY_HTTPS_URL, each
+  #     http://<host>:<port> of the forward proxy, as helm/dify-worker composes
+  #     them.
+  # DELIBERATE NEAR-DUPLICATE: the artifacts composing the cache's, the vector
+  # store's, the sandbox's, the plugin runtime's and the proxy's settings are
+  # written alike in the Container Apps Recipes of the Dify server, the task
+  # worker and, for the cache, the scheduler, since an artifact belongs to one
+  # Recipe and their helm Recipes compose the same settings; a change to one is
+  # made to each.
+  #
+  # The routes. The variables above that no shared default writes travel as
+  # artifacts the local artifact_env names, each read by the App body as that
+  # variable's value; an inject block delivering one of those names as well
+  # halts the build, naming both. While a route renders, config carries uses,
+  # every key each connection publishes, so a connection whose target publishes
+  # a key it declares sensitive halts the build, whether or not an artifact
+  # reads it: the terraform provider refuses the module input config with
+  # E0291. No datastore or agent Component the worker's sockets admit publishes
+  # one.
+  #
+  # The probes. The worker opens no port, and helm/dify-worker declares no
+  # probe, so none is declared here.
+  locals:
+    # The locals ContainerAppArguments reads. DELIBERATE NEAR-DUPLICATE: the
+    # same facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import; helm/dify-worker is
+    # their source, the image and the names it delivers each value, setting and
+    # connection key under, and a change to one is made to each. No container
+    # port and no probe, as helm/dify-worker declares neither; no GPU, which
+    # ContainerAppArguments refuses on Container Apps.
+    default_image: 'langgenius/dify-api:{{ .infra.engine_version }}'
+    value_env: '{"values.vector_index_prefix": "VECTOR_INDEX_NAME_PREFIX", "values.indexing_max_segmentation_tokens": "INDEXING_MAX_SEGMENTATION_TOKENS_LENGTH"}'
+    socket_env: '{"backend": {"DB_HOST": "host", "DB_PORT": "port", "DB_USERNAME": "user", "DB_DATABASE": "database"}, "cache": {"REDIS_HOST": "host", "REDIS_PORT": "port"}}'
+    socket_secret_env: '{"backend": {"DB_PASSWORD": "credential"}, "sandbox": {"CODE_EXECUTION_API_KEY": "credential"}, "plugin_daemon": {"PLUGIN_DAEMON_KEY": "credential"}}'
+    # The variables no shared default writes, each the text of an artifact
+    # below: the worker's mode, log level and task slots, the migration flag,
+    # the backend's type, the cache's, the vector store's, the sandbox's, the
+    # plugin runtime's and the proxy's settings, and, while each infra switch
+    # is false, the setting keeping the vendor unreached.
+    artifact_env: '{"MODE": "mode", "LOG_LEVEL": "log-level", "MIGRATION_ENABLED": "migration-enabled", "CELERY_WORKER_AMOUNT": "worker-amount", "DB_TYPE": "db-type", "CELERY_BACKEND": "celery-backend", "REDIS_DB": "redis-db", "CELERY_BROKER_URL": "celery-broker-url", "REDIS_USE_SSL": "redis-use-ssl", "REDIS_SSL_CERT_REQS": "redis-ssl-cert-reqs", "VECTOR_STORE": "vector-store", "WEAVIATE_ENDPOINT": "vector-http-url", "QDRANT_URL": "vector-http-url", "WEAVIATE_GRPC_ENDPOINT": "vector-grpc-url", "QDRANT_GRPC_PORT": "vector-grpc-port", "CODE_EXECUTION_ENDPOINT": "code-execution-endpoint", "PLUGIN_DAEMON_URL": "plugin-daemon-url", "SSRF_PROXY_HTTP_URL": "ssrf-proxy-url", "SSRF_PROXY_HTTPS_URL": "ssrf-proxy-url"{{ if not (optional .infra "telemetry_enabled" false) }}, "DISABLE_TELEMETRY": "telemetry-off"{{ end }}{{ if not (optional .infra "marketplace_enabled" false) }}, "MARKETPLACE_ENABLED": "marketplace-off"{{ end }}}'
+
+  assertions:
+    # registry_password passes this assertion, so that ContainerAppArguments
+    # refuses it, saying how the password is given by reference instead.
+    overrides_known: >-
+      {{- $known := list "resource_group_name" "container_app_environment_id" "identity_ids" "registry_server" "registry_identity" "registry_username" "registry_password_secret_id" "registry_password_identity" "workload_profile_name" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (or (has $k $known) (eq $k "registry_password")) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads resource_group_name, container_app_environment_id, identity_ids, registry_server, registry_identity, registry_username, registry_password_secret_id, registry_password_identity and workload_profile_name from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    own_secrets_reach_their_variables: >-
+      {{- range $slot, $var := dict "secret_key" "SECRET_KEY" "inner_api_key" "INNER_API_KEY_FOR_PLUGIN" -}}
+      {{- with optional (default dict $.features) $slot dict -}}
+      {{- $type := first (splitList ":" (toString (optional . "type" ""))) -}}
+      {{- $key := toString (optional (optional . "values" dict) "key" "") -}}
+      {{- if not (and (eq $type "core/referenced-secret") (eq $key $var)) -}}
+      {{- fail (printf "the %s slot of %q holds a %s attachment naming values.key %q, and the worker reads that secret from %s alone, which this realization delivers only from a core/referenced-secret naming values.key %s, read by Container Apps from the Key Vault secret it names; any other attachment would reach the worker under another name or under none. Attach core/referenced-secret at %s with values.key %s" $slot $.metadata.instance_id $type $key $var $var $slot $var) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+    connection_credentials_reach_the_container: >-
+      {{- range $socket := list "backend" "sandbox" "plugin_daemon" -}}
+      {{- range $alias, $connection := (optional $.uses $socket dict) -}}
+      {{- with optional $connection.features "credential" dict -}}
+      {{- $type := first (splitList ":" (toString (optional . "type" ""))) -}}
+      {{- if ne $type "core/referenced-secret" -}}
+      {{- fail (printf "the %s connection %s of %q carries a %s attachment as its credential, and this realization delivers a connection's credential only from a core/referenced-secret, read by Container Apps from the Key Vault secret it names; any other attachment there reaches no container. Attach core/referenced-secret naming the secret that holds the credential, or remove it" $socket $alias $.metadata.instance_id $type) -}}
+      {{- end -}}
+      {{- else -}}
+      {{- if eq $socket "plugin_daemon" -}}
+      {{- fail (printf "the plugin_daemon connection %s of %q carries no credential, and the worker presents its key to the plugin runtime as PLUGIN_DAEMON_KEY, which this realization delivers only from a core/referenced-secret on that connection: it writes no development literal for an unattached slot, and Dify's own default, plugin-api-key, is not the key the catalog's realizations of the plugin runtime hold. Attach core/referenced-secret as the connection's credential, naming the secret that holds the runtime's key" $alias $.metadata.instance_id) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The App body: the container app, holding each file and each Key Vault
+    # reference as one of its secrets.
+    service:
+      $import: ContainerAppModule:1.2.0#/artifacts/App
+    # The value of MODE: the shared API image runs the task worker in its
+    # worker mode, as helm/dify-worker sets it.
+    mode: worker
+    # The value of LOG_LEVEL: infra.log_level.
+    log-level: '{{ .infra.log_level }}'
+    # The value of MIGRATION_ENABLED: false, since the server alone applies
+    # the schema upgrade, and the flag is read ahead of the mode.
+    migration-enabled: 'false'
+    # The value of CELERY_WORKER_AMOUNT: infra.concurrency, the task slots one
+    # worker process runs.
+    worker-amount: '{{ .infra.concurrency }}'
+    # The value of DB_TYPE: the backend socket is wired to PostgreSQL.
+    db-type: postgresql
+    # The value of CELERY_BACKEND: the task results go to the cache.
+    celery-backend: redis
+    # The value of REDIS_DB: the cache connection's values.db_index.
+    redis-db: '{{ range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" }}{{ $edge.values.db_index }}{{ end }}{{ end }}'
+    # The value of CELERY_BROKER_URL: redis://, or rediss:// over TLS, then
+    # the host and the port the cache publishes and the connection's
+    # values.broker_db_index.
+    celery-broker-url: |-
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" -}}
+      {{- if has (toString (optional (default dict $edge.provides) "protocol" "")) (list "valkey-tls" "redis-tls") }}rediss{{ else }}redis{{ end }}://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}/{{ $edge.values.broker_db_index }}
+      {{- end }}{{ end -}}
+    # The value of REDIS_USE_SSL: true for a cache publishing valkey-tls or
+    # redis-tls, otherwise false. Any other protocol ending in -tls names a
+    # cache served over TLS that the worker is not taught to reach, and halts
+    # rather than connecting in plaintext, as helm/dify-worker halts.
+    redis-use-ssl: |-
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" -}}
+      {{- $proto := toString (optional (default dict $edge.provides) "protocol" "") -}}
+      {{- if has $proto (list "valkey-tls" "redis-tls") }}true{{ else if hasSuffix "-tls" $proto -}}
+      {{- fail (printf "the cache connection %s of %q reaches %q, which publishes protocol %s, a cache served over TLS that the Dify task worker does not reach: it speaks the Redis protocol, over TLS to a cache publishing valkey-tls or redis-tls; wire a Redis-protocol cache to the cache socket" $alias $.context.instance_id $edge.target $proto) -}}
+      {{- else }}false{{ end -}}
+      {{- end }}{{ end -}}
+    # The value of REDIS_SSL_CERT_REQS: CERT_REQUIRED over TLS, otherwise
+    # CERT_NONE.
+    redis-ssl-cert-reqs: '{{ range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" }}{{ if has (toString (optional (default dict $edge.provides) "protocol" "")) (list "valkey-tls" "redis-tls") }}CERT_REQUIRED{{ else }}CERT_NONE{{ end }}{{ end }}{{ end }}'
+    # The value of VECTOR_STORE: the driver the one vector_store connection
+    # names in values.engine. More than one connection there halts the build,
+    # and so do a target whose datastore.aggrega.ai/engine label is not
+    # vector, since both drivers speak to a vector engine alone, one
+    # publishing a protocol other than http, which the worker would reach in
+    # plaintext or not at all, and one publishing no host, port or
+    # grpc_port, the keys the addresses are composed from, as
+    # helm/dify-worker halts on each.
+    vector-store: |-
+      {{- $stores := list -}}
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "vector_store" }}{{ $stores = append $stores $alias }}{{ end }}{{ end -}}
+      {{- if gt (len $stores) 1 -}}
+      {{- fail (printf "core/ai-agent/dify-worker %q composes its vector-store settings from the one store its vector_store socket reaches, and the connections %s reach it there: keep one of them" .context.instance_id (join " and " $stores)) -}}
+      {{- end -}}
+      {{- range $alias := $stores -}}
+      {{- $edge := index $.context.uses $alias -}}
+      {{- $engine := toString (optional (default dict $edge.labels) "datastore.aggrega.ai/engine" "") -}}
+      {{- if ne $engine "vector" -}}
+      {{- fail (printf "the vector_store connection %s of %q reaches %q, whose datastore.aggrega.ai/engine label is %s, not vector: the Dify task worker's two drivers, Weaviate and Qdrant, speak to a vector engine alone; wire a vector store to the vector_store socket" $alias $.context.instance_id $edge.target (default "absent" $engine)) -}}
+      {{- end -}}
+      {{- $published := default dict $edge.provides -}}
+      {{- $proto := toString (optional $published "protocol" "") -}}
+      {{- if and $proto (ne $proto "http") -}}
+      {{- fail (printf "the vector_store connection %s of %q reaches %q, which publishes protocol %s, and the Dify task worker dials its %s driver at an http:// address, so it would reach that store in plaintext or not at all: wire a store publishing protocol http to the vector_store socket" $alias $.context.instance_id $edge.target $proto (toString $edge.values.engine)) -}}
+      {{- end -}}
+      {{- range $key := list "host" "port" "grpc_port" -}}
+      {{- if not (toString (optional $published $key "")) -}}
+      {{- fail (printf "the vector_store connection %s of %q reaches a target publishing no %s, and the worker's vector-store addresses are composed from the host, port and grpc_port the store publishes: wire the socket to a store publishing all three" $alias $.context.instance_id $key) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- $edge.values.engine -}}
+      {{- end -}}
+    # The value of WEAVIATE_ENDPOINT and QDRANT_URL: http://<host>:<port> of
+    # the vector store.
+    vector-http-url: '{{ range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "vector_store" }}http://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}{{ end }}{{ end }}'
+    # The value of WEAVIATE_GRPC_ENDPOINT: grpc://<host>:<grpc_port>.
+    vector-grpc-url: '{{ range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "vector_store" }}grpc://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].grpc_port}{{ end }}{{ end }}'
+    # The value of QDRANT_GRPC_PORT: the grpc_port the store publishes.
+    vector-grpc-port: '{{ range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "vector_store" }}${uses["{{ $alias }}"].grpc_port}{{ end }}{{ end }}'
+    # The value of CODE_EXECUTION_ENDPOINT: the scheme, host and port of the
+    # one sandbox the sandbox socket reaches. More than one connection there,
+    # or a target publishing no host or no port, halts the build, naming it,
+    # since the URL would name no sandbox.
+    code-execution-endpoint: |-
+      {{- $targets := list -}}
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "sandbox" }}{{ $targets = append $targets $alias }}{{ end }}{{ end -}}
+      {{- if gt (len $targets) 1 -}}
+      {{- fail (printf "core/ai-agent/dify-worker %q composes CODE_EXECUTION_ENDPOINT from the one sandbox its sandbox socket reaches, and the connections %s reach it there: keep one of them" .context.instance_id (join " and " $targets)) -}}
+      {{- end -}}
+      {{- range $alias := $targets -}}
+      {{- $published := default dict (optional (index $.context.uses $alias) "provides" dict) -}}
+      {{- range $key := list "host" "port" -}}
+      {{- if not (toString (optional $published $key "")) -}}
+      {{- fail (printf "the sandbox connection %s of %q reaches a target publishing no %s, and the worker's CODE_EXECUTION_ENDPOINT is composed from the host and port the sandbox publishes: wire the socket to a sandbox publishing both" $alias $.context.instance_id $key) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- if toString (optional $published "protocol" "") }}${uses["{{ $alias }}"].protocol}{{ else }}http{{ end }}://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}
+      {{- end -}}
+    # The value of PLUGIN_DAEMON_URL: the scheme, host and port of the plugin
+    # runtime the plugin_daemon socket reaches. A target publishing no host or
+    # no port halts the build, naming it. A second connection there halts
+    # before this renders: each carries the runtime's key, which the
+    # assertion above requires, and ContainerAppArguments refuses two keys
+    # delivered as PLUGIN_DAEMON_KEY.
+    plugin-daemon-url: |-
+      {{- $targets := list -}}
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "plugin_daemon" }}{{ $targets = append $targets $alias }}{{ end }}{{ end -}}
+      {{- range $alias := $targets -}}
+      {{- $published := default dict (optional (index $.context.uses $alias) "provides" dict) -}}
+      {{- range $key := list "host" "port" -}}
+      {{- if not (toString (optional $published $key "")) -}}
+      {{- fail (printf "the plugin_daemon connection %s of %q reaches a target publishing no %s, and the worker's PLUGIN_DAEMON_URL is composed from the host and port the plugin runtime publishes: wire the socket to a runtime publishing both" $alias $.context.instance_id $key) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- if toString (optional $published "protocol" "") }}${uses["{{ $alias }}"].protocol}{{ else }}http{{ end }}://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}
+      {{- end -}}
+    # The value of SSRF_PROXY_HTTP_URL and SSRF_PROXY_HTTPS_URL:
+    # http://<host>:<port> of the one forward proxy the ssrf_proxy socket
+    # reaches, held to the same rules.
+    ssrf-proxy-url: |-
+      {{- $targets := list -}}
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "ssrf_proxy" }}{{ $targets = append $targets $alias }}{{ end }}{{ end -}}
+      {{- if gt (len $targets) 1 -}}
+      {{- fail (printf "core/ai-agent/dify-worker %q composes SSRF_PROXY_HTTP_URL and SSRF_PROXY_HTTPS_URL from the one proxy its ssrf_proxy socket reaches, and the connections %s reach it there: keep one of them" .context.instance_id (join " and " $targets)) -}}
+      {{- end -}}
+      {{- range $alias := $targets -}}
+      {{- $published := default dict (optional (index $.context.uses $alias) "provides" dict) -}}
+      {{- range $key := list "host" "port" -}}
+      {{- if not (toString (optional $published $key "")) -}}
+      {{- fail (printf "the ssrf_proxy connection %s of %q reaches a target publishing no %s, and the worker's SSRF_PROXY_HTTP_URL and SSRF_PROXY_HTTPS_URL are http://<host>:<port> of that proxy, composed from the host and port it publishes: wire the socket to a proxy publishing both" $alias $.context.instance_id $key) -}}
+      {{- end -}}
+      {{- end -}}
+      http://${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}
+      {{- end -}}
+    # The value of DISABLE_TELEMETRY, while infra.telemetry_enabled is false:
+    # the worker posts no daily usage event to otel.dify.ai.
+    telemetry-off: '{{ if not (optional .infra "telemetry_enabled" false) }}true{{ end }}'
+    # The value of MARKETPLACE_ENABLED, while infra.marketplace_enabled is
+    # false: the daily plugin upgrade check fetches nothing from
+    # marketplace.dify.ai.
+    marketplace-off: '{{ if not (optional .infra "marketplace_enabled" false) }}false{{ end }}'
+
+  # The component publishes nothing across an edge, so nothing is emitted for
+  # one.
+  provides: {}
+
+  valuesMapping:
+    $import: ContainerAppArguments:1.2.0#/mappings/AppArguments
+
+  # Written once, beside the boundary's root configuration rather than in the
+  # module, and shared by every component of the boundary that declares this
+  # file with these bytes, as terraform/worker-container-apps and the other
+  # Azure Recipes do; the same name with other bytes halts the build. The
+  # azurerm provider refuses to plan without its features block, and the body
+  # carries no provider block of its own, so the module inherits this
+  # configuration; the provider reads its credentials and subscription from
+  # the environment Terraform runs in. Terraform destroys the module's
+  # resources with it, so the file stays while any component declaring it
+  # does.
+  boundary:
+    artifacts:
+      provider-azurerm.tf: |
+        provider "azurerm" {
+          features {}
+        }
