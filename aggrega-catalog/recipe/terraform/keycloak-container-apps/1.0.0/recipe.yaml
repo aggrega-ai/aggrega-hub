@@ -1,0 +1,306 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: keycloak-container-apps
+  version: 1.0.0
+  license: Apache-2.0
+  description: >
+    A Keycloak server as one Azure Container Apps app running
+    quay.io/keycloak/keycloak:<infra.engine_version> with the argument start, on
+    infra.http_port, one replica at the Consumption size meeting infra.compute,
+    on the catalog's shared Container Apps body. Reach for it in an Azure
+    subscription with a Container Apps environment: the environment and the
+    resource group are the operator's, each required under infra.overrides.
+
+    The backend connection reaches it as KC_DB_URL_HOST, KC_DB_URL_PORT,
+    KC_DB_URL_DATABASE and KC_DB_USERNAME, and the password a
+    core/referenced-secret holds at its credential slot as KC_DB_PASSWORD, which
+    Container Apps reads from the Key Vault secret it names with the identity
+    infra.overrides.identity_ids names first. values.admin_user is
+    KC_BOOTSTRAP_ADMIN_USERNAME, and a core/referenced-secret naming values.key
+    KC_BOOTSTRAP_ADMIN_PASSWORD at admin_password is the bootstrap password; any
+    other attachment there is refused by name, and so are values.realm_imports
+    and values.metrics_enabled. infra.external_base_url becomes the server's
+    hostname. Its ingress is internal; core/public-ingress, bound to
+    terraform/public-ingress-native, makes it external. An infra.overrides key
+    this Recipe does not read is refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/security/keycloak:1.0.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   resource_group_name          - string (config.resource_group_name), required
+  #   container_app_environment_id - string (config.container_app_environment_id), required
+  #   identity_ids                 - []string (config.identity_ids), required beside a referenced secret
+  #   registry_server              - string (config.registry_server)
+  #   registry_identity            - string (config.registry_identity)
+  #   registry_username            - string (config.registry_username)
+  #   registry_password_secret_id  - string (config.registry_password_secret_id)
+  #   registry_password_identity   - string (config.registry_password_identity)
+  #   workload_profile_name        - string (the app's workload_profile_name), written only while set
+  #   container_app_environment_certificate_id
+  #                                - string (container_app_environment_certificate_id
+  #                                  of the azurerm_container_app_custom_domain),
+  #                                  read only beside a core/public-ingress
+  #                                  attachment that sets infra.host
+  #   registry_password            - refused: the password is read from Key Vault
+  #
+  # Each key but workload_profile_name and
+  # container_app_environment_certificate_id is passed to the key of the body's
+  # config named in brackets, which ContainerAppModule's App body documents;
+  # the App body reads those two from infra.overrides itself. Each is read as
+  # terraform/server-container-apps reads the keys it shares with it, under the
+  # same name: the environment, the resource group, the identities the app runs
+  # with and the certificate are provisioned outside this Release, and this
+  # Recipe never chooses one for the operator. container_app_environment_id is
+  # the environment's resource ID,
+  # /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/managedEnvironments/<name>;
+  # the environment decides the network the app's egress leaves through, and so
+  # whether the database at a private address is reached, and where the app's
+  # logs go. identity_ids are the resource IDs of user-assigned managed
+  # identities that already exist, and Container Apps reads each secret
+  # delivered below with the one named first, so the operator allows that
+  # identity to read them; no role assignment is emitted. A private image is
+  # pulled from registry_server with registry_identity, or with
+  # registry_username and the password Container Apps reads from the Key Vault
+  # secret registry_password_secret_id names, with the identity
+  # registry_password_identity names. workload_profile_name names the workload
+  # profile of the environment the app is placed on: Azure reports Consumption
+  # for an app placed on a workload-profiles environment's default profile, so
+  # on such an environment the operator sets Consumption for a re-apply to plan
+  # no change, and on a Consumption-only environment leaves it unset. Any other
+  # infra.overrides key halts the build, by the assertion below, since
+  # ContainerAppArguments refuses no key it does not read, except that
+  # container_app_environment_certificate_id without a core/public-ingress
+  # attachment halts by its own assertion.
+  #
+  #
+  # The address. The App body outputs fqdn, the address the app's ingress
+  # answers at: inside its environment, by the other apps and jobs there, while
+  # the ingress is internal, and at the environment's inbound address while a
+  # core/public-ingress attachment makes it external. Container Apps' HTTP
+  # ingress serves that address over HTTPS on 443, redirecting a request on 80
+  # there, whatever port the container listens on, so the server publishes host
+  # as the fqdn, port 443 and protocol https, where helm/keycloak publishes its
+  # Service on infra.http_port over HTTP. metrics_endpoint is empty:
+  # values.metrics_enabled is refused below.
+  #
+  # Who reaches the server. The app's ingress is internal, reached by the other
+  # apps and jobs of its environment, and Container Apps checks no identity on
+  # a request. A browser and an application outside the environment reach it
+  # only once the ingress is external, which takes a core/public-ingress
+  # attachment on the component, bound to terraform/public-ingress-native, which
+  # renders nothing, is checked by ContainerAppArguments and rendered by
+  # ContainerAppModule's App body: the ingress is external, published at the
+  # environment's inbound address, and the attachment's infra.host, where it
+  # sets one, is bound to the app as a custom domain served with SNI with the
+  # certificate container_app_environment_certificate_id names, one the
+  # operator already added to the app's environment. Neither the certificate
+  # nor the DNS records Container Apps checks before it binds a domain are
+  # created. The ingress terminates TLS, so a published server sets
+  # infra.external_base_url.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the local native_ingress, written as terraform/server-container-apps writes
+  # it.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.admin_user, as KC_BOOTSTRAP_ADMIN_USERNAME;
+  #     infra.http_port as the container's port, which the app's ingress
+  #     targets; infra.engine_version as the tag of the image the catalog names;
+  #     infra.external_base_url as KC_HOSTNAME; infra.compute.cpu and
+  #     infra.compute.memory as the Consumption size
+  #     ContainerAppArguments#/mappings/AppArguments chooses; the overrides
+  #     above; the backend connection, as below; env and file entries of an
+  #     inject block, each a variable or a file mounted from a secret of the
+  #     app; a core/referenced-secret attachment on the component or at the
+  #     backend credential slot, one more variable read from the Key Vault
+  #     secret it names; and a core/public-ingress attachment, as above.
+  #   refused — an infra.overrides key this Recipe does not read, by the
+  #     assertion overrides_known; values.realm_imports, by the assertion
+  #     realm_imports_not_delivered, since helm/keycloak mounts each realm as a
+  #     file in the server's import directory and starts it with --import-realm,
+  #     and the App body mounts each file of the app's secrets by its own path,
+  #     one volume for the app, not a directory a server reads whole;
+  #     values.metrics_enabled true, by the assertion metrics_not_published,
+  #     since the metrics are served on the management port and the app's
+  #     ingress targets one port; an attachment at admin_password other than a
+  #     core/referenced-secret naming KC_BOOTSTRAP_ADMIN_PASSWORD, by the
+  #     assertion admin_password_reaches_bootstrap; infra.replicas, which the
+  #     Component does not declare, so aggrega pull refuses it by name, and
+  #     ContainerAppArguments renders the app's replica count as 1, as
+  #     helm/keycloak runs one replica; and, by ContainerAppArguments,
+  #     infra.published_port, a Docker Compose setting, a size no Consumption
+  #     size meets, a component name Container Apps does not take for an app, a
+  #     variable Container Apps sets itself, a variable another source
+  #     delivers, a file path that is not absolute or lies beneath another
+  #     file's, an arg or custom-mechanism inject entry, registry_password, an
+  #     override not of the form above, a referenced secret naming no Key Vault
+  #     secret's resource ID, a second core/public-ingress attachment, a
+  #     values.path on it other than /, an infra.host that is no host name, the
+  #     certificate key missing beside infra.host, set beside an attachment
+  #     setting no infra.host, or naming a certificate of another environment,
+  #     a core/referenced-secret-set attachment, since Key Vault holds one
+  #     value in each secret, and an attachment of a secret Feature this
+  #     realization reads nowhere, core/random-password and
+  #     core/generated-secret among them: the library is the check.
+  #   not read — infra.management_port, which serves the health and metrics
+  #     endpoints that no probe here requests and no ingress targets;
+  #     infra.source_version, which only helm/keycloak-chart reads; and the
+  #     backend connection's values.unauthenticated, a statement the
+  #     Component's own assertion reads, which changes nothing rendered.
+  #
+  # The command line. The image's entrypoint is kc.sh, which starts no server
+  # without a command. container_args is the list start, as helm/keycloak
+  # passes it; Container Apps runs it as the container's arguments, after the
+  # entrypoint. helm/keycloak adds --import-realm beside values.realm_imports,
+  # which is refused above, so it is never part of the list.
+  #
+  # The backend connection. helm/keycloak composes its database settings from
+  # variables the edge's inject block dictates and halts when it dictates none.
+  # While the connection writes no inject block, this Recipe delivers
+  # KC_DB_URL_HOST, KC_DB_URL_PORT, KC_DB_URL_DATABASE and KC_DB_USERNAME from
+  # the host, port, database and user keys its target publishes, and a
+  # core/referenced-secret attached on it as credential becomes KC_DB_PASSWORD,
+  # read by Container Apps from the Key Vault secret the attachment names, with
+  # the identity identity_ids names first, which the entry then requires, so
+  # the password is never written into the configuration or the Terraform
+  # state. A connection writing an inject block receives exactly the names it
+  # dictates instead, and a credential it carries halts the build, since no
+  # inject entry reads an attachment. Whether a connection writes an inject
+  # block is not visible to an assertion of this Recipe, so the difference is
+  # said here rather than refused. A key the target declares sensitive halts
+  # the build when written as a literal (E0291), and so does a route beside a
+  # connection to a target publishing one; no datastore the backend socket
+  # admits publishes one on this target.
+  #
+  # The development passwords. helm/keycloak delivers the literals apppass and
+  # admin as KC_DB_PASSWORD and KC_BOOTSTRAP_ADMIN_PASSWORD while the matching
+  # slot is unattached. A Recipe's locals cannot tell an attached slot from an
+  # unattached one, so a literal route would collide with the attachment's own
+  # variable, and this Recipe drops both: with no credential attached, neither
+  # variable reaches the container, the server presents no database password,
+  # and it creates no bootstrap administrator, which Keycloak then allows to be
+  # created only from a local network connection (Keycloak's container guide).
+  # A core/referenced-secret naming KC_BOOTSTRAP_ADMIN_PASSWORD at
+  # admin_password is the way to a working administrator.
+  #
+  # The fixed variables. helm/keycloak sets KC_DB to postgres, KC_HTTP_ENABLED
+  # to true and KC_HOSTNAME_STRICT to false, and KC_HOSTNAME to
+  # infra.external_base_url while it is set, none of which an own value or a
+  # connection carries as written, so they travel through artifact_env from
+  # artifacts this Recipe renders; an inject block delivering any of them as
+  # well halts the build, naming both. KC_HOSTNAME is a full URL, so the
+  # issuer and every address the server writes follow it. This Recipe, like
+  # helm/keycloak, sets no proxy-header option: while infra.external_base_url
+  # is unset the server takes its address from each request, and behind an
+  # ingress terminating TLS that is the plain-HTTP address, so a service
+  # published through core/public-ingress sets infra.external_base_url.
+  #
+  # The probes. Keycloak serves /health/started, /health/ready and /health/live
+  # on its management port, 9000, and the App body's probes request only the
+  # container's port (Keycloak's observability guide), so no probe_path is
+  # declared and helm/keycloak's KC_HEALTH_ENABLED and KC_HTTP_MANAGEMENT_PORT
+  # are not delivered: the app keeps the readiness probe the App body declares,
+  # a TCP connection to infra.http_port, and no liveness probe.
+  locals:
+    # The locals ContainerAppArguments reads. DELIBERATE NEAR-DUPLICATE: the
+    # same facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import; helm/keycloak is their
+    # source, the names it delivers each value and connection key under, and a
+    # change to one is made to each.
+    default_image: 'quay.io/keycloak/keycloak:{{ .infra.engine_version }}'
+    container_port: '{{ .infra.http_port }}'
+    container_args: '["start"]'
+    value_env: '{"values.admin_user": "KC_BOOTSTRAP_ADMIN_USERNAME"}'
+    socket_env: '{"backend": {"KC_DB_URL_HOST": "host", "KC_DB_URL_PORT": "port", "KC_DB_URL_DATABASE": "database", "KC_DB_USERNAME": "user"}}'
+    socket_secret_env: '{"backend": {"KC_DB_PASSWORD": "credential"}}'
+    # The variables no shared default writes, each the text of an artifact
+    # below: the database kind, the plain-HTTP listener, the hostname rule and,
+    # while infra.external_base_url is set, the hostname.
+    artifact_env: '{"KC_DB": "database-kind", "KC_HTTP_ENABLED": "http-enabled", "KC_HOSTNAME_STRICT": "hostname-strict"{{ if optional .infra "external_base_url" "" }}, "KC_HOSTNAME": "external-base-url"{{ end }}}'
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # app's external ingress, the custom domain the attachment's infra.host
+    # names and the certificate bound to it, written by ContainerAppArguments
+    # and ContainerAppModule. terraform/public-ingress-native compares this
+    # value with the ones it serves, and halts on a host declaring another or
+    # none; the value is the contract between the two, written as
+    # terraform/server-container-apps writes it, and a change to one is made
+    # to the other.
+    native_ingress: Container Apps external ingress, custom domain and certificate binding
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "resource_group_name" "container_app_environment_id" "identity_ids" "registry_server" "registry_identity" "registry_username" "registry_password_secret_id" "registry_password_identity" "workload_profile_name" "container_app_environment_certificate_id" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (or (has $k $known) (eq $k "registry_password")) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads resource_group_name, container_app_environment_id, identity_ids, registry_server, registry_identity, registry_username, registry_password_secret_id, registry_password_identity, workload_profile_name and container_app_environment_certificate_id from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    admin_password_reaches_bootstrap: >-
+      {{- with optional (default dict .features) "admin_password" dict -}}
+      {{- $type := first (splitList ":" (toString (optional . "type" ""))) -}}
+      {{- $key := toString (optional (optional . "values" dict) "key" "") -}}
+      {{- if not (and (eq $type "core/referenced-secret") (eq $key "KC_BOOTSTRAP_ADMIN_PASSWORD")) -}}
+      {{- fail (printf "the admin_password slot of %q holds a %s attachment naming values.key %q, and the server reads the bootstrap administrator's password from KC_BOOTSTRAP_ADMIN_PASSWORD alone, which this realization delivers only from a core/referenced-secret naming values.key KC_BOOTSTRAP_ADMIN_PASSWORD, read by Container Apps from the Key Vault secret it names; any other attachment would create no administrator while the slot reads as attached. Attach core/referenced-secret at admin_password with values.key KC_BOOTSTRAP_ADMIN_PASSWORD, or remove the attachment" $.metadata.instance_id $type $key) -}}
+      {{- end -}}
+      {{- end -}}
+    realm_imports_not_delivered: >-
+      {{- if optional .values "realm_imports" dict -}}
+      {{- fail (printf "the Keycloak server %q is given values.realm_imports, and helm/keycloak delivers each realm as a file in the server's import directory and starts the server with --import-realm: this realization mounts no such directory, since the App body mounts each file by its own path and a realm import reads a whole directory, so the realms would reach nothing. Remove realm_imports for this target, and create the realms through the administration console or its API" $.metadata.instance_id) -}}
+      {{- end -}}
+    metrics_not_published: >-
+      {{- if optional .values "metrics_enabled" false -}}
+      {{- fail (printf "the Keycloak server %q sets values.metrics_enabled to true, and the server serves its metrics on the management port, which the app's ingress does not target, since it targets the one port: the metrics would be switched on and reachable by no one. Leave values.metrics_enabled false for this target" $.metadata.instance_id) -}}
+      {{- end -}}
+    certificate_needs_the_attachment: >-
+      {{- $public := false -}}
+      {{- range $name, $a := default dict (optional . "features" dict) -}}
+      {{- if eq (first (splitList ":" (toString (optional $a "type" "")))) "core/public-ingress" }}{{ $public = true }}{{ end -}}
+      {{- end -}}
+      {{- if and (hasKey (optional .infra "overrides" dict) "container_app_environment_certificate_id") (not $public) -}}
+      {{- fail (printf "infra.overrides.container_app_environment_certificate_id of %q is set, and it names the certificate this Recipe binds to the custom domain a core/public-ingress attachment publishes the app at, but %q carries no core/public-ingress attachment, so nothing would read it: attach core/public-ingress to %q, or remove infra.overrides.container_app_environment_certificate_id from the Release" .metadata.instance_id .metadata.instance_id .metadata.instance_id) -}}
+      {{- end -}}
+
+  artifacts:
+    # The App body: the container app, holding each file and each Key Vault
+    # reference as one of its secrets, and the custom domain a
+    # core/public-ingress attachment's infra.host names.
+    service:
+      $import: ContainerAppModule:1.2.0#/artifacts/App
+    database-kind: 'postgres'
+    http-enabled: 'true'
+    hostname-strict: 'false'
+    # The value of KC_HOSTNAME while infra.external_base_url is set, as the
+    # Release writes it, each ${ and %{ doubled, which templatefile reads as
+    # those characters.
+    external-base-url: '{{ with optional .infra "external_base_url" "" }}{{ . | replace "${" "$${" | replace "%{" "%%{" }}{{ end }}'
+
+  provides:
+    host: "${module.{{ .context.instance_id }}.service.fqdn}"
+    port: "443"
+    protocol: "https"
+    metrics_endpoint: ""
+
+  valuesMapping:
+    $import: ContainerAppArguments:1.2.0#/mappings/AppArguments
+
+  boundary:
+    artifacts:
+      provider-azurerm.tf: |
+        provider "azurerm" {
+          features {}
+        }
