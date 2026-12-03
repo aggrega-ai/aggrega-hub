@@ -1,0 +1,265 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: mcp-cloud-run
+  version: 1.0.0
+  description: >
+    The Model Context Protocol server tool as one Cloud Run service running the
+    image the Release names in infra.image on infra.port, which it receives as
+    MCP_TOOL_PORT, as one instance sized from infra.compute, on the catalog's
+    shared Cloud Run body. Reach for it in a Google Cloud project with a VPC
+    network: the project, region, network and service account are the
+    operator's, each required under infra.overrides.
+
+    Its ingress is internal, so a caller in the project's VPC networks with the
+    Cloud Run Invoker role reaches it; core/public-ingress, bound to
+    terraform/public-ingress-cloud-run, publishes it at a host name through a
+    load balancer. It publishes the service's URL as endpoint, with its host,
+    port 443 and protocol https, and credential_header. credential_header is
+    infra.credential_header. The server's credentials in the server_env slot, a
+    core/referenced-secret attachment, reach it as the variable the attachment
+    names, which Cloud Run reads from Secret Manager when it starts an instance.
+    The declared effect, timeout and description override reach it as MCP_TOOL_*
+    variables, and the env entries of an inject block as the variables they
+    name. The two stdio keys and infra.endpoint, which the bridge and remote
+    realizations read, and a Feature other than core/referenced-secret in the
+    server_env slot are refused by name. An infra.overrides key this Recipe does
+    not read, and a values.timeout_seconds above 300, the seconds Cloud Run
+    allows a request, are refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-tool/mcp:1.2.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's Service body documents, and each is read as
+  # terraform/server-cloud-run reads it, under the same name: the project, the
+  # network and the identity the service runs as are provisioned outside this
+  # Release, and this Recipe never chooses one for the operator. private_network
+  # is the network's resource link, projects/<project>/global/networks/<name>;
+  # egress to a private address goes through it by Direct VPC egress.
+  # service_account is the email of the account the application runs as, and it
+  # reads each secret delivered below, so the operator grants it the Secret
+  # Manager Secret Accessor role on them; no IAM binding is emitted. Any other
+  # infra.overrides key halts the build, by the assertion below, since
+  # CloudRunArguments refuses no key it does not read.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the locals native_ingress, project_id and region, each written as
+  # terraform/server-cloud-run writes it.
+  #
+  # Who reaches the server. The service's ingress is internal, fixed in the
+  # body, and Cloud Run checks every request for the Cloud Run Invoker role,
+  # which this Recipe grants to nobody: the operator grants it outside the
+  # Release to the identities that may call. A core/public-ingress attachment,
+  # bound to terraform/public-ingress-cloud-run, publishes the server at the
+  # attachment's host name through an external Application Load Balancer that
+  # FeatureRecipe renders from the locals project_id and region; the Service
+  # body opens the service's ingress to the load balancer and grants allUsers
+  # the Cloud Run Invoker role, since the load balancer forwards each request
+  # without an identity token.
+  #
+  # The request limit. Cloud Run stops a request still running after the
+  # service's request timeout, 300 seconds while the service sets none (Google's
+  # "Set request timeout" page: 5 minutes by default, 60 at most), and
+  # CloudRunModule's Service body sets none. The tool allows a call
+  # values.timeout_seconds before giving up itself, so a value above 300 would
+  # have Cloud Run stop calls the tool is still serving, and the assertion
+  # timeout_within_the_request_limit halts the build naming the component and
+  # both limits. A value that is not a whole number is left to the Component's
+  # schema.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.side_effects, values.timeout_seconds and
+  #     values.llm_description_override, delivered as the locals below say;
+  #     infra.image (required: the catalog names no image for the tool, which
+  #     packages no upstream product); infra.port as the container's port, which
+  #     Cloud Run hands the container as PORT and the tool receives as
+  #     MCP_TOOL_PORT; infra.credential_header, published as credential_header;
+  #     the server_env slot, as below; infra.compute.cpu and
+  #     infra.compute.memory as the size
+  #     CloudRunArguments#/mappings/ServiceArguments chooses; the overrides
+  #     above; env and file entries of an inject block, each a variable or a
+  #     file mounted from a secret volume; a core/referenced-secret attachment
+  #     on the component, one more variable read from the Secret Manager secret
+  #     version it names; and a core/public-ingress attachment, as above.
+  #   refused — an infra.overrides key this Recipe does not read and a
+  #     values.timeout_seconds above 300, by the assertions below;
+  #     infra.stdio_command, infra.stdio_runtime and infra.endpoint, which the
+  #     bridge and remote realizations read, and a server_env attachment of a
+  #     Feature other than core/referenced-secret, by the assertions of those
+  #     names; infra.published_port, a Docker Compose setting, by
+  #     CloudRunArguments; infra.replicas, which the Component does not declare,
+  #     so aggrega pull refuses it by name, and CloudRunArguments renders the
+  #     service's instance count as 1, as helm/mcp runs one replica so one
+  #     server holds what a caller's session built; and, by CloudRunArguments, a
+  #     size no Cloud Run size meets, a component name Cloud Run does not take,
+  #     a variable Cloud Run reserves, PORT among them, a variable two sources
+  #     deliver, MCP_TOOL_PORT and the default names below among them, a file
+  #     path it cannot mount, an arg or custom-mechanism inject entry, and a
+  #     core/referenced-secret-set attachment on the component.
+  #   not read — values.display_name and values.description, which describe the
+  #     tool to its readers, as helm/mcp reads neither.
+  #
+  # The server's credentials. An attachment in the server_env slot is a
+  # credential the server reads from its environment: a core/referenced-secret
+  # attachment is one variable, named by the key the attachment publishes,
+  # which Cloud Run reads from the Secret Manager secret version the
+  # attachment names when it starts an instance, so the credential never
+  # enters the configuration or the Terraform state. helm/mcp refuses an
+  # attachment in this slot, since its Deployment delivers nothing from it to
+  # the image; on Cloud Run a referenced secret there reaches the container
+  # from Secret Manager, so this realization honours it. Any other Feature in
+  # the slot halts the build, by the assertion server_env_is_referenced below:
+  # CloudRunArguments delivers only a core/referenced-secret, a Secret Manager
+  # version holding one value, so a core/referenced-secret-set has no
+  # realization on Cloud Run, and a generated password, say, would be left
+  # unread. The service account reads each secret, as the overrides above say.
+  #
+  # The other realizations' inputs. infra.stdio_command and infra.stdio_runtime
+  # describe a server published as a package speaking stdio, which
+  # helm/mcp-stdio-bridge and compose/mcp-stdio-bridge run behind a bridge they
+  # pin, and infra.endpoint a server someone else runs, which helm/mcp-remote
+  # and compose/mcp-remote publish: this realization runs the image infra.image
+  # names and nothing else, so each halts the build by name, as helm/mcp halts
+  # it, rather than being dropped.
+  #
+  # Long-lived requests. A Model Context Protocol session served over a stream
+  # is one request to Cloud Run, which closes it at the request timeout, 300
+  # seconds while the service sets none, so a client reconnects as the
+  # protocol allows.
+  #
+  # CPU. Cloud Run allocates an instance's CPU while it processes a request and
+  # throttles it between requests, its default, which CloudRunModule's Service
+  # body leaves in place for a service with no GPU. The process keeps its state
+  # in memory between requests, and one instance runs, as helm/mcp runs one
+  # replica; Cloud Run may still stop and replace an instance, and the state is
+  # lost with it, as a Kubernetes pod restart loses it.
+  #
+  # The probes. helm/mcp's readiness probe opens a TCP connection to the port,
+  # since the image is the Release's and documents no health endpoint, and
+  # declares no liveness probe. No probe_path is declared, so the service keeps
+  # Cloud Run's default startup probe, a TCP connection to infra.port allowed
+  # 240 seconds, and no liveness probe (Google's "Configure container health
+  # checks" page).
+  #
+  # Connections. The component declares no socket, so no connection delivers
+  # anything by default: an edge from the tool, on a socket the author names,
+  # delivers exactly the env entries its inject block dictates, each under the
+  # name it gives, as on helm/mcp, and an edge writing none delivers nothing. A
+  # file entry of such a block, which helm/mcp mounts from a ConfigMap, is
+  # mounted by Cloud Run from a secret volume at its path.
+  #
+  # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+  # facts are written in this tool's Recipe on each other container service,
+  # because a Recipe's locals take no import; helm/mcp is their source, the
+  # names it delivers each value and the port under, and a change to one is made
+  # to each. No default image, since the Release names the tool's; the port is
+  # infra.port; no connection key delivered by default, as the Component
+  # declares no socket; no probe, so Cloud Run's default startup probe applies,
+  # and no GPU.
+  locals:
+    value_env: '{"values.side_effects": "MCP_TOOL_SIDE_EFFECTS", "values.timeout_seconds": "MCP_TOOL_TIMEOUT_SECONDS", "values.llm_description_override": "MCP_TOOL_DESCRIPTION"}'
+    # MCP_TOOL_PORT, which helm/mcp sets to infra.port: Cloud Run hands the
+    # container the port as PORT alone, so the value travels as the artifact
+    # port below, which the Service body reads as that variable's value. An
+    # inject block delivering that name as well halts the build, naming both,
+    # as helm/mcp refuses it. While the route renders, the body's config
+    # also carries uses, each key every connection's target publishes, so a
+    # connection to a target publishing a key it declares sensitive halts the
+    # build (E0291), as the terraform provider refuses to write such a value
+    # into a module input.
+    artifact_env: '{"MCP_TOOL_PORT": "port"}'
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's ingress and its invoker binding, written by CloudRunModule's
+    # Service body. terraform/public-ingress-cloud-run reads it and halts when
+    # it is empty, and when it is not exactly this value; the value is the
+    # contract between the two, and a change to one is made to the other.
+    native_ingress: Cloud Run ingress and invoker
+    # The project and the region the service runs in, infra.overrides.project_id
+    # and infra.overrides.region as the Release writes them, each empty while
+    # the Release writes none or writes other than a string; CloudRunArguments
+    # requires both, and halts on either missing. A FeatureRecipe attached to
+    # the server reads them to place what it renders beside the service, and
+    # halts when either is empty. Each is named after the infra.overrides key it
+    # reads.
+    project_id: '{{ $v := optional (optional .infra "overrides" dict) "project_id" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    region: '{{ $v := optional (optional .infra "overrides" dict) "region" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    timeout_within_the_request_limit: >-
+      {{- $want := optional .values "timeout_seconds" 0 -}}
+      {{- if and (or (kindIs "int" $want) (kindIs "int64" $want) (kindIs "float64" $want)) (gt (int64 $want) 300) -}}
+      {{- fail (printf "values.timeout_seconds of the component %q is %d, the time the tool allows a call, and Cloud Run stops a request after 300 seconds, the request timeout of a service that sets none, which CloudRunModule's Service body does not set: set values.timeout_seconds in the Aggregate to at most 300" .metadata.instance_id (int64 $want)) -}}
+      {{- end -}}
+    # The inputs only another realization reads, as "The other realizations'
+    # inputs" above sets out.
+    stdio_command_not_run: >-
+      {{- if or (optional .infra "stdio_command" list) (optional .infra "stdio_runtime" "") -}}
+      {{- fail (printf "infra.stdio_command or infra.stdio_runtime of %q is set, but this realization runs the image infra.image names and starts no command line: remove both, or map the component to helm/mcp-stdio-bridge or compose/mcp-stdio-bridge to run that command line behind the bridge" .metadata.instance_id) -}}
+      {{- end -}}
+    endpoint_not_reached: >-
+      {{- with optional .infra "endpoint" "" -}}
+      {{- fail (printf "infra.endpoint of %q is set, but this realization runs the image infra.image names and reaches no server elsewhere: remove infra.endpoint, or map the component to helm/mcp-remote or compose/mcp-remote to reach the server at that address" $.metadata.instance_id) -}}
+      {{- end -}}
+    # The Feature whose secret CloudRunArguments delivers, as "The server's
+    # credentials" above sets out, found by type with any version set aside.
+    server_env_is_referenced: >-
+      {{- with optional (default dict .features) "server_env" dict -}}
+      {{- $type := first (splitList ":" (toString (optional . "type" ""))) -}}
+      {{- if ne $type "core/referenced-secret" -}}
+      {{- fail (printf "the server_env slot of %q carries a %s attachment, and this realization delivers a server's credentials from Secret Manager alone, as the variable a core/referenced-secret attachment names, so nothing would read this one: attach core/referenced-secret there, naming the secret version that holds the credential" $.metadata.instance_id $type) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the service, the secrets holding its files, the
+    # variables Cloud Run reads from Secret Manager and, with
+    # core/public-ingress, the public invoker binding.
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/Service
+    # The value of MCP_TOOL_PORT: infra.port, which the tool listens on.
+    port: '{{ .infra.port }}'
+
+  # The service's run.app URL, read off the body's uri output, and its parts:
+  # the host is the URL's third /-separated field, the separator read from the
+  # URL itself so the expression holds no quoted text, and Cloud Run serves the
+  # URL over HTTPS on 443 whatever port the container listens on. A caller
+  # inside the project's VPC networks reaches it there.
+  provides:
+    host: "${split(substr(module.{{ .context.instance_id }}.service.uri, 6, 1), module.{{ .context.instance_id }}.service.uri)[2]}"
+    port: "443"
+    endpoint: "${module.{{ .context.instance_id }}.service.uri}"
+    protocol: "https"
+    credential_header: "{{ .infra.credential_header }}"
+
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/ServiceArguments
