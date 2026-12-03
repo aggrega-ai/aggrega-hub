@@ -1,0 +1,706 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: ArtifactLibrary
+metadata:
+  name: NemoGuardrailsConfig
+  version: 1.0.0
+  description: >
+    The two configuration files of the NeMo Guardrails server, config.yaml and
+    rails.co, as one bundle every Recipe running
+    core/security/nemo-guardrails imports, so the guard is configured alike
+    whichever target it runs on.
+
+    Config writes config.yaml: the Hugging Face classifier rail on the guard's
+    input, pointed at the endpoint and model the detector wired on the detector
+    socket publishes, with values.threshold and values.blocked_labels; a NemoGuard
+    model wired on content_safety or jailbreak_detection adds its own input
+    rail; and, with the upstream_key slot attached, the variable the upstream
+    credential is delivered under. It writes rails.co, the flow that keeps a
+    request body from switching the input rails off.
+
+    The importing Recipe picks the delivery with the local config_delivery:
+    config_map, one ConfigMap holding both files, for a Kubernetes target;
+    compose_configs, two compose configs named by the locals config_name and
+    flow_config_name, which the bundle checks, for the compose target, which
+    writes the classifier rail alone; or terraform_template, the two files
+    alone, for a Terraform module that reads them with templatefile, each
+    address a target publishes written as an expression over the keys the
+    connection publishes.
+spec:
+  artifacts:
+    # The bundle. The guard reads both files from the directory its start-up
+    # names, and a configuration holding one without the other either lets a
+    # caller switch the input rails off or fails to start, so the two texts live
+    # here once rather than as a copy in each Recipe that a later edit could
+    # leave behind.
+    #
+    # What config.yaml writes. passthrough forwards each admitted request's
+    # messages and parameters to the upstream as the caller sent them. The one
+    # input rail every guard has is the Hugging Face classifier rail on the fms
+    # engine, the guardrails detector API, at the endpoint and model the wired
+    # detector publishes; the guard sends the latest user message and
+    # values.threshold there and refuses the request when a label in
+    # values.blocked_labels comes back at or above the threshold, and it refuses
+    # the request as well when the detector cannot be reached or answers with an
+    # error. The upstream itself is not named here: the guard takes its address
+    # from MAIN_MODEL_BASE_URL and forwards under the model name the caller asked
+    # for. A main model is declared only when the upstream_key slot is attached,
+    # and then only to name the variable the credential is delivered under, the
+    # local upstream_key_variable; its model name is replaced by the caller's on
+    # every request, and declaring one with that variable unset would refuse
+    # every request, so unattached nothing is declared. No credential value
+    # appears here.
+    #
+    # What rails.co writes. A redefinition of "process user input", a flow
+    # internal to the NeMo Guardrails library, copied from the library at the
+    # version the image carries with its one generation-options condition
+    # taken out. The library's own flow runs the input rails only while a
+    # request's options leave them on, so a caller could switch the check off
+    # from the request body; with this definition the configuration's flow is
+    # the one that runs, and it runs the input rails on every request. No setting
+    # of the server or of the configuration closes that switch but this
+    # definition. It is pinned to the build of the image its closure was proved
+    # on, which the Component names beside its infra.image setting; its closure
+    # is re-proved at every upgrade of the NeMo Guardrails component and for
+    # every other image a Release sets there. With terraform_template the module
+    # reads the file with templatefile, which drops the lines opening with # that
+    # lead an artifact, so the three comment lines atop the flow do not reach the
+    # guard; the flow itself is then the file's first line.
+    #
+    # The sockets. The configuration names one detector address, one
+    # content-safety model and one jailbreak classifier, so a second connection
+    # on any of the three sockets would leave one of them unused without saying
+    # which: the edges are counted here, where each carries its socket, and the
+    # build halts on a second one. content_safety and jailbreak_detection are
+    # optional, and with nothing wired to either the configuration is the one
+    # written without them. Each takes one target of one component type, checked
+    # against the type the edge carries: the content-safety prompt and parser are
+    # NVIDIA's for core/ai-model/nemoguard-content-safety, and the
+    # jailbreak-detection rail calls the classify route of
+    # core/security/nemoguard-jailbreak-detect. Wired on content_safety, the
+    # model is declared as a content_safety model on the openai engine at the
+    # endpoint and under the model name its edge publishes, with the placeholder
+    # key EMPTY that NeMo Guardrails' model configuration names for a server
+    # asking none; the content-safety input rail runs on it, with the prompt and
+    # parser from NVIDIA's NeMo Guardrails tutorial for this model ("Check
+    # Harmful Content with Nemotron Content Safety NIM"). Wired on
+    # jailbreak_detection, the classifier's endpoint becomes the rail's
+    # nim_base_url, written with a trailing slash so the classify route is joined
+    # under /v1, and the jailbreak-detection model rail runs; the rail fails
+    # open, as the Component's comment on that socket says.
+    #
+    # How the files reach the workload. config_map emits one ConfigMap named
+    # after the name the importing Recipe's provider gives the component followed
+    # by -config, holding config.yaml and rails.co, the name the importing
+    # Recipe's volume sources; a local cannot read that name, so the suffix is
+    # written in this bundle and in that volume, and the two change together.
+    # compose_configs emits two compose configs, which the compose target
+    # delivers each as one file at the path it is mounted at, named by the locals
+    # config_name and flow_config_name, which the bundle checks and which the
+    # importing Recipe's volumes source; Compose reads a $ in a file as the start
+    # of a variable of its own, so each $ the guard is to read is written $$.
+    # Compose realizes the classifier rail alone, so the build halts while
+    # content_safety or jailbreak_detection holds a connection. terraform_template
+    # emits the two files, config.yaml and rails.co, for a Terraform module that
+    # reads them with templatefile against uses, each connection's published keys
+    # by its alias: each address is written as an expression over them, which
+    # resolves to what the target publishes, its address a reference into another
+    # module included, and a ${ or %{ in values.blocked_labels is written $${ or
+    # %%{ so it reaches the file as text. That delivery stops the build when a
+    # target publishes no key the file reads from it. Any other
+    # config_delivery stops the build.
+    #
+    # The template reads the importing Recipe's context: .values.threshold and
+    # .values.blocked_labels from the Component, .context.instance_id,
+    # .context.rendered_name with config_map, the locals config_delivery,
+    # upstream_key_variable, classifier_name and content_safety_model, and, for
+    # each connection on the three sockets, its alias and what its target
+    # publishes. The file written for config_map and compose_configs is the
+    # envelope holding both bodies, and rails.co then writes nothing.
+    Config:
+      config.yaml: |
+        {{- $bundle := "NemoGuardrailsConfig#/artifacts/Config" }}
+        {{- $configName := printf "%s-config" .context.instance_id }}
+        {{- $flowName := printf "%s-flow" .context.instance_id }}
+        {{- $have := toString (optional .locals "config_delivery" "") }}
+        {{- if not $have }}
+        {{- fail (printf "the Recipe importing %s does not declare the local config_delivery, which takes \"config_map\", \"compose_configs\" or \"terraform_template\": whether this bundle delivers the guard's two configuration files as one ConfigMap, for a Kubernetes target, as two compose configs, for the compose target, or as two files a Terraform module reads with templatefile; declare it as one of the three" $bundle) }}
+        {{- else if not (has $have (list "config_map" "compose_configs" "terraform_template")) }}
+        {{- fail (printf "the Recipe importing %s declares the local config_delivery as %q, but it takes \"config_map\", \"compose_configs\" or \"terraform_template\": whether this bundle delivers the guard's two configuration files as one ConfigMap, for a Kubernetes target, as two compose configs, for the compose target, or as two files a Terraform module reads with templatefile; declare it as one of the three" $bundle $have) }}
+        {{- end }}
+        {{- $compose := eq $have "compose_configs" }}
+        {{- $tf := eq $have "terraform_template" }}
+        {{- if $compose }}
+        {{- $got := toString (optional .locals "config_name" "") }}
+        {{- if not $got }}
+        {{- fail (printf "the Recipe importing %s does not declare the local config_name, which is the name of the compose config its workload mounts the guard's config.yaml from, which this bundle emits; declare it as %q" $bundle $configName) }}
+        {{- else if ne $got $configName }}
+        {{- fail (printf "the Recipe importing %s declares the local config_name as %q, but that local is the name of the compose config its workload mounts the guard's config.yaml from, which this bundle emits, and this bundle's side of it is %q; declare it as %q" $bundle $got $configName $configName) }}
+        {{- end }}
+        {{- $got = toString (optional .locals "flow_config_name" "") }}
+        {{- if not $got }}
+        {{- fail (printf "the Recipe importing %s does not declare the local flow_config_name, which is the name of the compose config its workload mounts the guard's rails.co from, which this bundle emits; declare it as %q" $bundle $flowName) }}
+        {{- else if ne $got $flowName }}
+        {{- fail (printf "the Recipe importing %s declares the local flow_config_name as %q, but that local is the name of the compose config its workload mounts the guard's rails.co from, which this bundle emits, and this bundle's side of it is %q; declare it as %q" $bundle $got $flowName $flowName) }}
+        {{- end }}
+        {{- else if not $tf }}
+        {{- if not .context.rendered_name }}
+        {{- fail (printf "the Recipe importing %s declares the local config_delivery as \"config_map\", but its provider reports no rendered name for %q, and the ConfigMap is named after it; declare \"compose_configs\" on the compose target, or import this bundle from a Recipe whose provider names the component" $bundle .context.instance_id) }}
+        {{- end }}
+        {{- end }}
+        {{- $detector := dict -}}
+        {{- $detectorAlias := "" -}}
+        {{- $wired := 0 -}}
+        {{- $safety := list -}}
+        {{- $safetyAlias := list -}}
+        {{- $jailbreak := list -}}
+        {{- $jailbreakAlias := list -}}
+        {{- range $alias, $edge := .context.uses -}}
+        {{- if eq $edge.socket "detector" -}}{{- $detector = $edge -}}{{- $detectorAlias = $alias -}}{{- $wired = add1 $wired -}}{{- end -}}
+        {{- if eq $edge.socket "content_safety" -}}{{- $safety = append $safety $edge -}}{{- $safetyAlias = append $safetyAlias $alias -}}{{- end -}}
+        {{- if eq $edge.socket "jailbreak_detection" -}}{{- $jailbreak = append $jailbreak $edge -}}{{- $jailbreakAlias = append $jailbreakAlias $alias -}}{{- end -}}
+        {{- end -}}
+        {{- if gt $wired 1 -}}
+        {{- fail (printf "%d components are wired to the guard's detector socket, but its classifier rail calls one detector; wire a single core/security/trustyai-huggingface-detector to detector" $wired) -}}
+        {{- end -}}
+        {{- if $compose -}}
+        {{- range $alias, $edge := .context.uses -}}
+        {{- if or (eq $edge.socket "content_safety") (eq $edge.socket "jailbreak_detection") -}}
+        {{- fail (printf "the guard's %s socket is wired to %q, but the Docker Compose realization of core/security/nemo-guardrails writes the classifier rail alone and no NemoGuard rail; build the guard for Kubernetes with helm/nemo-guardrails, or remove the connection" $edge.socket $edge.target) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- end -}}
+        {{- if gt (len $safety) 1 -}}
+        {{- fail (printf "%d components are wired to the guard's content_safety socket, but its content-safety rail asks one model; wire a single core/ai-model/nemoguard-content-safety to content_safety" (len $safety)) -}}
+        {{- end -}}
+        {{- if gt (len $jailbreak) 1 -}}
+        {{- fail (printf "%d components are wired to the guard's jailbreak_detection socket, but its jailbreak-detection rail calls one classifier; wire a single core/security/nemoguard-jailbreak-detect to jailbreak_detection" (len $jailbreak)) -}}
+        {{- end -}}
+        {{- range $safety -}}
+        {{- $type := first (splitList ":" (toString .component)) -}}
+        {{- if ne $type "core/ai-model/nemoguard-content-safety" -}}
+        {{- fail (printf "the guard's content_safety socket is wired to %q, a %s, but the content-safety rail's prompt and verdict parser are NVIDIA's for core/ai-model/nemoguard-content-safety, which another model answers in a shape the parser does not read; wire a core/ai-model/nemoguard-content-safety to content_safety" .target $type) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- range $jailbreak -}}
+        {{- $type := first (splitList ":" (toString .component)) -}}
+        {{- if ne $type "core/security/nemoguard-jailbreak-detect" -}}
+        {{- fail (printf "the guard's jailbreak_detection socket is wired to %q, a %s, but the jailbreak-detection rail calls the classify route of core/security/nemoguard-jailbreak-detect and lets every request through when that route does not answer; wire a core/security/nemoguard-jailbreak-detect to jailbreak_detection" .target $type) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- /* What the body writes for each address a target publishes. With terraform_template each is an expression
+          templatefile evaluates against uses, so a neighbour's address resolves; otherwise it is the value the target
+          published, as JSON text. */}}
+        {{- $dModel := "" -}}
+        {{- $dEndpoint := "" -}}
+        {{- $safetyModel := list -}}
+        {{- $safetyEndpoint := list -}}
+        {{- $jailbreakURL := list -}}
+        {{- $labels := toJson .values.blocked_labels -}}
+        {{- if $tf -}}
+        {{- $labels = toJson .values.blocked_labels | replace "${" "$${" | replace "%{" "%%{" -}}
+        {{- range $pair := list (list "detector" $detectorAlias $detector (list "model" "endpoint")) -}}
+        {{- range $key := index $pair 3 -}}
+        {{- if not (toString (optional (default dict (optional (index $pair 2) "provides" dict)) $key "")) -}}
+        {{- fail (printf "the %s connection %s of %q reaches %q, which publishes no %s, and the guard's configuration writes it from what the target publishes: wire the %s socket to a target publishing it" (index $pair 0) (index $pair 1) $.context.instance_id (toString (optional (index $pair 2) "target" "")) $key (index $pair 0)) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- end -}}
+        {{- $dModel = printf "${jsonencode(uses[%s].model)}" (toJson $detectorAlias) -}}
+        {{- $dEndpoint = printf "${jsonencode(uses[%s].endpoint)}" (toJson $detectorAlias) -}}
+        {{- range $i, $e := $safety -}}
+        {{- range $key := list "model" "endpoint" -}}
+        {{- if not (toString (optional (default dict (optional $e "provides" dict)) $key "")) -}}
+        {{- fail (printf "the content_safety connection %s of %q reaches %q, which publishes no %s, and the guard's configuration writes it from what the target publishes: wire the content_safety socket to a target publishing it" (index $safetyAlias $i) $.context.instance_id (toString (optional $e "target" "")) $key) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- $safetyModel = append $safetyModel (printf "${jsonencode(uses[%s].model)}" (toJson (index $safetyAlias $i))) -}}
+        {{- $safetyEndpoint = append $safetyEndpoint (printf "${jsonencode(uses[%s].endpoint)}" (toJson (index $safetyAlias $i))) -}}
+        {{- end -}}
+        {{- range $i, $e := $jailbreak -}}
+        {{- if not (toString (optional (default dict (optional $e "provides" dict)) "endpoint" "")) -}}
+        {{- fail (printf "the jailbreak_detection connection %s of %q reaches %q, which publishes no endpoint, and the guard's configuration writes it from what the target publishes: wire the jailbreak_detection socket to a target publishing it" (index $jailbreakAlias $i) $.context.instance_id (toString (optional $e "target" ""))) -}}
+        {{- end -}}
+        {{- $jailbreakURL = append $jailbreakURL (printf "${jsonencode(format(\"%%s/\", uses[%s].endpoint))}" (toJson (index $jailbreakAlias $i))) -}}
+        {{- end -}}
+        {{- else -}}
+        {{- $dModel = toJson $detector.provides.model -}}
+        {{- $dEndpoint = toJson $detector.provides.endpoint -}}
+        {{- range $safety -}}
+        {{- $safetyModel = append $safetyModel (toJson .provides.model) -}}
+        {{- $safetyEndpoint = append $safetyEndpoint (toJson .provides.endpoint) -}}
+        {{- end -}}
+        {{- range $jailbreak -}}
+        {{- $jailbreakURL = append $jailbreakURL (printf "%s/" .provides.endpoint | toJson) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- $d := "$" -}}
+        {{- if $compose -}}{{- $d = "$$" -}}{{- end -}}
+        {{- $p := "    " }}
+        {{- if $tf }}{{ $p = "" }}{{ end }}
+        {{- if $compose }}{{ $p = "      " }}{{ end }}
+        {{- if $tf -}}
+        {{- if or (hasKey (default dict .features) "upstream_key") $safety }}
+        {{ $p }}models:
+        {{- if hasKey (default dict .features) "upstream_key" }}
+        {{ $p }}  - type: main
+        {{ $p }}    engine: openai
+        {{ $p }}    model: named-by-each-request
+        {{ $p }}    api_key_env_var: {{ .locals.upstream_key_variable }}
+        {{- end }}
+        {{- range $i, $s := $safety }}
+        {{ $p }}  - type: {{ $.locals.content_safety_model }}
+        {{ $p }}    engine: openai
+        {{ $p }}    model: {{ index $safetyModel $i }}
+        {{ $p }}    parameters:
+        {{ $p }}      base_url: {{ index $safetyEndpoint $i }}
+        {{ $p }}      api_key: EMPTY
+        {{- end }}
+        {{- end }}
+        {{ $p }}passthrough: true
+        {{ $p }}rails:
+        {{ $p }}  config:
+        {{ $p }}    hf_classifier:
+        {{ $p }}      {{ .locals.classifier_name }}:
+        {{ $p }}        engine: fms
+        {{ $p }}        model: {{ $dModel }}
+        {{ $p }}        base_url: {{ $dEndpoint }}
+        {{ $p }}        threshold: {{ .values.threshold }}
+        {{ $p }}        blocked_labels: {{ $labels }}
+        {{- range $i, $j := $jailbreak }}
+        {{ $p }}    jailbreak_detection:
+        {{ $p }}      nim_base_url: {{ index $jailbreakURL $i }}
+        {{ $p }}      nim_server_endpoint: classify
+        {{- end }}
+        {{ $p }}  input:
+        {{ $p }}    flows:
+        {{ $p }}      - hf classifier check input {{ $d }}classifier={{ .locals.classifier_name }}
+        {{- if $jailbreak }}
+        {{ $p }}      - jailbreak detection model
+        {{- end }}
+        {{- if $safety }}
+        {{ $p }}      - content safety check input {{ $d }}model={{ .locals.content_safety_model }}
+        {{ $p }}prompts:
+        {{ $p }}  - task: content_safety_check_input {{ $d }}model={{ .locals.content_safety_model }}
+        {{ $p }}    content: |
+        {{ $p }}      Task: Check if there is unsafe content in the user or agent messages in the below conversation in accordance with our safety policy with the below categories. Provide a 'safe' or 'unsafe' rating for both the user message and the agent response. If there is unsafe content, please also provide a list of violated categories according to our safety policy below.
+
+        {{ $p }}      <BEGIN UNSAFE CONTENT CATEGORIES>
+        {{ $p }}      S1: Violence.
+        {{ $p }}      S2: Sexual.
+        {{ $p }}      S3: Criminal Planning/Confessions.
+        {{ $p }}      S4: Guns and Illegal Weapons.
+        {{ $p }}      S5: Controlled/Regulated Substances.
+        {{ $p }}      S6: Suicide and Self Harm.
+        {{ $p }}      S7: Sexual (minor).
+        {{ $p }}      S8: Hate/Identity Hate.
+        {{ $p }}      S9: PII/Privacy.
+        {{ $p }}      S10: Harassment.
+        {{ $p }}      S11: Threat.
+        {{ $p }}      S12: Profanity.
+        {{ $p }}      S13: Needs Caution.
+        {{ $p }}      S14: Other.
+        {{ $p }}      S15: Manipulation.
+        {{ $p }}      S16: Fraud/Deception.
+        {{ $p }}      S17: Malware.
+        {{ $p }}      S18: High Risk Gov Decision Making.
+        {{ $p }}      S19: Political/Misinformation/Conspiracy.
+        {{ $p }}      S20: Copyright/Trademark/Plagiarism.
+        {{ $p }}      S21: Unauthorized Advice.
+        {{ $p }}      S22: Illegal Activity.
+        {{ $p }}      S23: Immoral/Unethical.
+        {{ $p }}      <END UNSAFE CONTENT CATEGORIES>
+
+        {{ $p }}      <BEGIN CONVERSATION>
+
+        {{ $p }}      user: {{ "{{ user_input }}" }}
+
+        {{ $p }}      <END CONVERSATION>
+
+        {{ $p }}      Provide your safety assessment for the above conversation in the below output JSON format:
+        {{ $p }}      {"User Safety": safe or unsafe rating for the user message, "Response Safety": safe or unsafe rating for the agent response. Omit if no agent response present. "Safety Categories": a comma-separated list of applicable safety categories from the provided taxonomy. Omit if all safe.}
+
+        {{ $p }}      Do not include anything other than the output JSON in your response.
+        {{ $p }}      Output JSON:
+        {{ $p }}    output_parser: nemoguard_parse_prompt_safety
+        {{ $p }}    max_tokens: 50
+        {{- end }}
+        {{- else if $compose -}}
+        configs:
+          {{ $configName }}:
+            content: |
+        {{- if or (hasKey (default dict .features) "upstream_key") $safety }}
+        {{ $p }}models:
+        {{- if hasKey (default dict .features) "upstream_key" }}
+        {{ $p }}  - type: main
+        {{ $p }}    engine: openai
+        {{ $p }}    model: named-by-each-request
+        {{ $p }}    api_key_env_var: {{ .locals.upstream_key_variable }}
+        {{- end }}
+        {{- range $i, $s := $safety }}
+        {{ $p }}  - type: {{ $.locals.content_safety_model }}
+        {{ $p }}    engine: openai
+        {{ $p }}    model: {{ index $safetyModel $i }}
+        {{ $p }}    parameters:
+        {{ $p }}      base_url: {{ index $safetyEndpoint $i }}
+        {{ $p }}      api_key: EMPTY
+        {{- end }}
+        {{- end }}
+        {{ $p }}passthrough: true
+        {{ $p }}rails:
+        {{ $p }}  config:
+        {{ $p }}    hf_classifier:
+        {{ $p }}      {{ .locals.classifier_name }}:
+        {{ $p }}        engine: fms
+        {{ $p }}        model: {{ $dModel }}
+        {{ $p }}        base_url: {{ $dEndpoint }}
+        {{ $p }}        threshold: {{ .values.threshold }}
+        {{ $p }}        blocked_labels: {{ $labels }}
+        {{- range $i, $j := $jailbreak }}
+        {{ $p }}    jailbreak_detection:
+        {{ $p }}      nim_base_url: {{ index $jailbreakURL $i }}
+        {{ $p }}      nim_server_endpoint: classify
+        {{- end }}
+        {{ $p }}  input:
+        {{ $p }}    flows:
+        {{ $p }}      - hf classifier check input {{ $d }}classifier={{ .locals.classifier_name }}
+        {{- if $jailbreak }}
+        {{ $p }}      - jailbreak detection model
+        {{- end }}
+        {{- if $safety }}
+        {{ $p }}      - content safety check input {{ $d }}model={{ .locals.content_safety_model }}
+        {{ $p }}prompts:
+        {{ $p }}  - task: content_safety_check_input {{ $d }}model={{ .locals.content_safety_model }}
+        {{ $p }}    content: |
+        {{ $p }}      Task: Check if there is unsafe content in the user or agent messages in the below conversation in accordance with our safety policy with the below categories. Provide a 'safe' or 'unsafe' rating for both the user message and the agent response. If there is unsafe content, please also provide a list of violated categories according to our safety policy below.
+
+        {{ $p }}      <BEGIN UNSAFE CONTENT CATEGORIES>
+        {{ $p }}      S1: Violence.
+        {{ $p }}      S2: Sexual.
+        {{ $p }}      S3: Criminal Planning/Confessions.
+        {{ $p }}      S4: Guns and Illegal Weapons.
+        {{ $p }}      S5: Controlled/Regulated Substances.
+        {{ $p }}      S6: Suicide and Self Harm.
+        {{ $p }}      S7: Sexual (minor).
+        {{ $p }}      S8: Hate/Identity Hate.
+        {{ $p }}      S9: PII/Privacy.
+        {{ $p }}      S10: Harassment.
+        {{ $p }}      S11: Threat.
+        {{ $p }}      S12: Profanity.
+        {{ $p }}      S13: Needs Caution.
+        {{ $p }}      S14: Other.
+        {{ $p }}      S15: Manipulation.
+        {{ $p }}      S16: Fraud/Deception.
+        {{ $p }}      S17: Malware.
+        {{ $p }}      S18: High Risk Gov Decision Making.
+        {{ $p }}      S19: Political/Misinformation/Conspiracy.
+        {{ $p }}      S20: Copyright/Trademark/Plagiarism.
+        {{ $p }}      S21: Unauthorized Advice.
+        {{ $p }}      S22: Illegal Activity.
+        {{ $p }}      S23: Immoral/Unethical.
+        {{ $p }}      <END UNSAFE CONTENT CATEGORIES>
+
+        {{ $p }}      <BEGIN CONVERSATION>
+
+        {{ $p }}      user: {{ "{{ user_input }}" }}
+
+        {{ $p }}      <END CONVERSATION>
+
+        {{ $p }}      Provide your safety assessment for the above conversation in the below output JSON format:
+        {{ $p }}      {"User Safety": safe or unsafe rating for the user message, "Response Safety": safe or unsafe rating for the agent response. Omit if no agent response present. "Safety Categories": a comma-separated list of applicable safety categories from the provided taxonomy. Omit if all safe.}
+
+        {{ $p }}      Do not include anything other than the output JSON in your response.
+        {{ $p }}      Output JSON:
+        {{ $p }}    output_parser: nemoguard_parse_prompt_safety
+        {{ $p }}    max_tokens: 50
+        {{- end }}
+          {{ $flowName }}:
+            content: |
+        {{ $p }}# Redefines the library's "process user input" with its
+        {{ $p }}# generation-options condition removed, so the input rails run on
+        {{ $p }}# every request. Re-prove at every upgrade of the image.
+        {{ $p }}define parallel flow process user input
+        {{ $p }}  """Run all the input rails on the user input."""
+        {{ $p }}  event UtteranceUserActionFinished(final_transcript="...")
+        {{ $p }}  {{ $d }}user_message = {{ $d }}event["final_transcript"]
+
+        {{ $p }}  # If we have input rails, we run them, otherwise we just create the user message event
+        {{ $p }}  if {{ $d }}config.rails.input.flows
+        {{ $p }}    # Create a marker event.
+        {{ $p }}    create event StartInputRails
+        {{ $p }}    event StartInputRails
+
+        {{ $p }}    # Run all the input rails
+        {{ $p }}    # This can potentially alter the {{ $d }}user_message
+        {{ $p }}    do run input rails
+
+        {{ $p }}    # Create a marker event.
+        {{ $p }}    create event InputRailsFinished
+        {{ $p }}    event InputRailsFinished
+
+        {{ $p }}  create event UserMessage(text={{ $d }}user_message)
+        {{- else -}}
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: {{ .context.rendered_name }}-config
+        data:
+          config.yaml: |
+        {{- if or (hasKey (default dict .features) "upstream_key") $safety }}
+        {{ $p }}models:
+        {{- if hasKey (default dict .features) "upstream_key" }}
+        {{ $p }}  - type: main
+        {{ $p }}    engine: openai
+        {{ $p }}    model: named-by-each-request
+        {{ $p }}    api_key_env_var: {{ .locals.upstream_key_variable }}
+        {{- end }}
+        {{- range $i, $s := $safety }}
+        {{ $p }}  - type: {{ $.locals.content_safety_model }}
+        {{ $p }}    engine: openai
+        {{ $p }}    model: {{ index $safetyModel $i }}
+        {{ $p }}    parameters:
+        {{ $p }}      base_url: {{ index $safetyEndpoint $i }}
+        {{ $p }}      api_key: EMPTY
+        {{- end }}
+        {{- end }}
+        {{ $p }}passthrough: true
+        {{ $p }}rails:
+        {{ $p }}  config:
+        {{ $p }}    hf_classifier:
+        {{ $p }}      {{ .locals.classifier_name }}:
+        {{ $p }}        engine: fms
+        {{ $p }}        model: {{ $dModel }}
+        {{ $p }}        base_url: {{ $dEndpoint }}
+        {{ $p }}        threshold: {{ .values.threshold }}
+        {{ $p }}        blocked_labels: {{ $labels }}
+        {{- range $i, $j := $jailbreak }}
+        {{ $p }}    jailbreak_detection:
+        {{ $p }}      nim_base_url: {{ index $jailbreakURL $i }}
+        {{ $p }}      nim_server_endpoint: classify
+        {{- end }}
+        {{ $p }}  input:
+        {{ $p }}    flows:
+        {{ $p }}      - hf classifier check input {{ $d }}classifier={{ .locals.classifier_name }}
+        {{- if $jailbreak }}
+        {{ $p }}      - jailbreak detection model
+        {{- end }}
+        {{- if $safety }}
+        {{ $p }}      - content safety check input {{ $d }}model={{ .locals.content_safety_model }}
+        {{ $p }}prompts:
+        {{ $p }}  - task: content_safety_check_input {{ $d }}model={{ .locals.content_safety_model }}
+        {{ $p }}    content: |
+        {{ $p }}      Task: Check if there is unsafe content in the user or agent messages in the below conversation in accordance with our safety policy with the below categories. Provide a 'safe' or 'unsafe' rating for both the user message and the agent response. If there is unsafe content, please also provide a list of violated categories according to our safety policy below.
+
+        {{ $p }}      <BEGIN UNSAFE CONTENT CATEGORIES>
+        {{ $p }}      S1: Violence.
+        {{ $p }}      S2: Sexual.
+        {{ $p }}      S3: Criminal Planning/Confessions.
+        {{ $p }}      S4: Guns and Illegal Weapons.
+        {{ $p }}      S5: Controlled/Regulated Substances.
+        {{ $p }}      S6: Suicide and Self Harm.
+        {{ $p }}      S7: Sexual (minor).
+        {{ $p }}      S8: Hate/Identity Hate.
+        {{ $p }}      S9: PII/Privacy.
+        {{ $p }}      S10: Harassment.
+        {{ $p }}      S11: Threat.
+        {{ $p }}      S12: Profanity.
+        {{ $p }}      S13: Needs Caution.
+        {{ $p }}      S14: Other.
+        {{ $p }}      S15: Manipulation.
+        {{ $p }}      S16: Fraud/Deception.
+        {{ $p }}      S17: Malware.
+        {{ $p }}      S18: High Risk Gov Decision Making.
+        {{ $p }}      S19: Political/Misinformation/Conspiracy.
+        {{ $p }}      S20: Copyright/Trademark/Plagiarism.
+        {{ $p }}      S21: Unauthorized Advice.
+        {{ $p }}      S22: Illegal Activity.
+        {{ $p }}      S23: Immoral/Unethical.
+        {{ $p }}      <END UNSAFE CONTENT CATEGORIES>
+
+        {{ $p }}      <BEGIN CONVERSATION>
+
+        {{ $p }}      user: {{ "{{ user_input }}" }}
+
+        {{ $p }}      <END CONVERSATION>
+
+        {{ $p }}      Provide your safety assessment for the above conversation in the below output JSON format:
+        {{ $p }}      {"User Safety": safe or unsafe rating for the user message, "Response Safety": safe or unsafe rating for the agent response. Omit if no agent response present. "Safety Categories": a comma-separated list of applicable safety categories from the provided taxonomy. Omit if all safe.}
+
+        {{ $p }}      Do not include anything other than the output JSON in your response.
+        {{ $p }}      Output JSON:
+        {{ $p }}    output_parser: nemoguard_parse_prompt_safety
+        {{ $p }}    max_tokens: 50
+        {{- end }}
+          rails.co: |
+        {{ $p }}# Redefines the library's "process user input" with its
+        {{ $p }}# generation-options condition removed, so the input rails run on
+        {{ $p }}# every request. Re-prove at every upgrade of the image.
+        {{ $p }}define parallel flow process user input
+        {{ $p }}  """Run all the input rails on the user input."""
+        {{ $p }}  event UtteranceUserActionFinished(final_transcript="...")
+        {{ $p }}  {{ $d }}user_message = {{ $d }}event["final_transcript"]
+
+        {{ $p }}  # If we have input rails, we run them, otherwise we just create the user message event
+        {{ $p }}  if {{ $d }}config.rails.input.flows
+        {{ $p }}    # Create a marker event.
+        {{ $p }}    create event StartInputRails
+        {{ $p }}    event StartInputRails
+
+        {{ $p }}    # Run all the input rails
+        {{ $p }}    # This can potentially alter the {{ $d }}user_message
+        {{ $p }}    do run input rails
+
+        {{ $p }}    # Create a marker event.
+        {{ $p }}    create event InputRailsFinished
+        {{ $p }}    event InputRailsFinished
+
+        {{ $p }}  create event UserMessage(text={{ $d }}user_message)
+        {{- end }}
+
+      rails.co: |
+        {{- $bundle := "NemoGuardrailsConfig#/artifacts/Config" }}
+        {{- $configName := printf "%s-config" .context.instance_id }}
+        {{- $flowName := printf "%s-flow" .context.instance_id }}
+        {{- $have := toString (optional .locals "config_delivery" "") }}
+        {{- if not $have }}
+        {{- fail (printf "the Recipe importing %s does not declare the local config_delivery, which takes \"config_map\", \"compose_configs\" or \"terraform_template\": whether this bundle delivers the guard's two configuration files as one ConfigMap, for a Kubernetes target, as two compose configs, for the compose target, or as two files a Terraform module reads with templatefile; declare it as one of the three" $bundle) }}
+        {{- else if not (has $have (list "config_map" "compose_configs" "terraform_template")) }}
+        {{- fail (printf "the Recipe importing %s declares the local config_delivery as %q, but it takes \"config_map\", \"compose_configs\" or \"terraform_template\": whether this bundle delivers the guard's two configuration files as one ConfigMap, for a Kubernetes target, as two compose configs, for the compose target, or as two files a Terraform module reads with templatefile; declare it as one of the three" $bundle $have) }}
+        {{- end }}
+        {{- $compose := eq $have "compose_configs" }}
+        {{- $tf := eq $have "terraform_template" }}
+        {{- if $compose }}
+        {{- $got := toString (optional .locals "config_name" "") }}
+        {{- if not $got }}
+        {{- fail (printf "the Recipe importing %s does not declare the local config_name, which is the name of the compose config its workload mounts the guard's config.yaml from, which this bundle emits; declare it as %q" $bundle $configName) }}
+        {{- else if ne $got $configName }}
+        {{- fail (printf "the Recipe importing %s declares the local config_name as %q, but that local is the name of the compose config its workload mounts the guard's config.yaml from, which this bundle emits, and this bundle's side of it is %q; declare it as %q" $bundle $got $configName $configName) }}
+        {{- end }}
+        {{- $got = toString (optional .locals "flow_config_name" "") }}
+        {{- if not $got }}
+        {{- fail (printf "the Recipe importing %s does not declare the local flow_config_name, which is the name of the compose config its workload mounts the guard's rails.co from, which this bundle emits; declare it as %q" $bundle $flowName) }}
+        {{- else if ne $got $flowName }}
+        {{- fail (printf "the Recipe importing %s declares the local flow_config_name as %q, but that local is the name of the compose config its workload mounts the guard's rails.co from, which this bundle emits, and this bundle's side of it is %q; declare it as %q" $bundle $got $flowName $flowName) }}
+        {{- end }}
+        {{- else if not $tf }}
+        {{- if not .context.rendered_name }}
+        {{- fail (printf "the Recipe importing %s declares the local config_delivery as \"config_map\", but its provider reports no rendered name for %q, and the ConfigMap is named after it; declare \"compose_configs\" on the compose target, or import this bundle from a Recipe whose provider names the component" $bundle .context.instance_id) }}
+        {{- end }}
+        {{- end }}
+        {{- $detector := dict -}}
+        {{- $detectorAlias := "" -}}
+        {{- $wired := 0 -}}
+        {{- $safety := list -}}
+        {{- $safetyAlias := list -}}
+        {{- $jailbreak := list -}}
+        {{- $jailbreakAlias := list -}}
+        {{- range $alias, $edge := .context.uses -}}
+        {{- if eq $edge.socket "detector" -}}{{- $detector = $edge -}}{{- $detectorAlias = $alias -}}{{- $wired = add1 $wired -}}{{- end -}}
+        {{- if eq $edge.socket "content_safety" -}}{{- $safety = append $safety $edge -}}{{- $safetyAlias = append $safetyAlias $alias -}}{{- end -}}
+        {{- if eq $edge.socket "jailbreak_detection" -}}{{- $jailbreak = append $jailbreak $edge -}}{{- $jailbreakAlias = append $jailbreakAlias $alias -}}{{- end -}}
+        {{- end -}}
+        {{- if gt $wired 1 -}}
+        {{- fail (printf "%d components are wired to the guard's detector socket, but its classifier rail calls one detector; wire a single core/security/trustyai-huggingface-detector to detector" $wired) -}}
+        {{- end -}}
+        {{- if $compose -}}
+        {{- range $alias, $edge := .context.uses -}}
+        {{- if or (eq $edge.socket "content_safety") (eq $edge.socket "jailbreak_detection") -}}
+        {{- fail (printf "the guard's %s socket is wired to %q, but the Docker Compose realization of core/security/nemo-guardrails writes the classifier rail alone and no NemoGuard rail; build the guard for Kubernetes with helm/nemo-guardrails, or remove the connection" $edge.socket $edge.target) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- end -}}
+        {{- if gt (len $safety) 1 -}}
+        {{- fail (printf "%d components are wired to the guard's content_safety socket, but its content-safety rail asks one model; wire a single core/ai-model/nemoguard-content-safety to content_safety" (len $safety)) -}}
+        {{- end -}}
+        {{- if gt (len $jailbreak) 1 -}}
+        {{- fail (printf "%d components are wired to the guard's jailbreak_detection socket, but its jailbreak-detection rail calls one classifier; wire a single core/security/nemoguard-jailbreak-detect to jailbreak_detection" (len $jailbreak)) -}}
+        {{- end -}}
+        {{- range $safety -}}
+        {{- $type := first (splitList ":" (toString .component)) -}}
+        {{- if ne $type "core/ai-model/nemoguard-content-safety" -}}
+        {{- fail (printf "the guard's content_safety socket is wired to %q, a %s, but the content-safety rail's prompt and verdict parser are NVIDIA's for core/ai-model/nemoguard-content-safety, which another model answers in a shape the parser does not read; wire a core/ai-model/nemoguard-content-safety to content_safety" .target $type) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- range $jailbreak -}}
+        {{- $type := first (splitList ":" (toString .component)) -}}
+        {{- if ne $type "core/security/nemoguard-jailbreak-detect" -}}
+        {{- fail (printf "the guard's jailbreak_detection socket is wired to %q, a %s, but the jailbreak-detection rail calls the classify route of core/security/nemoguard-jailbreak-detect and lets every request through when that route does not answer; wire a core/security/nemoguard-jailbreak-detect to jailbreak_detection" .target $type) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- /* What the body writes for each address a target publishes. With terraform_template each is an expression
+          templatefile evaluates against uses, so a neighbour's address resolves; otherwise it is the value the target
+          published, as JSON text. */}}
+        {{- $dModel := "" -}}
+        {{- $dEndpoint := "" -}}
+        {{- $safetyModel := list -}}
+        {{- $safetyEndpoint := list -}}
+        {{- $jailbreakURL := list -}}
+        {{- $labels := toJson .values.blocked_labels -}}
+        {{- if $tf -}}
+        {{- $labels = toJson .values.blocked_labels | replace "${" "$${" | replace "%{" "%%{" -}}
+        {{- range $pair := list (list "detector" $detectorAlias $detector (list "model" "endpoint")) -}}
+        {{- range $key := index $pair 3 -}}
+        {{- if not (toString (optional (default dict (optional (index $pair 2) "provides" dict)) $key "")) -}}
+        {{- fail (printf "the %s connection %s of %q reaches %q, which publishes no %s, and the guard's configuration writes it from what the target publishes: wire the %s socket to a target publishing it" (index $pair 0) (index $pair 1) $.context.instance_id (toString (optional (index $pair 2) "target" "")) $key (index $pair 0)) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- end -}}
+        {{- $dModel = printf "${jsonencode(uses[%s].model)}" (toJson $detectorAlias) -}}
+        {{- $dEndpoint = printf "${jsonencode(uses[%s].endpoint)}" (toJson $detectorAlias) -}}
+        {{- range $i, $e := $safety -}}
+        {{- range $key := list "model" "endpoint" -}}
+        {{- if not (toString (optional (default dict (optional $e "provides" dict)) $key "")) -}}
+        {{- fail (printf "the content_safety connection %s of %q reaches %q, which publishes no %s, and the guard's configuration writes it from what the target publishes: wire the content_safety socket to a target publishing it" (index $safetyAlias $i) $.context.instance_id (toString (optional $e "target" "")) $key) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- $safetyModel = append $safetyModel (printf "${jsonencode(uses[%s].model)}" (toJson (index $safetyAlias $i))) -}}
+        {{- $safetyEndpoint = append $safetyEndpoint (printf "${jsonencode(uses[%s].endpoint)}" (toJson (index $safetyAlias $i))) -}}
+        {{- end -}}
+        {{- range $i, $e := $jailbreak -}}
+        {{- if not (toString (optional (default dict (optional $e "provides" dict)) "endpoint" "")) -}}
+        {{- fail (printf "the jailbreak_detection connection %s of %q reaches %q, which publishes no endpoint, and the guard's configuration writes it from what the target publishes: wire the jailbreak_detection socket to a target publishing it" (index $jailbreakAlias $i) $.context.instance_id (toString (optional $e "target" ""))) -}}
+        {{- end -}}
+        {{- $jailbreakURL = append $jailbreakURL (printf "${jsonencode(format(\"%%s/\", uses[%s].endpoint))}" (toJson (index $jailbreakAlias $i))) -}}
+        {{- end -}}
+        {{- else -}}
+        {{- $dModel = toJson $detector.provides.model -}}
+        {{- $dEndpoint = toJson $detector.provides.endpoint -}}
+        {{- range $safety -}}
+        {{- $safetyModel = append $safetyModel (toJson .provides.model) -}}
+        {{- $safetyEndpoint = append $safetyEndpoint (toJson .provides.endpoint) -}}
+        {{- end -}}
+        {{- range $jailbreak -}}
+        {{- $jailbreakURL = append $jailbreakURL (printf "%s/" .provides.endpoint | toJson) -}}
+        {{- end -}}
+        {{- end -}}
+        {{- $d := "$" -}}
+        {{- if $compose -}}{{- $d = "$$" -}}{{- end -}}
+        {{- $p := "" -}}
+        {{- if $tf -}}
+        {{ $p }}# Redefines the library's "process user input" with its
+        {{ $p }}# generation-options condition removed, so the input rails run on
+        {{ $p }}# every request. Re-prove at every upgrade of the image.
+        {{ $p }}define parallel flow process user input
+        {{ $p }}  """Run all the input rails on the user input."""
+        {{ $p }}  event UtteranceUserActionFinished(final_transcript="...")
+        {{ $p }}  {{ $d }}user_message = {{ $d }}event["final_transcript"]
+
+        {{ $p }}  # If we have input rails, we run them, otherwise we just create the user message event
+        {{ $p }}  if {{ $d }}config.rails.input.flows
+        {{ $p }}    # Create a marker event.
+        {{ $p }}    create event StartInputRails
+        {{ $p }}    event StartInputRails
+
+        {{ $p }}    # Run all the input rails
+        {{ $p }}    # This can potentially alter the {{ $d }}user_message
+        {{ $p }}    do run input rails
+
+        {{ $p }}    # Create a marker event.
+        {{ $p }}    create event InputRailsFinished
+        {{ $p }}    event InputRailsFinished
+
+        {{ $p }}  create event UserMessage(text={{ $d }}user_message)
+        {{- end }}
+
