@@ -1,0 +1,336 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: livekit-server-ecs
+  version: 1.0.0
+  # The packaged LiveKit server is Apache-2.0.
+  license: Apache-2.0
+  description: >
+    A LiveKit media server as one Amazon ECS service on Fargate keeping one
+    task of the upstream livekit-server image running, at the smallest Fargate
+    size meeting infra.compute, on the catalog's shared Amazon ECS body.
+    Clients open their WebSocket signalling session on infra.port and
+    exchange media with the task over WebRTC on the multiplexed UDP port or
+    the UDP range, with the TCP port beside it. Reach for it in an AWS account
+    with an ECS cluster and a VPC: the cluster, subnets, security groups and
+    execution role are the operator's, each required under infra.overrides.
+
+    The key pair is one line, <api_key>: <secret>, which Amazon ECS reads
+    into LIVEKIT_KEYS from the key LIVEKIT_KEYS of the AWS Secrets Manager
+    secret a core/referenced-secret at api_secret names; any other filling is
+    refused. A Redis-protocol store wired to state_store gives the server its
+    store address; another store is refused.
+
+    It publishes host from infra.overrides.host, the name the operator points
+    at an address answering on the signalling port, such as a load balancer
+    whose target group target_group_arn names; unset, host is empty. Media
+    travels to the task's own private address, which the server announces, so
+    peers inside the VPC whose traffic the security groups admit reach it,
+    and no load balancer carries it. A core/public-ingress attachment and an
+    infra.overrides key this Recipe does not read are refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/messaging/livekit-server:1.0.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   cluster             - string (config.cluster), required
+  #   subnet_ids          - []string (config.subnet_ids), required
+  #   vpc_security_groups - []string (config.security_groups), required
+  #   execution_role_arn  - string (config.execution_role_arn), required
+  #   task_role_arn       - string (config.task_role_arn)
+  #   assign_public_ip    - bool (config.assign_public_ip; default false)
+  #   target_group_arn    - string (config.target_group_arn)
+  #   awslogs_group       - string (config.awslogs_group)
+  #   host                - string (published as provides.host; not passed to the body)
+  #
+  # host is read into the local operator_host; every other key is passed to
+  # the key of the body's config named in brackets, which EcsFargateModule's
+  # Service body documents. Each is read as terraform/server-ecs reads it,
+  # under the same name, host as terraform/valkey-elasticache and the other
+  # Recipes publishing an address read it: the cluster, the network, the roles
+  # and the load balancer are provisioned outside this Release, and this
+  # Recipe never chooses one for the operator. The execution role is what
+  # Amazon ECS pulls the image with, reads the key pair's secret with, and
+  # writes the container's logs to awslogs_group with, so the operator allows
+  # it secretsmanager:GetSecretValue on that secret; no IAM policy is emitted.
+  # target_group_arn registers each task's signalling port, infra.port, with a
+  # target group of the operator's load balancer, whose listener and health
+  # check are the operator's: the signalling session is a WebSocket over
+  # HTTP, which an Application Load Balancer's or a Network Load Balancer's
+  # target group carries. Any other infra.overrides key halts the build, by
+  # the assertion overrides_known below, since EcsFargateArguments refuses no
+  # key it does not read.
+  #
+  # The ports. The container maps infra.port over TCP, the signalling port,
+  # and the local additional_ports below maps the media ports beside it, as
+  # helm/livekit-server declares them: infra.rtc_tcp_port over TCP; over UDP
+  # either infra.rtc_udp_port, the multiplexed port, or, where both
+  # infra.rtc_port_range_start and infra.rtc_port_range_end carry a value, the
+  # range between them as one mapping; and 6789 over TCP while
+  # values.metrics_enabled is true. EcsFargateArguments refuses a port mapped
+  # twice for one protocol, the signalling port among them, a range whose
+  # first port is not below its last, and more than 100 ranges, naming the
+  # local. None of the media ports is registered with a load balancer: the
+  # target group serves the signalling port alone.
+  #
+  # Where the media goes. The configuration below turns the server's
+  # discovery of an external address off, as helm/livekit-server does, so the
+  # server announces its own interface's address as its WebRTC host
+  # candidates, and on Fargate's awsvpc network mode that is the task's own
+  # private address. Measured with the image this Component pins, on a
+  # container network where the server had one interface at its own address:
+  # every candidate it sent was a host candidate at that address, on
+  # infra.rtc_udp_port over UDP and infra.rtc_tcp_port over TCP, and a peer on
+  # the same network subscribed to published audio and video with no loss.
+  # That Fargate gives the task no other interface is unverified, as no build
+  # reaches a running task. So media reaches the peers that reach the task's
+  # private address, inside the VPC and where the security groups
+  # vpc_security_groups names admit them, as helm/livekit-server's reach the
+  # peers inside the cluster; a client outside the VPC opens its signalling
+  # session through the operator's load balancer and then reaches no media
+  # path. Nothing is created to carry media to it.
+  #
+  # The address. The Amazon ECS body outputs the service's name and ARN and
+  # no address, so the address a client opens its signalling session at is
+  # the operator's deterministic pointer: infra.overrides.host, a DNS name or
+  # an IP literal alone, which the operator points outside the Release at an
+  # address answering on infra.port, such as the operator's load balancer
+  # with a listener forwarding to the target group target_group_arn names.
+  # host publishes that name, port infra.port, protocol ws and api_key
+  # values.api_key, as helm/livekit-server publishes its Service.
+  # metrics_endpoint is http://<host>:6789/metrics, an IPv6 literal written in
+  # brackets there, while values.metrics_enabled is true and host is set: port
+  # 6789 is mapped on the task and registered with no load balancer, so that
+  # address answers only where the operator's name reaches the task's port
+  # 6789. The compiler pipes the name as text and looks nothing up, and this
+  # Recipe emits no DNS record for it. While the Release sets no host, host,
+  # and metrics_endpoint with it, are empty.
+  #
+  # The key pair. The server reads its API key and secret from LIVEKIT_KEYS,
+  # one line <api_key>: <secret>, where helm/livekit-server passes the same
+  # line as an argument composed from values.api_key and the secret the
+  # runtime expands into it. Amazon ECS expands no variable inside a command,
+  # and no route composes a value with a credential, so the operator's AWS
+  # Secrets Manager secret holds the whole line under the key LIVEKIT_KEYS,
+  # and a core/referenced-secret at api_secret, its values.key LIVEKIT_KEYS,
+  # delivers it: EcsFargateArguments writes the variable LIVEKIT_KEYS, read by
+  # Amazon ECS from <secret ARN>:LIVEKIT_KEYS:: when a task starts, so the
+  # line is never written into the configuration or the Terraform state. Any
+  # other attachment at api_secret, or another key, would leave the server
+  # with no key pair, and is refused by the assertion
+  # api_secret_reaches_livekit_keys below. The identifier half of the line is
+  # the operator's and is not checked against values.api_key, which provides
+  # publishes, since the build never reads a secret: the operator keeps the
+  # two equal. A SIP bridge or another consumer wired to this server presents
+  # the secret half alone as the credential of its connection, so the
+  # operator's secret holds that half as well, under a key of its own: two
+  # keys of one secret, or two secrets, which nothing in the configuration
+  # makes agree.
+  #
+  # The store. The server reads the address of its Redis-protocol store as
+  # one value, <host>:<port>, in its configuration, which no shared default
+  # composes, so the configuration below travels as the artifact
+  # livekit-config, which writes the host and the port the state_store
+  # connection's target publishes as ${uses["<alias>"].host} and
+  # ${uses["<alias>"].port}; the Service body reads it with templatefile
+  # against uses, where a neighbour's reference resolves. A target publishing
+  # protocol redis-tls or valkey-tls is reached over TLS, checked against the
+  # image's trust store; a target publishing a protocol other than redis,
+  # valkey, redis-tls and valkey-tls, such as a DynamoDB table or a Memcached
+  # cache, which the socket's selector admits, a second state_store
+  # connection, and a target publishing no host or no port each halt the
+  # build where the artifact renders, naming the connection, since the
+  # server speaks the Redis protocol to one store. A server_ca on the
+  # connection halts in EcsFargateArguments, which delivers a secret a
+  # connection carries only at a slot socket_secret_env names, and no file
+  # reaches a Fargate container to hold the authority. With no store wired
+  # the configuration names none, and the server keeps room state in memory,
+  # as the Component's one replica does. While the route renders, the body's
+  # config also carries uses, so a target publishing a key it declares
+  # sensitive halts the build (E0291), as the terraform provider refuses to
+  # write such a value into a module input; no Component the state_store
+  # socket admits publishes one.
+  #
+  # Public ingress. core/public-ingress publishes a server at a host name on
+  # the internet through the operator's Application Load Balancer, and the
+  # media path stays at the task's private address, so a client reaching the
+  # published name would open a signalling session and reach no media. This
+  # Recipe declares no native_ingress and no listener keys, and a
+  # core/public-ingress attachment halts the build by the assertion
+  # public_ingress_not_served below.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.api_key, published; values.metrics_enabled, as the
+  #     metrics port in the configuration, its mapping and metrics_endpoint;
+  #     infra.engine_version as the tag of the livekit-server image, which
+  #     infra.image replaces where the Release sets it; infra.port,
+  #     infra.rtc_tcp_port, infra.rtc_udp_port, infra.rtc_port_range_start,
+  #     infra.rtc_port_range_end and infra.log_level, in the configuration
+  #     and the mappings as above; infra.compute.cpu and infra.compute.memory
+  #     as the Fargate size EcsFargateArguments#/mappings/ServiceArguments
+  #     chooses; the overrides above; the state_store connection and the
+  #     api_secret slot, as above; env entries of an inject block, each a
+  #     variable the server does not read; and a core/referenced-secret
+  #     attachment on the component beside api_secret, one more variable, and
+  #     a core/referenced-secret-set attachment, one more for each key it
+  #     lists, each read from the AWS Secrets Manager secret it names.
+  #   refused — an attachment at api_secret other than a
+  #     core/referenced-secret naming LIVEKIT_KEYS, a core/public-ingress
+  #     attachment, an infra.overrides key this Recipe does not read and a
+  #     host that is no bare DNS name or IP literal, by the assertions below;
+  #     a store that does not speak the Redis protocol, a second store and a
+  #     store publishing no host or no port, where the artifact
+  #     livekit-config renders; infra.replicas, which the Component does not
+  #     declare, so aggrega pull refuses it by name, and EcsFargateArguments
+  #     renders the service's desired count as 1, as helm/livekit-server runs
+  #     one replica; and, by EcsFargateArguments, a server_ca on the store
+  #     connection, a port mapped twice, infra.published_port, a Docker
+  #     Compose setting, a size no Fargate task size meets, a component name
+  #     Amazon ECS does not take, a file, arg or custom-mechanism inject
+  #     entry, a variable another source delivers, and a referenced secret
+  #     naming no Secrets Manager secret's ARN.
+  #   not read — nothing else: the Component declares no other value or infra
+  #     key.
+  #
+  # The probes. helm/livekit-server asks the server's health check at / on
+  # infra.port for readiness and opens a TCP connection to it for liveness.
+  # EcsFargateArguments refuses a probe on Amazon ECS, which runs a container
+  # health check as a command inside the container, so none is declared; the
+  # health check of the target group the tasks register with decides when a
+  # load balancer sends a task sessions, and an HTTP check of / on
+  # infra.port asks what helm/livekit-server's readiness probe asks.
+  locals:
+    # The locals EcsFargateArguments reads. DELIBERATE NEAR-DUPLICATE: the
+    # same facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import;
+    # helm/livekit-server is their source, the image, the ports and the
+    # configuration it delivers, and a change to one is made to each. The
+    # port is infra.port; no own value or connection key is delivered as it
+    # is published, no connection carries a credential, and no probe and no
+    # GPU, which EcsFargateArguments refuses on Amazon ECS.
+    default_image: 'livekit/livekit-server:{{ .infra.engine_version }}'
+    # The server's whole configuration, the text of the artifact below. A
+    # variable an inject block delivers as well halts the build, naming both.
+    artifact_env: '{"LIVEKIT_CONFIG": "livekit-config"}'
+    # The media ports beside the signalling port, as "The ports" above sets
+    # out: the TCP port, the multiplexed UDP port or the UDP range, and the
+    # metrics port while the metrics are on.
+    additional_ports: '[{"port": {{ .infra.rtc_tcp_port }}, "protocol": "tcp"}, {{ if and .infra.rtc_port_range_start .infra.rtc_port_range_end }}{"port_range": "{{ .infra.rtc_port_range_start }}-{{ .infra.rtc_port_range_end }}", "protocol": "udp"}{{ else }}{"port": {{ .infra.rtc_udp_port }}, "protocol": "udp"}{{ end }}{{ if .values.metrics_enabled }}, {"port": 6789, "protocol": "tcp"}{{ end }}]'
+    # The name the Release gives the server under infra.overrides.host, or
+    # empty while it gives none. Only a string is read here; any other value
+    # is refused by the assertion below rather than published.
+    operator_host: '{{ $h := optional (optional .infra "overrides" dict) "host" "" }}{{ if typeIs "string" $h }}{{ $h }}{{ end }}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "cluster" "subnet_ids" "vpc_security_groups" "execution_role_arn" "task_role_arn" "assign_public_ip" "target_group_arn" "awslogs_group" "host" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads cluster, subnet_ids, vpc_security_groups, execution_role_arn, task_role_arn, assign_public_ip, target_group_arn, awslogs_group and host from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    api_secret_reaches_livekit_keys: >-
+      {{- with optional (default dict .features) "api_secret" dict -}}
+      {{- $type := first (splitList ":" (toString (optional . "type" ""))) -}}
+      {{- $key := toString (optional (optional . "values" dict) "key" "") -}}
+      {{- if not (and (eq $type "core/referenced-secret") (eq $key "LIVEKIT_KEYS")) -}}
+      {{- fail (printf "the api_secret slot of %q holds a %s attachment naming values.key %q, and the server reads its key pair from LIVEKIT_KEYS alone, the one line <api_key>: <secret>, which this realization delivers only from a core/referenced-secret naming values.key LIVEKIT_KEYS, read by Amazon ECS from the key LIVEKIT_KEYS of the AWS Secrets Manager secret it names; any other attachment would leave the server with no key pair. Attach core/referenced-secret at api_secret with values.key LIVEKIT_KEYS, naming a secret whose key LIVEKIT_KEYS holds that line" $.metadata.instance_id $type $key) -}}
+      {{- end -}}
+      {{- end -}}
+    public_ingress_not_served: >-
+      {{- range $name, $a := (default dict .features) -}}
+      {{- if eq (first (splitList ":" (toString (optional $a "type" "")))) "core/public-ingress" -}}
+      {{- fail (printf "core/public-ingress attachment %q on %q publishes its signalling port at a host name through the operator's Application Load Balancer, and the server's media travels to the task's own private address, which that route does not carry, so a client reaching the name would open a session and reach no media: remove the attachment, and reach the server from inside the VPC, its signalling through the target group infra.overrides.target_group_arn names" $name $.metadata.instance_id) -}}
+      {{- end -}}
+      {{- end -}}
+    operator_host_is_bare: >-
+      {{- $h := optional (optional .infra "overrides" dict) "host" "" -}}
+      {{- if not (kindIs "invalid" $h) -}}
+      {{- $bare := typeIs "string" $h -}}
+      {{- if $bare }}{{ $bare = not (or (regexMatch `[/@\s]` $h) (eq (len (splitList ":" $h)) 2) (contains "]:" $h)) }}{{ end -}}
+      {{- if not $bare -}}
+      {{- fail (printf `infra.overrides.host is the address a client of this server reaches it at, given as a DNS name or an IP literal alone, and "%v" is not one: set it in the Release to the bare name, with no scheme, path, user or port — the port is infra.port` $h) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the task definition, its container's variables, the
+    # key pair Amazon ECS reads from AWS Secrets Manager among them, and the
+    # service.
+    service:
+      $import: EcsFargateModule:1.2.0#/artifacts/Service
+    # The value of LIVEKIT_CONFIG: the server's configuration, as
+    # helm/livekit-server writes it, the store's address written as
+    # references into uses, which the body resolves. One state_store
+    # connection at most, its target speaking the Redis protocol and
+    # publishing a host and a port, as "The store" above sets out.
+    livekit-config: |
+      {{- $stores := list -}}
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "state_store" }}{{ $stores = append $stores $alias }}{{ end }}{{ end -}}
+      {{- if gt (len $stores) 1 -}}
+      {{- fail (printf "core/messaging/livekit-server %q composes its store address from the one store its state_store socket reaches, and the connections %s reach it there: keep one of them" .context.instance_id (join " and " $stores)) -}}
+      {{- end -}}
+      {{- $store := "" }}{{ $storeTLS := false -}}
+      {{- range $alias := $stores -}}
+      {{- $edge := index $.context.uses $alias -}}
+      {{- $published := default dict (optional $edge "provides" dict) -}}
+      {{- $proto := toString (optional $published "protocol" "") -}}
+      {{- if not (has $proto (list "redis" "valkey" "redis-tls" "valkey-tls")) -}}
+      {{- fail (printf "the state_store connection %s of %q reaches %q, which publishes protocol %s, and the LiveKit server speaks the Redis protocol, to a store publishing redis or valkey, or redis-tls or valkey-tls over TLS: wire the state_store socket to such a store" $alias $.context.instance_id (toString (optional $edge "target" "")) (default "none" $proto)) -}}
+      {{- end -}}
+      {{- range $key := list "host" "port" -}}
+      {{- if not (toString (optional $published $key "")) -}}
+      {{- fail (printf "the state_store connection %s of %q reaches a target publishing no %s, and the server's store address is <host>:<port> of that store: wire the socket to a store publishing both" $alias $.context.instance_id $key) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- $store = $alias }}{{ $storeTLS = hasSuffix "-tls" $proto -}}
+      {{- end -}}
+      {{- $mediaRange := and .infra.rtc_port_range_start .infra.rtc_port_range_end -}}
+      port: {{ .infra.port }}
+      log_level: {{ .infra.log_level }}
+      rtc:
+        tcp_port: {{ .infra.rtc_tcp_port }}
+      {{- if $mediaRange }}
+        port_range_start: {{ .infra.rtc_port_range_start }}
+        port_range_end: {{ .infra.rtc_port_range_end }}
+      {{- else }}
+        udp_port: {{ .infra.rtc_udp_port }}
+      {{- end }}
+        use_external_ip: false
+      {{- with $store }}
+      redis:
+        address: "${uses["{{ . }}"].host}:${uses["{{ . }}"].port}"
+      {{- if $storeTLS }}
+        tls:
+          enabled: true
+      {{- end }}
+      {{- end }}
+      {{- if .values.metrics_enabled }}
+      prometheus:
+        port: 6789
+      {{- end }}
+
+  # The address the operator gives under infra.overrides.host, as "The
+  # address" above sets out: an empty host while it gives none.
+  provides:
+    host: "{{ .locals.operator_host }}"
+    port: "{{ .infra.port }}"
+    protocol: "ws"
+    api_key: "{{ .values.api_key }}"
+    metrics_endpoint: '{{ if .values.metrics_enabled }}{{ with .locals.operator_host }}http://{{ if and (contains ":" .) (not (hasPrefix "[" .)) }}[{{ . }}]{{ else }}{{ . }}{{ end }}:6789/metrics{{ end }}{{ end }}'
+
+  valuesMapping:
+    $import: EcsFargateArguments:1.2.0#/mappings/ServiceArguments
