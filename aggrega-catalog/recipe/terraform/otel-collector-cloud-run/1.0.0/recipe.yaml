@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: otel-collector-cloud-run
+  version: 1.0.0
+  license: Apache-2.0
+  description: >
+    The OpenTelemetry Collector, contrib distribution, as one Cloud Run
+    service running otel/opentelemetry-collector-contrib at
+    infra.engine_version, receiving OTLP over gRPC on infra.otlp_grpc_port,
+    one instance sized from infra.compute, on the catalog's shared Cloud Run
+    body. Reach for it in a Google Cloud project with a VPC network: the
+    project, region, network and service account are the operator's, each
+    required under infra.overrides.
+
+    Its configuration, from the OtelCollectorConfig bundle, is mounted from a
+    Secret Manager secret at /etc/otelcol-contrib/config.yaml, the file the
+    image's own command reads: one pipeline each for traces, metrics and
+    logs, each ending in an exporter for every backend wired to its socket,
+    at the address that backend publishes, or in the debug exporter. Cloud
+    Run sends requests to one container port, the gRPC one, so the OTLP HTTP
+    listener's address is published empty and values.metrics_enabled true
+    is refused by name.
+
+    Its ingress is internal, and Cloud Run checks every request for the Cloud
+    Run Invoker role; core/public-ingress, bound to
+    terraform/public-ingress-cloud-run, publishes it through a load balancer.
+    It publishes the service's host, port 443, protocol grpc and its https
+    endpoint. An infra.overrides key this Recipe does not read is refused by
+    name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/observability/otel-collector:1.0.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's Service body documents, and each is read as
+  # terraform/server-cloud-run reads it, under the same name: the project,
+  # the network and the identity the service runs as are provisioned outside
+  # this Release, and this Recipe never chooses one for the operator.
+  # private_network is the network's resource link,
+  # projects/<project>/global/networks/<name>; egress to a private address
+  # goes through it by Direct VPC egress, the way the collector reaches a
+  # backend at a private address in the network. service_account is the
+  # email of the account the collector runs as, and it reads the secret
+  # holding the configuration, so the operator grants it the Secret Manager
+  # Secret Accessor role on it; no IAM binding is emitted. Any other
+  # infra.overrides key halts the build, by the assertion below, since
+  # CloudRunArguments refuses no key it does not read.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the locals native_ingress, project_id and region, each written as
+  # terraform/server-cloud-run writes it.
+  #
+  # Who reaches the server. The service's ingress is internal, fixed in the
+  # body, and Cloud Run checks every request for the Cloud Run Invoker role,
+  # which this Recipe grants to nobody. An OTLP exporter sends its data with
+  # no identity token unless its producer adds one, so a producer's exports
+  # are refused until the operator grants the role to the identities that
+  # send, or a core/public-ingress attachment, bound to
+  # terraform/public-ingress-cloud-run, publishes the server at the
+  # attachment's host name through an external Application Load Balancer
+  # that FeatureRecipe renders from the locals project_id and region; the
+  # Service body then opens the service's ingress to the load balancer and
+  # grants allUsers the Cloud Run Invoker role, since the load balancer
+  # forwards each request without an identity token. A working installation
+  # whose producers add no token therefore attaches core/public-ingress. The
+  # receiver authenticates no sender, so with that attachment anyone
+  # reaching the host name can send telemetry through the collector to its
+  # backends. Cloud Run counts a call from another Cloud Run service at the
+  # run.app address as internal only where it travels through the VPC
+  # network (Cloud Run's private networking documentation), which the
+  # operator arranges with Private Google Access and DNS resolving run.app to
+  # private.googleapis.com.
+  #
+  # gRPC through Cloud Run. Cloud Run sends requests to the container over
+  # HTTP/1 unless the container's port is named for HTTP/2 end to end, "with
+  # the exception of native gRPC traffic, which requires HTTP/2 to function
+  # correctly", and asks for HTTP/2 end to end where a service uses streaming
+  # gRPC (Google's "Using HTTP/2" and "Using gRPC" pages for Cloud Run). The
+  # Service body names no port, and an OTLP export is a unary call, Export on
+  # each signal's service, so the collector's gRPC receiver takes it on that
+  # port. This is read from those pages, not run against Cloud Run. A
+  # producer sends to the published endpoint, https on 443, where Cloud Run's
+  # front end ends TLS.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — infra.engine_version, the image's tag; infra.otlp_grpc_port
+  #     as the container's port and the OTLP gRPC receiver's, written into the
+  #     configuration; infra.otlp_http_port, the OTLP HTTP receiver's port,
+  #     written into the configuration, where it listens inside the instance
+  #     alone, since Cloud Run sends requests to the one container port, so its
+  #     address is published empty; infra.compute.cpu and infra.compute.memory
+  #     as the size CloudRunArguments#/mappings/ServiceArguments chooses,
+  #     every pipeline's memory limiter taking its share of the memory limit;
+  #     values.metrics_enabled false; the overrides above; the traces, metrics
+  #     and logs connections, as below; env and file entries of an inject
+  #     block, each a variable or a file mounted from a secret volume; a
+  #     core/referenced-secret attachment on the component, one more variable
+  #     read from the Secret Manager secret version it names; and a
+  #     core/public-ingress attachment, as above.
+  #   refused — an infra.overrides key this Recipe does not read, and
+  #     values.metrics_enabled true, by the assertions below; a connection
+  #     whose target's label names a protocol other than otlp-grpc and
+  #     otlp-http, a target publishing no address for its protocol, two
+  #     listeners on one port, and an OTLP port on 13133 or, with metrics on,
+  #     8888, by the OtelCollectorConfig bundle; infra.replicas, which the
+  #     Component does not declare, so aggrega pull refuses it by name, and
+  #     CloudRunArguments renders the service's instance count as 1, as
+  #     compose/otel-collector runs one container; and, by CloudRunArguments,
+  #     a size no Cloud Run size meets, a component name Cloud Run does not
+  #     take, a variable Cloud Run reserves, PORT among them, a variable or a
+  #     file an inject block delivers where this Recipe delivers one, a file
+  #     path it cannot mount, an arg or custom-mechanism inject entry, and a
+  #     core/referenced-secret-set attachment.
+  #   not read — infra.source_version, which only helm/otel-collector-chart
+  #     reads, naming the chart's version.
+  #
+  # The configuration. The OtelCollectorConfig bundle, which every Recipe of
+  # this Component imports, writes it once for every target: the OTLP
+  # receiver on the two ports, the health check on 13133, and one pipeline
+  # each for traces, metrics and logs through a memory limiter and a batch
+  # processor, ending in one exporter for each backend wired to the signal's
+  # socket, written for the protocol the target's observability.aggrega.ai
+  # label names, or in the debug exporter where nothing is wired. With
+  # collector_config_delivery set to terraform_template the bundle writes each
+  # exporter's address as a reference into uses, ${uses["<alias>"].host}:
+  # ${uses["<alias>"].port} for otlp-grpc and
+  # ${uses["<alias>"].otlp_http_endpoint} for otlp-http, and the Service body
+  # reads the file with templatefile against uses, the keys each connection
+  # publishes, where a neighbour's value resolves. artifact_files mounts it at
+  # /etc/otelcol-contrib/config.yaml, a Secret Manager secret volume at
+  # /etc/otelcol-contrib, which the image's command, --config
+  # /etc/otelcol-contrib/config.yaml, reads, so no command is set; the volume
+  # hides the default configuration the image holds there. The otlp_grpc
+  # exporter is written with transport security off, as for every target, so
+  # a backend reached at a private address serving plain gRPC is reached,
+  # and one serving gRPC behind TLS, as a Cloud Run service does on 443, is
+  # not. While the route renders, the body's config also carries uses, so a
+  # target publishing a key it declares sensitive halts the build (E0291), as
+  # the terraform provider refuses to write such a value into a module input;
+  # no Component the three sockets admit publishes one.
+  #
+  # The background work. The batch processor and the exporters send between
+  # requests. The body sets the container's resources and leaves cpu_idle
+  # unset, which the Google provider reads as CPU allocated outside requests
+  # ("if resources is set, this field must be explicitly set to true to
+  # preserve the default behavior"), and the service runs its one instance
+  # whether requests arrive or not.
+  #
+  # The probes. The collector's health check answers on port 13133, and
+  # Cloud Run's probes ask the container's port, the gRPC receiver's, which
+  # serves no HTTP path, so no probe_path is declared: the service keeps
+  # Cloud Run's default startup probe, a TCP connection to the gRPC port, and
+  # has no liveness probe (Google's "Configure container health checks"
+  # page). compose/otel-collector declares no probe either.
+  locals:
+    # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+    # facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import;
+    # compose/otel-collector and helm/otel-collector-chart are their source,
+    # the image and the port the collector receives OTLP over gRPC on, and a
+    # change to one is made to each. No value or connection key is delivered
+    # as a variable, no connection carries a credential, and no GPU.
+    default_image: 'otel/opentelemetry-collector-contrib:{{ .infra.engine_version }}'
+    container_port: '{{ .infra.otlp_grpc_port }}'
+    # The configuration, the bundle's entry imported under collector-config
+    # below, at the path the image's command reads.
+    artifact_files: '{"/etc/otelcol-contrib/config.yaml": "collector-config/collector-config.yaml"}'
+    # What the OtelCollectorConfig bundle reads: how it delivers the
+    # configuration, the file alone, read with templatefile by the Service
+    # body; and the port it binds the collector's own telemetry metrics on,
+    # which it checks against its own side.
+    collector_config_delivery: terraform_template
+    metrics_port: "8888"
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's ingress and its invoker binding, written by CloudRunModule's
+    # Service body. terraform/public-ingress-cloud-run reads it and halts when
+    # it is empty, and when it is not exactly this value; the value is the
+    # contract between the two, and a change to one is made to the other.
+    native_ingress: Cloud Run ingress and invoker
+    # The project and the region the service runs in, infra.overrides.project_id
+    # and infra.overrides.region as the Release writes them, each empty while
+    # the Release writes none or writes other than a string; CloudRunArguments
+    # requires both, and halts on either missing. A FeatureRecipe attached to
+    # the server reads them to place what it renders beside the service, and
+    # halts when either is empty. Each is named after the infra.overrides key it
+    # reads.
+    project_id: '{{ $v := optional (optional .infra "overrides" dict) "project_id" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    region: '{{ $v := optional (optional .infra "overrides" dict) "region" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    # values.metrics_enabled true has the collector serve its own telemetry
+    # metrics on port 8888 of every interface and publish their address. Cloud
+    # Run sends requests to one container port, the gRPC receiver's, so
+    # nothing outside the instance reaches that listener, and the address
+    # would name a port no request arrives on.
+    metrics_listener_unreachable: >-
+      {{- if optional .values "metrics_enabled" false -}}
+      {{- fail (printf "%q sets values.metrics_enabled to true, which serves the collector's own telemetry metrics on port 8888 and publishes their address, and Cloud Run sends requests to one container port, the OTLP gRPC port %v, so nothing outside the instance reaches port 8888: set values.metrics_enabled to false on this target" .metadata.instance_id .infra.otlp_grpc_port) -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the service, the secret holding its configuration,
+    # the variables Cloud Run reads from Secret Manager and, with
+    # core/public-ingress, the public invoker binding.
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/Service
+    # The collector's configuration, from the bundle every Recipe of this
+    # Component imports, so the configuration has one text on every target;
+    # artifact_files mounts it.
+    collector-config:
+      $import: OtelCollectorConfig:1.1.0#/artifacts/CollectorConfig
+
+  # The service's run.app URL, read off the body's uri output, and its parts:
+  # the host is the URL's third /-separated field, the separator read from the
+  # URL itself so the expression holds no quoted text, and Cloud Run serves the
+  # URL over HTTPS on 443 whatever port the container listens on, where an
+  # OTLP gRPC exporter given the endpoint sends with TLS. A caller inside the
+  # project's VPC networks reaches it there. The OTLP HTTP listener and the
+  # telemetry metrics are not reachable through the one container port, so
+  # otlp_http_port, otlp_http_endpoint and metrics_endpoint are published
+  # empty.
+  provides:
+    host: "${split(substr(module.{{ .context.instance_id }}.service.uri, 6, 1), module.{{ .context.instance_id }}.service.uri)[2]}"
+    port: "443"
+    protocol: "grpc"
+    endpoint: "${module.{{ .context.instance_id }}.service.uri}"
+    otlp_http_port: ""
+    otlp_http_endpoint: ""
+    metrics_endpoint: ""
+
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/ServiceArguments
