@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: dify-ssrf-proxy
+  version: 1.1.0
+  license: GPL-2.0-or-later
+  description: >
+    The Dify egress proxy on Docker Compose via the compose provider's
+    Workload synthesis: one service running Squid, reached on the compose
+    network under its service name and published on no host port. It keeps
+    nothing across a restart, so it declares no volume.
+
+    It renders the same Squid configuration as helm/dify-ssrf-proxy, resolved
+    when the stack is compiled, with the same access rules in the same order:
+    any destination in private, loopback, link-local, shared-CGN or multicast
+    address space is refused before the named domains and the calling services
+    are permitted, so a supplied address reaches the public internet and cannot
+    reach the stack's own services. A private range becomes reachable only by
+    being named in allowed_private_networks. The configuration is a compose
+    config mounted as the one file Squid reads, where the helm Recipe mounts a
+    ConfigMap directory.
+
+    Its health check opens a TCP connection to the proxy port with the image's
+    own bash, since the image carries no nc. It reads every value, infra key
+    and sizing the helm Recipe reads, and refuses nothing beyond the
+    Component's schema.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: compose
+  implements: core/ai-agent/dify-ssrf-proxy:1.0.0
+  # This Recipe reads no infra.overrides keys.
+  #
+  # provides.host is the bare service name, the component's instance name, which
+  # every service on the compose network resolves.
+  provides:
+    host: "{{ .context.instance_id }}"
+    port: "{{ .infra.port }}"
+    protocol: "http"
+  # The resolved Squid configuration, from DifySsrfProxyConfig, the one
+  # bundle every Recipe running this Component imports, so the access rules
+  # live in one place: the configuration helm/dify-ssrf-proxy emits as a
+  # ConfigMap, the same rules in the same order, with the comments that say
+  # where the callers sit and how the logs are read written for a compose
+  # stack. The local config_delivery below asks the bundle for one compose
+  # config, named by the local config_name, which the bundle checks and the
+  # volume below sources, and the workload mounts it as
+  # /etc/squid/squid.conf. The client ranges are the private address space,
+  # which is where a compose network's addresses come from, as a cluster's
+  # do. Docker Compose substitutes a variable reference in a config's content
+  # when the stack starts, so the bundle writes every value the Aggregate
+  # supplies with each $ doubled, which Compose reads as one literal $, and
+  # it reaches Squid as authored.
+  locals:
+    config_delivery: compose_configs
+    config_name: "{{ .context.instance_id }}-config"
+  artifacts:
+    config:
+      $import: DifySsrfProxyConfig:1.0.0#/artifacts/Config
+  workload: |
+    apiVersion: aggrega.ai/v1beta1
+    kind: Workload
+    # The proxy caches in memory only and keeps nothing across a restart, so the
+    # stateless form, with no volume beyond its configuration, is correct.
+    form: stateless
+    containers:
+      main:
+        image: "ubuntu/squid:{{ .infra.engine_version }}"
+        # The container runs squid itself against the resolved configuration,
+        # rather than the image's entrypoint script: -N stays in the
+        # foreground, -Y defers optional work during startup, -C leaves
+        # fatal-signal handling to the runtime, and -d 1 copies the cache
+        # log's messages onto squid's standard error, which docker compose logs
+        # reads.
+        command: ["/usr/sbin/squid", "-f", "/etc/squid/squid.conf", "-NYC", "-d", "1"]
+        ports:
+          proxy: {{ .infra.port }}
+        # The proxy documents no health endpoint, so the check opens a TCP
+        # connection to the port it listens on, as helm/dify-ssrf-proxy's probes
+        # do. A tcp probe runs nc on this target, and the image carries no nc,
+        # curl or wget; it carries bash, whose /dev/tcp redirection opens the
+        # connection and fails while nothing listens. Squid logs each check as a
+        # connection from 127.0.0.1 that ended before a request, as it logs a
+        # Kubernetes TCP probe. A service keeps one healthcheck, so one probe is
+        # declared; failures in the first 10 s do not count, the delay
+        # helm/dify-ssrf-proxy gives its liveness probe.
+        health:
+          ready:
+            exec:
+              - bash
+              - "-c"
+              - "exec 3<>/dev/tcp/127.0.0.1/{{ .infra.port }}"
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+        # The resource quantities are quoted so the rendered value stays a
+        # string whatever the Release supplies.
+        resources:
+          requests:
+            cpu: "{{ .infra.compute.cpu }}"
+            memory: "{{ .infra.compute.memory }}"
+          limits:
+            cpu: "{{ .infra.compute.cpu }}"
+            memory: "{{ .infra.compute.memory }}"
+        # The configuration is one file, so it is mounted at the file's own
+        # path: this target delivers a configmap volume as one file at the
+        # mount path.
+        volumeMounts:
+          - name: config
+            path: /etc/squid/squid.conf
+    volumes:
+      config:
+        configmap:
+          source: "{{ .locals.config_name }}"
+    services:
+      default:
+        type: ClusterIP
+        ports:
+          proxy: {{ .infra.port }}
