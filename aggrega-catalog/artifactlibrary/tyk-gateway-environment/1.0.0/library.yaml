@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: ArtifactLibrary
+metadata:
+  name: TykGatewayEnvironment
+  version: 1.0.0
+  description: >
+    The settings of a Tyk Gateway that are written as TYK_GW_ variables from
+    the Component's wiring, as one bundle every Recipe of core/gateway/tyk
+    that delivers them as variables imports, so the gateway reads alike on
+    every target.
+
+    ListenPort is infra.port, the value of TYK_GW_LISTENPORT. StorageAddrs is
+    the host and port of the one store the cache socket reaches, written as
+    references into the connection's published keys, the value of
+    TYK_GW_STORAGE_ADDRS; more than one connection on the socket, or a target
+    publishing no host or no port, stops the build naming it. PinnedPublicKeys
+    joins the entries of every core/upstream-key-pinning attachment, each
+    <upstream>:<key>, into the value of TYK_GW_SECURITY_PINNEDPUBLICKEYS, and
+    stops the build on an upstream two attachments both name.
+
+    Whether the store is reached over TLS depends on the service's trust
+    store, so each Recipe writes that setting itself.
+spec:
+  artifacts:
+    # The bundle. The three settings below are the ones every Recipe delivering
+    # Tyk's configuration as TYK_GW_ variables writes from the same facts, so
+    # their text and the rules they are written by live here once rather than
+    # as a copy in each Recipe that a later edit could leave behind. The
+    # importing Recipe names each entry as an artifact and delivers it under
+    # the variable its own artifact_env gives it.
+    #
+    # What each reads. ListenPort reads infra.port. StorageAddrs reads each
+    # connection on .context.uses with its socket, and the host and port its
+    # target publishes. PinnedPublicKeys reads .features, each attachment by
+    # its type with any version it was authored with set aside, and the pins
+    # in its infra.
+    #
+    # What the text is for. A Terraform module reads each of them with
+    # templatefile, so a reference into a connection's published keys is
+    # written ${uses["<alias>"].<key>}, which the module resolves to what the
+    # target publishes, and a ${ or %{ in an upstream's key is written $${ or
+    # %%{, which templatefile reads as the literal.
+    #
+    # Where the files land. Each entry is one file, named as the artifact the
+    # Recipe delivered it as before the bundle existed, and a Recipe imports it
+    # at the key of that name, so the value is read from <key>/<file>, which the
+    # Recipe's artifact_env names.
+    #
+    # What stays with the Recipe. Whether the store is reached over TLS is
+    # not here: it depends on whether the image's trust store verifies the
+    # certificate the service's store presents, which differs from one service
+    # to another.
+    ListenPort:
+      listen-port: '{{ .infra.port }}'
+    StorageAddrs:
+      storage-addrs: |-
+        {{- $caches := list -}}
+        {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "cache" }}{{ $caches = append $caches $alias }}{{ end }}{{ end -}}
+        {{- if gt (len $caches) 1 -}}
+        {{- fail (printf "core/gateway/tyk %q keeps its keys, counters and sessions in the one Redis-protocol store its cache socket reaches, and the connections %s reach it there: keep one of them" .context.instance_id (join " and " $caches)) -}}
+        {{- end -}}
+        {{- range $alias := $caches -}}
+        {{- $published := default dict (optional (index $.context.uses $alias) "provides" dict) -}}
+        {{- range $key := list "host" "port" -}}
+        {{- if not (toString (optional $published $key "")) -}}
+        {{- fail (printf "the cache connection %s of %q reaches a target publishing no %s, and the gateway's TYK_GW_STORAGE_ADDRS is <host>:<port> of that store, composed from the host and port it publishes: wire the socket to a Redis-protocol store publishing both" $alias $.context.instance_id $key) -}}
+        {{- end -}}
+        {{- end -}}
+        ${uses["{{ $alias }}"].host}:${uses["{{ $alias }}"].port}
+        {{- end -}}
+    PinnedPublicKeys:
+      pinned-public-keys: |-
+        {{- $sep := "" -}}
+        {{- $pins := "" -}}
+        {{- $pinned := dict -}}
+        {{- range $name, $f := (default dict .features) -}}
+        {{- if eq (first (splitList ":" (toString $f.type))) "core/upstream-key-pinning" -}}
+        {{- range $pin := $f.infra.pins -}}
+        {{- if hasKey $pinned $pin.upstream -}}
+        {{- fail (printf "core/upstream-key-pinning attachments %q and %q on %q both pin the upstream %q, but core/gateway/tyk keeps one key for an upstream, so one of the two would be dropped; name the upstream in one attachment" (get $pinned $pin.upstream) $name $.context.instance_id $pin.upstream) -}}
+        {{- end -}}
+        {{- $_ := set $pinned $pin.upstream $name -}}
+        {{- $pins = printf "%s%s%s:%s" $pins $sep $pin.upstream (first $pin.public_keys) -}}
+        {{- $sep = "," -}}
+        {{- end -}}
+        {{- end -}}
+        {{- end -}}
+        {{- if $pins -}}
+        {{- $pins | replace "${" "$${" | replace "%{" "%%{" -}}
+        {{- else -}}
+        # No core/upstream-key-pinning attachment, so no upstream key pin.
+        {{- end -}}
