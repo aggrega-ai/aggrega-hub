@@ -1,0 +1,241 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: dify-ssrf-proxy-container-apps
+  version: 1.0.0
+  license: GPL-2.0-or-later
+  description: >
+    The Dify egress proxy, the forward proxy the Dify code sandbox and API
+    server send their outbound requests through, as one Azure Container Apps
+    app running Squid from the ubuntu/squid image at infra.engine_version on
+    infra.port, one replica at the Consumption size meeting infra.compute, on
+    the catalog's shared Container Apps body. Reach for it in an Azure
+    subscription with a Container Apps environment: the resource group and
+    the environment are the operator's, each required under infra.overrides.
+
+    Its Squid configuration is the one DifySsrfProxyConfig writes, mounted as
+    /etc/squid/squid.conf: a destination in private, loopback, link-local,
+    shared-address or multicast space is refused before the named domains and
+    the callers are permitted, so a supplied address reaches the public
+    internet and not the environment's own services, and a private range
+    becomes reachable only by being named in allowed_private_networks.
+
+    The app's ingress is internal and carries TCP, since a forward proxy's
+    requests name their destination rather than the proxy: the other apps of
+    its environment reach it at the app's name and infra.port, which it
+    publishes as host and port, with protocol http. A core/public-ingress
+    attachment and an infra.overrides key this Recipe does not read are
+    refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-agent/dify-ssrf-proxy:1.0.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   resource_group_name          - string (config.resource_group_name), required
+  #   container_app_environment_id - string (config.container_app_environment_id), required
+  #   identity_ids                 - []string (config.identity_ids)
+  #   registry_server              - string (config.registry_server)
+  #   registry_identity            - string (config.registry_identity)
+  #   registry_username            - string (config.registry_username)
+  #   registry_password_secret_id  - string (config.registry_password_secret_id)
+  #   registry_password_identity   - string (config.registry_password_identity)
+  #   workload_profile_name        - string (workload_profile_name of the
+  #                                  azurerm_container_app), written only while
+  #                                  it is set
+  #   registry_password            - refused: the password is read from Key Vault
+  #
+  # Each key but workload_profile_name is passed to the key of the body's
+  # config named in brackets, which ContainerAppModule's App body documents;
+  # workload_profile_name is read by the App body from infra.overrides, after
+  # ContainerAppArguments checks it. Each is read as
+  # terraform/server-container-apps reads it, under the same name: the
+  # resource group, the Container Apps environment, and with it the network
+  # the proxy's egress leaves through, and the identities are provisioned
+  # outside this Release, and this Recipe never chooses one for the operator.
+  # container_app_environment_id is the environment's resource ID,
+  # /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/managedEnvironments/<name>.
+  # identity_ids are the resource IDs of user-assigned managed identities that
+  # already exist; Container Apps reads a referenced secret with the first.
+  # The registry keys name the registry the image is pulled from with an
+  # identity, or with a user name and a password Container Apps reads from
+  # Key Vault, as ContainerAppArguments sets out; with none set the image is
+  # pulled as a public one. workload_profile_name names the environment's
+  # workload profile the app is placed on, and is left unset on a
+  # Consumption-only environment. container_app_environment_certificate_id,
+  # which the server products read beside a core/public-ingress attachment,
+  # is not read here, since that attachment is refused. Any other
+  # infra.overrides key halts the build, by the assertion overrides_known
+  # below, since ContainerAppArguments refuses no key it does not read;
+  # registry_password passes that assertion and is refused by name in
+  # ContainerAppArguments#/mappings/AppArguments.
+  #
+  # Who reaches the proxy. A caller hands a forward proxy requests naming
+  # their destination, an absolute URL or a CONNECT to a host and port, so
+  # the Host an HTTP ingress routes by names the destination and not the
+  # proxy, and an HTTP ingress carries no CONNECT tunnel. The local
+  # ingress_transport below makes the app's ingress TCP:
+  # ContainerAppArguments writes it and ContainerAppModule's App body renders
+  # transport tcp and an exposed port equal to infra.port, the target port.
+  # The ingress is internal, fixed in the body: the other apps and jobs of the
+  # app's environment, Dify's sandbox and API server among them, reach the
+  # proxy at the app's name and that port, as Microsoft's "Ingress in Azure
+  # Container Apps" says of TCP ingress; the address is not published at the
+  # environment's inbound address, and Container Apps holds an exposed port
+  # unique in the environment for external TCP ingress alone, so two internal
+  # TCP apps may share it. That a running environment routes the connection
+  # is unverified: no build reaches one. host publishes the app's name, the
+  # body's name output, port infra.port and protocol http, the scheme a
+  # caller composes its proxy URL on, as helm/dify-ssrf-proxy publishes its
+  # Service. No load balancer, address or DNS record is created.
+  #
+  # The configuration. Squid reads its whole configuration from
+  # /etc/squid/squid.conf. DifySsrfProxyConfig, imported below under the key
+  # config, writes it, as helm/dify-ssrf-proxy and compose/dify-ssrf-proxy
+  # import it: the local config_delivery terraform_template asks for the file
+  # alone, each ${ or %{ in values.allowed_domains,
+  # values.allowed_private_networks and values.max_request_body_size written
+  # $${ or %%{, and the local artifact_files mounts it at that path: one more
+  # secret of the app, mounted alone by sub path from a Secret volume, so the
+  # rest of /etc/squid stays as the image holds it. ContainerAppModule's App
+  # body reads it with templatefile and drops its leading lines opening with
+  # #, the provenance among them, so the mounted file opens with its first
+  # acl line. That a Secret volume honours a sub path is unverified against a
+  # running environment, which no build reaches. The client ranges the file
+  # permits callers from are the private address space; the address a
+  # caller's connection reaches Squid from through the environment's TCP
+  # ingress is not documented, so that it falls in those ranges is
+  # unverified.
+  #
+  # The start. helm/dify-ssrf-proxy runs /usr/sbin/squid with -f
+  # /etc/squid/squid.conf -NYC -d 1 in place of the image's entrypoint. Here
+  # the image's own entrypoint starts it: it follows the access, cache, error
+  # and store logs onto the container's output, creates the cache
+  # directories, and runs squid with the image's default arguments, -f
+  # /etc/squid/squid.conf -NYC, against the mounted file. Measured with the
+  # image this Component pins, on a container network, with no command line
+  # and the configuration this bundle writes: it listened on the port,
+  # refused a request to a private and to a metadata address with 403,
+  # tunnelled a CONNECT to the plugin marketplace and forwarded a request to
+  # a public address, and the access and cache logs reached the container's
+  # output. So no command line is rendered.
+  #
+  # Public ingress. core/public-ingress publishes a server at a host name,
+  # which Container Apps routes over HTTP by that name, and a forward proxy's
+  # requests name their destination. So this Recipe declares no
+  # native_ingress, and a core/public-ingress attachment halts the build by
+  # the assertion public_ingress_not_served below, which runs first;
+  # ContainerAppArguments refuses the attachment beside ingress_transport as
+  # well, and terraform/public-ingress-native a Recipe declaring no
+  # native_ingress.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.allowed_private_networks, values.allowed_domains and
+  #     values.max_request_body_size, in the configuration as above;
+  #     infra.engine_version as the tag of ubuntu/squid, the image the app
+  #     runs, since the Component declares no infra.image; infra.port as the
+  #     port Squid listens on, the ingress's target and exposed port, the
+  #     readiness probe's port and the port published; infra.compute.cpu and
+  #     infra.compute.memory as the Consumption size
+  #     ContainerAppArguments#/mappings/AppArguments chooses; the overrides
+  #     above; env entries of the component's own inject block, each a
+  #     variable Squid does not read; and a core/referenced-secret attachment
+  #     on the component, one more variable read from the Key Vault secret it
+  #     names.
+  #   refused — a core/public-ingress attachment and an infra.overrides key
+  #     this Recipe does not read, by the assertions below; infra.replicas and
+  #     infra.published_port, which the Component does not declare, so
+  #     aggrega pull refuses each by name, and ContainerAppArguments renders
+  #     the app's replica count as 1, as helm/dify-ssrf-proxy runs one
+  #     replica; and, by ContainerAppArguments, a compute quantity it cannot
+  #     read and a pair larger than the largest size, a component name
+  #     Container Apps does not take for an app, a variable Container Apps
+  #     sets itself or another source delivers, a file an inject block
+  #     delivers at /etc/squid/squid.conf, where the configuration is
+  #     mounted, an arg or custom-mechanism inject entry, registry_password
+  #     and an override that is not of the form above, a referenced secret
+  #     naming no Key Vault secret or read with no identity, and a
+  #     core/referenced-secret-set attachment, since Key Vault holds one value
+  #     in each secret.
+  #   not read — nothing else: the Component declares no other value or infra
+  #     key.
+  #
+  # The probes. helm/dify-ssrf-proxy opens a TCP connection to infra.port for
+  # its readiness and liveness probes, since the proxy documents no health
+  # endpoint. The App body declares a readiness probe opening a TCP
+  # connection to infra.port and no liveness probe, since it names no
+  # start-up time for an image it does not name; the ingress sends the
+  # replica no connection until Squid accepts one.
+  locals:
+    # The locals ContainerAppArguments reads. DELIBERATE NEAR-DUPLICATE: the
+    # same facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import;
+    # helm/dify-ssrf-proxy is their source, the image it runs, and a change
+    # to one is made to each. The port is infra.port; no own value,
+    # connection or credential is delivered by default, and no probe path and
+    # no GPU.
+    default_image: 'ubuntu/squid:{{ .infra.engine_version }}'
+    # The app's ingress carries TCP to infra.port, exposed at that port
+    # inside the environment, as "Who reaches the proxy" above sets out.
+    ingress_transport: tcp
+    # The configuration file, the bundle's entry imported below under the
+    # key config, mounted where Squid reads it.
+    artifact_files: '{"/etc/squid/squid.conf": "config/squid.conf"}'
+    # The delivery DifySsrfProxyConfig writes: the file alone, for the App
+    # body to read with templatefile.
+    config_delivery: terraform_template
+
+  assertions:
+    # registry_password passes this assertion, so that ContainerAppArguments
+    # refuses it, saying how the password is given by reference instead.
+    overrides_known: >-
+      {{- $known := list "resource_group_name" "container_app_environment_id" "identity_ids" "registry_server" "registry_identity" "registry_username" "registry_password_secret_id" "registry_password_identity" "workload_profile_name" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (or (has $k $known) (eq $k "registry_password")) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads resource_group_name, container_app_environment_id, identity_ids, registry_server, registry_identity, registry_username, registry_password_secret_id, registry_password_identity and workload_profile_name from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    public_ingress_not_served: >-
+      {{- range $name, $a := (default dict .features) -}}
+      {{- if eq (first (splitList ":" (toString (optional $a "type" "")))) "core/public-ingress" -}}
+      {{- fail (printf "core/public-ingress attachment %q on %q publishes it at a host name, which Azure Container Apps routes over HTTP by that name, and a forward proxy's requests name their destination, not the proxy: remove the attachment, and reach the proxy over TCP from inside its environment at the app's name and port" $name $.metadata.instance_id) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The App body: the container app, its internal TCP ingress, and the
+    # configuration file among its secrets, mounted by sub path.
+    service:
+      $import: ContainerAppModule:1.2.0#/artifacts/App
+    # The Squid configuration, as "The configuration" above sets out.
+    config:
+      $import: DifySsrfProxyConfig:1.0.0#/artifacts/Config
+
+  # The app's name and port, which the other apps of its environment reach
+  # the proxy at, as "Who reaches the proxy" above sets out.
+  provides:
+    host: "${module.{{ .context.instance_id }}.service.name}"
+    port: "{{ .infra.port }}"
+    protocol: "http"
+
+  valuesMapping:
+    $import: ContainerAppArguments:1.2.0#/mappings/AppArguments
+
+  boundary:
+    artifacts:
+      provider-azurerm.tf: |
+        provider "azurerm" {
+          features {}
+        }
