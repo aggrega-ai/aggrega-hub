@@ -1,0 +1,295 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: thanos-store-ecs
+  version: 1.0.0
+  license: Apache-2.0
+  description: >
+    Thanos Store Gateway, the read side of a Thanos metrics stack, as one
+    Amazon ECS service on Fargate keeping one task of quay.io/thanos/thanos at
+    infra.engine_version running, serving the StoreAPI over gRPC on
+    infra.grpc_port and its health and metrics on infra.http_port, at the
+    smallest Fargate size meeting infra.compute, on the catalog's shared
+    Amazon ECS body. Reach for it in an AWS account with an ECS cluster and a
+    VPC: the cluster, subnets, security groups and execution role are the
+    operator's, each required under infra.overrides.
+
+    The image's entrypoint is thanos, so the task runs it with the arguments
+    store, its gRPC and HTTP addresses, a data directory under /tmp and
+    --objstore.config=$(THANOS_OBJSTORE_CONFIG), a variable holding the S3
+    configuration composed from the endpoint the store wired to objstore
+    publishes, its bucket values.bucket and the AWS SDK credential chain.
+    AWS_ACCESS_KEY_ID is values.s3_access_key; AWS_SECRET_ACCESS_KEY is read by
+    Amazon ECS from the AWS Secrets Manager secret attached at credential. A
+    store publishing no endpoint, or a connection with nothing at credential
+    and no unauthenticated: true, is refused by name.
+
+    It publishes host from infra.overrides.host, the name the operator points
+    at an address answering on infra.grpc_port, with that port and protocol
+    grpc, and metrics_endpoint from the same name and infra.http_port; unset,
+    both are empty. A core/public-ingress attachment is refused by name: the
+    target group it renders sends requests to the task over HTTP/1.1, which a
+    gRPC request does not survive.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/observability/thanos-store:1.0.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   cluster             - string (config.cluster), required
+  #   subnet_ids          - []string (config.subnet_ids), required
+  #   vpc_security_groups - []string (config.security_groups), required
+  #   execution_role_arn  - string (config.execution_role_arn), required
+  #   task_role_arn       - string (config.task_role_arn)
+  #   assign_public_ip    - bool (config.assign_public_ip; default false)
+  #   target_group_arn    - string (config.target_group_arn)
+  #   awslogs_group       - string (config.awslogs_group)
+  #   host                - string (published as provides.host and in
+  #                         provides.metrics_endpoint; not passed to the body)
+  #
+  # Each key but host is passed to the key of the body's config named in
+  # brackets, which EcsFargateModule's Service body documents, and each is
+  # read as terraform/server-ecs reads it, under the same name, host as
+  # terraform/dify-sandbox-ecs and the other Recipes publishing an address read
+  # it: the cluster, the network, the roles and the load balancer are
+  # provisioned outside this Release, and this Recipe never chooses one for the
+  # operator. subnet_ids are the subnets the tasks are placed in, through which
+  # the object store is reached, and vpc_security_groups decide what reaches
+  # the tasks and what they reach: a query front end's requests are admitted
+  # to infra.grpc_port there. The execution role is what Amazon ECS pulls the
+  # image with, writes the container's logs to awslogs_group with, and reads
+  # the secret key's secret with, so the operator allows it
+  # secretsmanager:GetSecretValue on it, and kms:Decrypt on a customer managed
+  # key encrypting it; no IAM policy is emitted. target_group_arn registers
+  # each task's gRPC port with a target group of the operator's load balancer,
+  # whose listener and health check are the operator's, and which the operator
+  # creates for gRPC where a client reaches the gateway through it. Any other
+  # infra.overrides key halts the build, by the assertion below, since
+  # EcsFargateArguments refuses no key it does not read.
+  #
+  # The address. The Amazon ECS body outputs the service's name and ARN and no
+  # address, so the address a query front end reaches the gateway at is the
+  # operator's deterministic pointer: infra.overrides.host, a DNS name or an IP
+  # literal alone, which the operator points outside the Release at an address
+  # answering on infra.grpc_port, and on infra.http_port for the metrics. The
+  # compiler pipes the name as text and looks nothing up, and this Recipe emits
+  # no DNS record for it. host publishes that name with port infra.grpc_port and
+  # protocol grpc, where helm/thanos-store publishes its Service, which a client
+  # dials as plain gRPC; while the Release sets no host, host and
+  # metrics_endpoint are empty, so the operator sets it for a query front end
+  # to reach the gateway.
+  #
+  # gRPC through Amazon ECS. The service registers the gRPC port with no load
+  # balancer unless target_group_arn names one, and a task is reached at its own
+  # address, over plain HTTP/2, which the gateway serves as under helm. The
+  # StoreAPI's Series call streams, and nothing between the client and the task
+  # here converts the protocol. A core/public-ingress attachment renders a
+  # target group the provider creates with its default protocol version,
+  # HTTP/1.1, and AWS's "Target groups for your Application Load Balancers"
+  # page lists a gRPC request to an HTTP/1.1 target group as an error, so the
+  # attachment is refused by name below rather than published as an address no
+  # gRPC client reaches. This is read from that page, not run against Amazon
+  # ECS. The StoreAPI authenticates no caller: anyone reaching the task's port
+  # reads the metric blocks the gateway serves, so the operator's security
+  # groups decide who does.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.bucket, written into the object-store configuration;
+  #     values.s3_access_key, delivered as AWS_ACCESS_KEY_ID; infra.engine_version,
+  #     the image's tag; infra.grpc_port as the container's port and the
+  #     StoreAPI's address; infra.http_port as the address the gateway serves
+  #     health and metrics at, mapped as a further port of the container and
+  #     published in metrics_endpoint; infra.compute.cpu and infra.compute.memory
+  #     as the Fargate size EcsFargateArguments#/mappings/ServiceArguments
+  #     chooses; the overrides above; the objstore connection, as below; env
+  #     entries of an inject block, each a variable; and a
+  #     core/referenced-secret attachment on the component, one more variable
+  #     read from the AWS Secrets Manager secret it names.
+  #   refused — an infra.overrides key this Recipe does not read and a
+  #     core/public-ingress attachment, by the assertions below; a second
+  #     objstore connection, a store publishing no endpoint, one publishing an
+  #     endpoint with another scheme than http and https or with a path, a store
+  #     publishing another bucket than values.bucket, and an objstore
+  #     connection with nothing at credential and no unauthenticated: true, each
+  #     where the artifact objstore-config below renders; a credential_id
+  #     attached on the objstore connection, by EcsFargateArguments, since it
+  #     would deliver AWS_ACCESS_KEY_ID as values.s3_access_key does;
+  #     infra.replicas, which the Component does not declare, so aggrega pull
+  #     refuses it by name, and EcsFargateArguments renders the service's desired
+  #     count as 1, as helm/thanos-store runs one replica; and, by
+  #     EcsFargateArguments, a size no Fargate task size meets, a component name
+  #     Amazon ECS does not take, a variable another source delivers, a file or
+  #     an arg or custom-mechanism inject entry, since the container's command
+  #     is this Recipe's and no file is written into a container,
+  #     target_group_arn beside a core/public-ingress attachment, and a
+  #     referenced secret naming no Secrets Manager secret's ARN.
+  #   not read — nothing else: the Component declares no other value or infra
+  #     key.
+  #
+  # The command line. Thanos takes its component and its whole configuration as
+  # flags and reads none from the environment, so the local container_args
+  # gives the arguments the image's entrypoint, /bin/thanos, runs with: store,
+  # --grpc-address and --http-address on every interface, --data-dir, and
+  # --objstore.config=$(THANOS_OBJSTORE_CONFIG). Thanos itself substitutes the
+  # variable inside the flag's content; Amazon ECS expands no reference in a
+  # command. The data directory is /tmp/thanos/store: the image runs as the
+  # user 1001, which cannot create a directory under /var, and the gateway
+  # keeps only an ephemeral cache there, the object store being its system of
+  # record, so a task starts with it empty.
+  #
+  # The object store. THANOS_OBJSTORE_CONFIG is the text of the artifact
+  # objstore-config below, which artifact_env delivers: the S3 stanza helm
+  # writes inline, with the endpoint's host and port and the scheme as insecure
+  # composed in the engine from the connection's published endpoint, which may
+  # be a reference a neighbour publishes, and aws_sdk_auth selecting the AWS
+  # SDK credential chain so the configuration holds no secret. The access key
+  # is delivered as helm/thanos-store delivers it: AWS_ACCESS_KEY_ID from
+  # values.s3_access_key, and AWS_SECRET_ACCESS_KEY from the credential the
+  # connection carries, a core/referenced-secret attached on the connection at
+  # credential, which socket_secret_env names, read by Amazon ECS from the key
+  # of its AWS Secrets Manager secret when it starts a task, so it is never
+  # written into the configuration or the Terraform state. A credential_id
+  # attached on the connection would deliver AWS_ACCESS_KEY_ID as well, where
+  # helm/thanos-store lets it take the place of values.s3_access_key, so
+  # EcsFargateArguments halts naming the variable and both sources, and the
+  # connection's credential_id is left off here. The configuration travels in
+  # the task definition's environment: it holds an address, a bucket name and
+  # the instruction to use the SDK credential chain, never a key. The route
+  # renders a variable composed from a connection, so the body's config also
+  # carries uses, and a target publishing a key it declares sensitive halts the
+  # build (E0291); the objstore socket admits any storage resource, so a store
+  # publishing one is refused there, where the configuration needs none, and a
+  # route Recipe beside such a connection halts. The checks of the artifact are
+  # a DELIBERATE NEAR-DUPLICATE of helm/thanos-store's own, because a Recipe's
+  # artifact takes no import from another Recipe's workload, so a change to one
+  # is made to the other.
+  #
+  # The probes. helm/thanos-store asks /-/ready and /-/healthy on
+  # infra.http_port. EcsFargateArguments refuses a probe path on Amazon ECS,
+  # which runs a container health check as a command inside the container, and
+  # the Thanos image holds no tool to run one, so none is declared; the health
+  # of a target group the tasks register with is the operator's.
+  locals:
+    # The locals EcsFargateArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+    # facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import; helm/thanos-store is
+    # their source, the image, the ports and the arguments, and a change to one
+    # is made to each. No GPU, which EcsFargateArguments refuses.
+    default_image: 'quay.io/thanos/thanos:{{ .infra.engine_version }}'
+    container_port: '{{ .infra.grpc_port }}'
+    # The arguments of /bin/thanos, one JSON string each.
+    container_args: '["store", "--grpc-address", "0.0.0.0:{{ .infra.grpc_port }}", "--http-address", "0.0.0.0:{{ .infra.http_port }}", "--data-dir", "/tmp/thanos/store", "--objstore.config=$(THANOS_OBJSTORE_CONFIG)"]'
+    # The port beside the gRPC one: the health and metrics port.
+    additional_ports: '[{"port": {{ .infra.http_port }}, "protocol": "tcp"}]'
+    # The own value delivered by default, and the one variable composed from a
+    # connection.
+    value_env: '{"values.s3_access_key": "AWS_ACCESS_KEY_ID"}'
+    artifact_env: '{"THANOS_OBJSTORE_CONFIG": "objstore-config"}'
+    # The credential the objstore connection carries. AWS_ACCESS_KEY_ID names
+    # credential_id as well, which with value_env above halts a connection
+    # attaching it, as the header sets out.
+    socket_secret_env: '{"objstore": {"AWS_ACCESS_KEY_ID": "credential_id", "AWS_SECRET_ACCESS_KEY": "credential"}}'
+    # The name the Release gives the gateway under infra.overrides.host, or
+    # empty while it gives none. Only a string is read here; any other value is
+    # refused by the assertion below rather than published.
+    operator_host: '{{ $h := optional (optional .infra "overrides" dict) "host" "" }}{{ if typeIs "string" $h }}{{ $h }}{{ end }}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "cluster" "subnet_ids" "vpc_security_groups" "execution_role_arn" "task_role_arn" "assign_public_ip" "target_group_arn" "awslogs_group" "host" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads cluster, subnet_ids, vpc_security_groups, execution_role_arn, task_role_arn, assign_public_ip, target_group_arn, awslogs_group and host from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    operator_host_is_bare: >-
+      {{- $h := optional (optional .infra "overrides" dict) "host" "" -}}
+      {{- if not (kindIs "invalid" $h) -}}
+      {{- $bare := typeIs "string" $h -}}
+      {{- if $bare }}{{ $bare = not (or (regexMatch `[/@\s]` $h) (eq (len (splitList ":" $h)) 2) (contains "]:" $h)) }}{{ end -}}
+      {{- if not $bare -}}
+      {{- fail (printf `infra.overrides.host is the address a consumer of this server reaches it at, given as a DNS name or an IP literal alone, and "%v" is not one: set it in the Release to the bare name, with no scheme, path, user or port — the ports are infra.grpc_port and infra.http_port` $h) -}}
+      {{- end -}}
+      {{- end -}}
+    # The target group a core/public-ingress attachment renders sends requests
+    # to the task over HTTP/1.1, which AWS lists as an error for a gRPC
+    # request, and the gateway's one registered port is the gRPC one.
+    public_ingress_carries_no_grpc: >-
+      {{- range $name, $a := (default dict .features) -}}
+      {{- if eq (first (splitList ":" (toString (optional $a "type" "")))) "core/public-ingress" -}}
+      {{- fail (printf "the component %q carries a core/public-ingress attachment, and the target group it renders sends requests to the task over HTTP/1.1, where AWS lists a gRPC request to such a target group as an error, so no gRPC client would reach the StoreAPI through it: remove the attachment, and register the service with a target group of your own for gRPC through infra.overrides.target_group_arn" $.metadata.instance_id) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the task definition, its container's command and
+    # variables, the secret access key Amazon ECS reads from AWS Secrets
+    # Manager among them, and the service.
+    service:
+      $import: EcsFargateModule:1.2.0#/artifacts/Service
+    # The value of THANOS_OBJSTORE_CONFIG: the S3 stanza of the one store the
+    # objstore socket reaches. Its endpoint's host and port and its scheme are
+    # written as expressions over the endpoint the store publishes, read with
+    # templatefile against uses, so a reference a neighbour publishes resolves;
+    # where the endpoint is a literal, the scheme and the path are checked
+    # here, as helm/thanos-store does.
+    objstore-config: |-
+      {{- $stores := list -}}
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "objstore" }}{{ $stores = append $stores $alias }}{{ end }}{{ end -}}
+      {{- if gt (len $stores) 1 -}}
+      {{- fail (printf "core/observability/thanos-store %q reads one object store, the one its objstore socket reaches, and the connections %s reach it there: keep one of them" .context.instance_id (join " and " $stores)) -}}
+      {{- end -}}
+      {{- range $alias := $stores -}}
+      {{- $edge := index $.context.uses $alias -}}
+      {{- $published := default dict (optional $edge "provides" dict) -}}
+      {{- $endpoint := toString (optional $published "endpoint" "") -}}
+      {{- if not $endpoint -}}
+      {{- fail (printf "the objstore connection %s of %q is wired to %q, which publishes no endpoint, but the Store Gateway's S3 client is pointed at the address the object store publishes, scheme included; wire a store publishing endpoint, such as core/storage/s3-object-store, to the objstore socket instead" $alias $.context.instance_id $edge.target) -}}
+      {{- end -}}
+      {{- if not (contains "${" $endpoint) -}}
+      {{- if not (or (hasPrefix "http://" $endpoint) (hasPrefix "https://" $endpoint)) -}}
+      {{- fail (printf "the objstore connection %s of %q is wired to %q, which publishes the endpoint %q, but the Store Gateway's S3 client reaches a store over http or https alone and takes the scheme from that endpoint; publish the store's address with one of the two" $alias $.context.instance_id $edge.target $endpoint) -}}
+      {{- end -}}
+      {{- $u := urlParse $endpoint -}}
+      {{- if and $u.path (ne $u.path "/") -}}
+      {{- fail (printf "the objstore connection %s of %q is wired to %q, which publishes the endpoint %q carrying the path %q, but the Store Gateway's S3 client takes a host and port alone and refuses a path; publish the store's address as scheme, host and port" $alias $.context.instance_id $edge.target $endpoint $u.path) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- $storeBucket := toString (optional $published "bucket" "") -}}
+      {{- if and $storeBucket (not (contains "${" $storeBucket)) (ne $storeBucket (toString $.values.bucket)) -}}
+      {{- fail (printf "%q reads metric blocks from the bucket %q its bucket value names, but %q, the store its objstore connection %s is wired to, publishes the bucket %q, so the Store Gateway would read a bucket other than the one the store publishes; set bucket in the values of %q to %q" $.context.instance_id (toString $.values.bucket) $edge.target $alias $storeBucket $.context.instance_id $storeBucket) -}}
+      {{- end -}}
+      {{- if and (not (hasKey (default dict $edge.features) "credential")) (not (optional (default dict $edge.values) "unauthenticated" false)) -}}
+      {{- fail (printf "the objstore connection %s of %q reaches %q with nothing in its credential slot, and the secret key the Store Gateway presents to the object store has no default; attach the store's secret key under credential on that connection, or set unauthenticated: true in its values if the store takes no credential" $alias $.context.instance_id $edge.target) -}}
+      {{- end -}}
+      type: S3
+      config:
+        bucket: {{ $.values.bucket | replace "${" "$${" | replace "%{" "%%{" }}
+        endpoint: ${trimsuffix(replace(replace(uses["{{ $alias }}"].endpoint, "https://", ""), "http://", ""), "/")}
+        insecure: ${substr(uses["{{ $alias }}"].endpoint, 0, 7) == "http://"}
+        aws_sdk_auth: true
+      {{- end -}}
+
+  # The address the operator points at the service, as "The address" above sets
+  # out: the gRPC port is the StoreAPI's, and the metrics address is spelled out
+  # in full from the HTTP port, which is not the published port.
+  provides:
+    host: "{{ .locals.operator_host }}"
+    port: "{{ .infra.grpc_port }}"
+    protocol: "grpc"
+    metrics_endpoint: '{{ with .locals.operator_host }}http://{{ if and (contains ":" .) (not (hasPrefix "[" .)) }}[{{ . }}]{{ else }}{{ . }}{{ end }}:{{ $.infra.http_port }}/metrics{{ end }}'
+
+  valuesMapping:
+    $import: EcsFargateArguments:1.2.0#/mappings/ServiceArguments
