@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: model-invocation-container-apps
+  version: 1.0.0
+  description: >
+    The model-invocation tool, which calls a model an agent chooses, as one
+    Azure Container Apps app running the image the Release names in infra.image,
+    which Container Apps scales from infra.min_replicas, to no replica at all
+    while idle at the Component's floor of 0, up to infra.max_replicas, on the
+    catalog's shared Container Apps body. Reach for it in an Azure subscription
+    with a Container Apps environment: the environment and the resource group
+    are the operator's, each required under infra.overrides.
+
+    Its ingress is internal: an agent in the same environment calls it at the
+    address it publishes, over HTTPS on 443, and Container Apps checks no
+    identity there; nothing outside the environment reaches it, and
+    core/public-ingress applies to servers alone. It publishes the app's address
+    as endpoint, with its host, port 443 and protocol https. The tool's own
+    values reach it as MODEL_TOOL_* variables, under the names its Kubernetes
+    realization gives them. A target_model connection writing no inject block
+    delivers the model's endpoint and name as MODEL_TOOL_MODEL_ENDPOINT and
+    MODEL_TOOL_MODEL_NAME, a target publishing neither halting the build, naming
+    the key. An infra.overrides key this Recipe does not read, and a
+    values.timeout_seconds above 240, the seconds the ingress of Container Apps
+    allows a request, are refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-tool/model-invocation:1.0.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   resource_group_name          - string (config.resource_group_name), required
+  #   container_app_environment_id - string (config.container_app_environment_id), required
+  #   identity_ids                 - []string (config.identity_ids), required beside a referenced secret
+  #   registry_server              - string (config.registry_server)
+  #   registry_identity            - string (config.registry_identity)
+  #   registry_username            - string (config.registry_username)
+  #   registry_password_secret_id  - string (config.registry_password_secret_id)
+  #   registry_password_identity   - string (config.registry_password_identity)
+  #   workload_profile_name        - string (the app's workload_profile_name), written only while set
+  #   registry_password            - refused: the password is read from Key Vault
+  #
+  # Each key but workload_profile_name is passed to the key of the body's config
+  # named in brackets, which ContainerAppModule's App body documents; the App
+  # body reads workload_profile_name from infra.overrides itself. Each is read
+  # as terraform/server-container-apps reads the keys it shares with it, under
+  # the same name: the environment, the resource group and the identities the
+  # app runs with are provisioned outside this Release, and this Recipe never
+  # chooses one for the operator. container_app_environment_id is the
+  # environment's resource ID,
+  # /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/managedEnvironments/<name>;
+  # the environment decides the network the app's egress leaves through, so
+  # whether a model gateway at a private address is reached, and where the app's
+  # logs go. identity_ids are the resource IDs of user-assigned managed
+  # identities that already exist, and Container Apps reads each secret
+  # delivered below with the one named first, so the operator allows that
+  # identity to read them; no role assignment is emitted. A private image is
+  # pulled from registry_server with registry_identity, or with
+  # registry_username and the password Container Apps reads from the Key Vault
+  # secret registry_password_secret_id names, with the identity
+  # registry_password_identity names. workload_profile_name names the workload
+  # profile of the environment the app is placed on: Consumption on a
+  # workload-profiles environment, which Azure reports for an app placed on its
+  # default profile, so a re-apply plans no change, and unset on a
+  # Consumption-only environment. Any other infra.overrides key halts the build,
+  # by the assertion below, since ContainerAppArguments refuses no key it does
+  # not read. container_app_environment_certificate_id is among them: it binds a
+  # custom domain a core/public-ingress attachment publishes, and this Component
+  # takes none.
+  #
+  # The replica counts. Container Apps scales the app automatically, which the
+  # App body does for a Component declaring infra.min_replicas with a value:
+  # infra.min_replicas is the app's minimum replica count and infra.max_replicas
+  # its maximum, 10 where infra.max_replicas has no value, and no scale rule is
+  # written, so Container Apps' default rule scales the app on the HTTP requests
+  # its ingress receives. At the Component's floor of 0 an idle tool holds no
+  # replica and Container Apps starts one when a request arrives, so the first
+  # request after an idle spell waits for the container to start; a floor above
+  # 0 keeps that many replicas running. infra.replicas is not read here: the
+  # Component declares no such key, so aggrega pull refuses it by name. A floor
+  # above the ceiling, a floor or a ceiling outside the range the azurerm
+  # provider admits, and an app listening on no port, which has no ingress for
+  # the default rule to count and, at a floor of 0, nothing to start a replica
+  # again, are refused by name in ContainerAppArguments.
+  #
+  # Who calls the tool. The app's ingress is internal, fixed by the library for
+  # an app carrying no core/public-ingress attachment: Container Apps makes its
+  # address, the fqdn this Recipe publishes, reachable only from inside its
+  # environment, and checks no identity there, so an agent in the same
+  # environment calls the tool over plain HTTP at that address with nothing
+  # granted outside the Release. A caller outside the environment, on the
+  # internet or in the operator's virtual network, does not reach it.
+  # core/public-ingress, which would publish the app at the environment's
+  # inbound address, applies to a server and not to this Component, a function,
+  # and a Release attaching it halts at aggrega pull.
+  #
+  # The request limit. The ingress of Container Apps stops a request still
+  # running after 240 seconds (Microsoft's "Ingress in Azure Container Apps"
+  # page, under HTTP: request time out is 240 seconds), and ContainerAppModule's
+  # App body changes none of it. The tool allows a call values.timeout_seconds
+  # before giving up itself, so a value above 240 would have the ingress stop
+  # calls the tool is still serving, and the assertion
+  # timeout_within_the_request_limit halts the build naming the component and
+  # both limits. A value that is not a whole number is left to the Component's
+  # schema.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.task_type, values.side_effects, values.timeout_seconds
+  #     and values.llm_description_override, delivered as the locals below say;
+  #     infra.image (required: the catalog names no image for the tool, which
+  #     packages no upstream product); infra.port as the container's port, which
+  #     the app's ingress targets and its readiness probe opens a TCP connection
+  #     to, and which Container Apps does not hand the container as PORT;
+  #     infra.compute.cpu and infra.compute.memory as the Consumption size
+  #     ContainerAppArguments#/mappings/AppArguments chooses; infra.min_replicas
+  #     and infra.max_replicas as above; the overrides above; the target_model
+  #     connection, as below; env and file entries of an inject block, each a
+  #     variable or a file mounted from a secret of the app; and a
+  #     core/referenced-secret attachment on the component, one more variable
+  #     read from the Key Vault secret it names.
+  #   refused — an infra.overrides key this Recipe does not read and a
+  #     values.timeout_seconds above 240, by the assertions below;
+  #     infra.replicas, which the Component does not declare, so aggrega pull
+  #     refuses it by name; and, by ContainerAppArguments, a size no Consumption
+  #     size meets, a floor above the ceiling, a floor or ceiling out of range,
+  #     an app with no port, a component name Container Apps does not take for
+  #     an app, a variable Container Apps sets itself, a variable two sources
+  #     deliver, a file path that is not absolute or lies beneath another
+  #     file's, an arg or custom-mechanism inject entry, registry_password, an
+  #     override not of the form above, a referenced secret naming no Key Vault
+  #     secret's resource ID, a core/referenced-secret-set attachment, since Key
+  #     Vault holds one value in each secret, an attachment of a Feature
+  #     labelled as a secret that this realization reads nowhere, such as
+  #     core/random-password; and, at aggrega pull, a core/public-ingress
+  #     attachment, by that Feature's selector on
+  #     component.aggrega.ai/type=server, which this Component, a function, does
+  #     not meet.
+  #   not read — values.display_name and values.description, which describe the
+  #     tool to its readers, as helm/model-invocation-knative reads neither;
+  #     infra.control_plane_present, as Container Apps needs no control plane of
+  #     the operator's; and, on the target_model connection, nothing beyond the
+  #     two keys of the table.
+  #
+  # The target_model connection. While it writes no inject block, the
+  # connection delivers MODEL_TOOL_MODEL_ENDPOINT and MODEL_TOOL_MODEL_NAME from
+  # the endpoint and model its target publishes, and a target publishing no
+  # such key halts the build, naming it. A connection writing an inject block
+  # receives exactly the names it dictates instead. What does not travel:
+  # helm/model-invocation-knative also delivers MODEL_TOOL_MODEL_HOST,
+  # MODEL_TOOL_MODEL_PORT and MODEL_TOOL_MODEL_PROTOCOL where the target
+  # publishes the key each carries, and the local socket_env names keys every
+  # target on the socket must publish, so a connection whose tool reads any of
+  # them writes an inject block dictating every variable it reads. A key
+  # socket_env names that the target declares sensitive halts the build: the
+  # terraform provider refuses the values mapping with E0291, whether the
+  # key's value is text or a reference.
+  #
+  # The address. The App body outputs fqdn, the address the app's ingress
+  # answers at: inside its environment, by the other apps and jobs there, while
+  # the ingress is internal. Container Apps' HTTP ingress serves that address
+  # over HTTPS on 443, redirecting a request on 80 there, whatever port the
+  # container listens on, so the app publishes host as the fqdn, port 443 and
+  # protocol https. A caller in the same environment may also use the app's
+  # name over HTTP on 80, which Container Apps documents for apps of one
+  # environment; the published address is the fqdn.
+  #
+  # The probes. helm/model-invocation-knative declares no probe: the image is
+  # the Release's and documents no health endpoint. So no probe_path is
+  # declared: the app keeps the readiness probe the App body declares, a TCP
+  # connection to infra.port, which it needs to be reached. probe_path would add
+  # a startup, a readiness and a liveness probe on an HTTP route, and
+  # ContainerAppModule sets no timing on them, so the azurerm provider's
+  # defaults apply, three failures ten seconds apart (the provider's
+  # documentation of azurerm_container_app): an image not answering that route
+  # within about 30 seconds would be restarted.
+  #
+  # The locals ContainerAppArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+  # facts are written in this tool's Recipe on each other container service,
+  # because a Recipe's locals take no import; helm/model-invocation-knative is
+  # their source, the names it delivers each value and connection key under, and
+  # a change to one is made to each. No default image, since the Release names
+  # the tool's; the port is infra.port, which the Component defaults to 8080, so
+  # an app scaled to zero always has the port its ingress needs; no probe_path,
+  # as above; and no GPU.
+  locals:
+    value_env: '{"values.task_type": "MODEL_TOOL_TASK_TYPE", "values.side_effects": "MODEL_TOOL_SIDE_EFFECTS", "values.timeout_seconds": "MODEL_TOOL_TIMEOUT_SECONDS", "values.llm_description_override": "MODEL_TOOL_DESCRIPTION"}'
+    socket_env: '{"target_model": {"MODEL_TOOL_MODEL_ENDPOINT": "endpoint", "MODEL_TOOL_MODEL_NAME": "model"}}'
+
+  assertions:
+    # registry_password passes this assertion, so that ContainerAppArguments
+    # refuses it, saying how the password is given by reference instead.
+    overrides_known: >-
+      {{- $known := list "resource_group_name" "container_app_environment_id" "identity_ids" "registry_server" "registry_identity" "registry_username" "registry_password_secret_id" "registry_password_identity" "workload_profile_name" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (or (has $k $known) (eq $k "registry_password")) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads resource_group_name, container_app_environment_id, identity_ids, registry_server, registry_identity, registry_username, registry_password_secret_id, registry_password_identity and workload_profile_name from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    # The ingress's request time out, 240 seconds, is the one Microsoft's
+    # "Ingress in Azure Container Apps" page states for HTTP ingress.
+    timeout_within_the_request_limit: >-
+      {{- $want := optional .values "timeout_seconds" 0 -}}
+      {{- if and (or (kindIs "int" $want) (kindIs "int64" $want) (kindIs "float64" $want)) (gt (int64 $want) 240) -}}
+      {{- fail (printf "values.timeout_seconds of the component %q is %d, the time the tool allows a call, and the ingress of Container Apps stops a request after 240 seconds, which ContainerAppModule's App body does not change: set values.timeout_seconds in the Aggregate to at most 240" .metadata.instance_id (int64 $want)) -}}
+      {{- end -}}
+
+  artifacts:
+    # The App body: the container app, scaled between infra.min_replicas and
+    # infra.max_replicas, holding each file and each Key Vault reference as one
+    # of its secrets.
+    service:
+      $import: ContainerAppModule:1.2.0#/artifacts/App
+
+
+  provides:
+    host: "${module.{{ .context.instance_id }}.service.fqdn}"
+    port: "443"
+    endpoint: "https://${module.{{ .context.instance_id }}.service.fqdn}"
+    protocol: "https"
+
+  valuesMapping:
+    $import: ContainerAppArguments:1.2.0#/mappings/AppArguments
+
+  # Written once, beside the boundary's root configuration rather than in the
+  # module, and shared by every component of the boundary that declares this
+  # file with these bytes, as terraform/server-container-apps and the other
+  # Azure Recipes do; the same name with other bytes halts the build. The
+  # azurerm provider refuses to plan without its features block, and the body
+  # carries no provider block of its own, so the module inherits this
+  # configuration; the provider reads its credentials and subscription from
+  # the environment Terraform runs in. Terraform destroys the module's
+  # resources with it, so the file stays while any component declaring it
+  # does.
+  boundary:
+    artifacts:
+      provider-azurerm.tf: |
+        provider "azurerm" {
+          features {}
+        }
