@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: ArtifactLibrary
+metadata:
+  name: DifySsrfProxyConfig
+  version: 1.0.0
+  description: >
+    The Squid configuration of the Dify egress proxy, as one bundle every
+    Recipe running core/ai-agent/dify-ssrf-proxy imports, so the proxy's
+    access rules are alike whichever target it runs on.
+
+    Config writes the file: the ranges callers reach the proxy from, the
+    destination ranges it refuses, the plugin marketplace and
+    values.allowed_domains permitted by name, values.allowed_private_networks
+    permitted ahead of the refusal, the listening port infra.port and
+    values.max_request_body_size as the largest request body it buffers. The
+    access rules refuse first and permit after, which is what keeps a
+    supplied address from reaching a private destination.
+
+    The importing Recipe picks the delivery with the local config_delivery:
+    config_map, one ConfigMap holding the file under the key squid.conf, for
+    a Kubernetes target; compose_configs, one compose config named by the
+    local config_name, which the bundle checks; or terraform_template, the
+    file alone, for a Terraform module that reads it with templatefile.
+spec:
+  artifacts:
+    # The bundle. The configuration Squid reads from /etc/squid/squid.conf, as
+    # one bundle every Recipe running core/ai-agent/dify-ssrf-proxy imports.
+    # The proxy takes its client ranges, its refusals and its permissions from
+    # this one file, so the rules live here once rather than as a copy in each
+    # Recipe that a later edit could leave behind.
+    #
+    # What it writes. The client ranges are the private address space, where
+    # the callers sit. The refused destinations are the private, loopback,
+    # link-local, shared-address, multicast and reserved ranges, which keep a
+    # supplied address from reaching the callers' own services or a host's
+    # metadata endpoint. The plugin marketplace the platform installs from is
+    # always permitted by name, and each entry of values.allowed_domains after
+    # it; values.allowed_private_networks, where it lists any, is permitted to
+    # the callers ahead of the refusal, the only way a private destination
+    # becomes reachable. The access rules are evaluated in order: the
+    # refusals, then the named private destinations, then the named domains,
+    # then the callers, then a final deny. Squid writes its access and cache
+    # logs to files in its own log directory.
+    #
+    # Where the delivery differs. The rules, the directives and the values are
+    # the same in every delivery; a few comment lines say where the callers
+    # sit and how the logs are read on each target, since a reader of the file
+    # reads them there. A ConfigMap carries the text written for a Kubernetes
+    # cluster, a compose config the text written for a compose stack, and the
+    # file a Terraform module reads the text written for a container service
+    # whose image's own entrypoint starts Squid, which follows the log files
+    # onto the container's output.
+    #
+    # How the file reaches the workload. The importing Recipe chooses through
+    # the local config_delivery. With config_map the bundle emits one
+    # ConfigMap carrying the file under the key squid.conf, named after the
+    # name the Recipe's provider gives the component followed by -config, the
+    # name the importing Recipe's volume sources; a local cannot read that
+    # name, so the suffix is written in this bundle and in that volume, and the
+    # two change together. With compose_configs it emits one compose config,
+    # for the compose target, which delivers a config as one file at the path
+    # it is mounted at; it is named by the local config_name, which the
+    # importing Recipe declares as the instance name followed by -config and
+    # its volume sources, and the bundle stops the build when that local is
+    # missing or differs. Compose reads a $ in a config's content as the start
+    # of a variable of its own, so each $ of an Aggregate's value is written $$
+    # there, and Squid is handed the value as written. With
+    # terraform_template it emits the file alone, for a Terraform module that
+    # reads it with templatefile and mounts it; each ${ or %{ in an
+    # Aggregate's value is written $${ or %%{, so it reaches the file as text.
+    # Such a module drops the leading lines opening with #, the provenance it
+    # stamps atop a file among them, so the file it mounts opens with the
+    # first acl line. Any other value, or none, stops the build.
+    #
+    # The template reads the importing Recipe's context:
+    # .values.allowed_domains, .values.allowed_private_networks and
+    # .values.max_request_body_size from the Component, .infra.port,
+    # .context.instance_id, .context.rendered_name with config_map, and the
+    # locals named above.
+    Config:
+      squid.conf: |
+        {{- $bundle := "DifySsrfProxyConfig#/artifacts/Config" }}
+        {{- $configName := printf "%s-config" .context.instance_id }}
+        {{- $have := "" }}
+        {{- /* How the file reaches the importing Recipe's workload, which that Recipe chooses because its workload
+          mounts it: "config_map", one ConfigMap carrying it under the key squid.conf, for a Kubernetes target;
+          "compose_configs", one compose config, for the compose target; or "terraform_template", the file alone,
+          for a Terraform module that reads it with templatefile. Any other value stops the build. */}}
+        {{- $have = toString (optional .locals "config_delivery" "") }}
+        {{- if not $have }}
+        {{- fail (printf "the Recipe importing %s does not declare the local config_delivery, which takes \"config_map\", \"compose_configs\" or \"terraform_template\": whether this bundle delivers the proxy's Squid configuration as a ConfigMap, for a Kubernetes target, as a compose config, for the compose target, or as a file a Terraform module reads with templatefile; declare it as one of the three" $bundle) }}
+        {{- else if not (has $have (list "config_map" "compose_configs" "terraform_template")) }}
+        {{- fail (printf "the Recipe importing %s declares the local config_delivery as %q, but it takes \"config_map\", \"compose_configs\" or \"terraform_template\": whether this bundle delivers the proxy's Squid configuration as a ConfigMap, for a Kubernetes target, as a compose config, for the compose target, or as a file a Terraform module reads with templatefile; declare it as one of the three" $bundle $have) }}
+        {{- end }}
+        {{- $compose := eq $have "compose_configs" }}
+        {{- $tf := eq $have "terraform_template" }}
+        {{- /* The name the importing Recipe's workload mounts what this bundle emits by: the compose config's, which a
+          local names, or the ConfigMap's, which is named after the component's rendered name. */}}
+        {{- if $compose }}
+        {{- $have = toString (optional .locals "config_name" "") }}
+        {{- if not $have }}
+        {{- fail (printf "the Recipe importing %s does not declare the local config_name, which is the name of the compose config its workload mounts the proxy's Squid configuration from, which this bundle emits; declare it as %q" $bundle $configName) }}
+        {{- else if ne $have $configName }}
+        {{- fail (printf "the Recipe importing %s declares the local config_name as %q, but that local is the name of the compose config its workload mounts the proxy's Squid configuration from, which this bundle emits, and this bundle's side of it is %q; declare it as %q" $bundle $have $configName $configName) }}
+        {{- end }}
+        {{- else if not $tf }}
+        {{- if not .context.rendered_name }}
+        {{- fail (printf "the Recipe importing %s declares the local config_delivery as \"config_map\", but its provider reports no rendered name for %q, and the ConfigMap is named after it; declare \"compose_configs\" on the compose target, or import this bundle from a Recipe whose provider names the component" $bundle .context.instance_id) }}
+        {{- end }}
+        {{- end }}
+        {{- /* The Aggregate's values as the file writes them: with compose_configs each $ doubled, which Compose reads
+          as one; with terraform_template each ${ and %{ doubled, which templatefile reads as those characters;
+          otherwise each as it is. */}}
+        {{- $domains := list }}
+        {{- range .values.allowed_domains }}{{ $v := toString . }}{{ if $compose }}{{ $v = replace "$" "$$" $v }}{{ else if $tf }}{{ $v = $v | replace "${" "$${" | replace "%{" "%%{" }}{{ end }}{{ $domains = append $domains $v }}{{ end }}
+        {{- $networks := list }}
+        {{- range .values.allowed_private_networks }}{{ $v := toString . }}{{ if $compose }}{{ $v = replace "$" "$$" $v }}{{ else if $tf }}{{ $v = $v | replace "${" "$${" | replace "%{" "%%{" }}{{ end }}{{ $networks = append $networks $v }}{{ end }}
+        {{- $bodySize := toString .values.max_request_body_size }}
+        {{- if $compose }}{{ $bodySize = replace "$" "$$" $bodySize }}{{ else if $tf }}{{ $bodySize = $bodySize | replace "${" "$${" | replace "%{" "%%{" }}{{ end }}
+        {{- /* The envelope. The configuration below is written once and wrapped by the envelope the importing Recipe
+          chose: a compose config's content or a ConfigMap key, both block scalars holding it at one indentation, or
+          nothing, the file written at the left margin. In the compose fragment the config's content key sits one
+          column deeper than its name, the shallowest place a block scalar of that indentation can hang from; the
+          compose target reads the fragment's configs and writes them into the compose file, so that column reaches no
+          emitted byte. $p is the indentation each line of the configuration takes; a blank line takes none. */}}
+        {{- $p := "    " }}
+        {{- if $tf }}
+        {{- $p = "" }}
+        {{- else if $compose -}}
+        configs:
+          {{ $configName }}:
+           content: |
+        {{- else -}}
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: {{ .context.rendered_name }}-config
+        data:
+          squid.conf: |
+        {{- end }}
+        {{- if not $tf }}{{ "\n" }}{{ end }}
+        {{- if $compose }}{{ $p }}# Client ranges the proxy accepts calls from — the private address
+        {{ $p }}# space, which is where the calling services sit.
+        {{- else if $tf }}{{ $p }}# Client ranges the proxy accepts calls from — the private address
+        {{ $p }}# space, which is where the environment's apps sit.
+        {{- else }}{{ $p }}# Client ranges the proxy accepts calls from — the cluster's own
+        {{ $p }}# private address space, which is where the calling workloads sit.
+        {{- end }}
+        {{ $p }}acl client_localnet src 10.0.0.0/8
+        {{ $p }}acl client_localnet src 100.64.0.0/10
+        {{ $p }}acl client_localnet src 169.254.0.0/16
+        {{ $p }}acl client_localnet src 172.16.0.0/12
+        {{ $p }}acl client_localnet src 192.168.0.0/16
+        {{ $p }}acl client_localnet src fc00::/7
+        {{ $p }}acl client_localnet src fe80::/10
+
+        {{ $p }}# Destination ranges the proxy refuses. A supplied address resolving
+        {{ $p }}# into any of these is denied, which is what stops a workflow reaching
+        {{- if $compose }}
+        {{ $p }}# the stack's own services or a host's metadata endpoint.
+        {{- else if $tf }}
+        {{ $p }}# the environment's own services or a host's metadata endpoint.
+        {{- else }}
+        {{ $p }}# the cluster's own services or the node's metadata endpoint.
+        {{- end }}
+        {{ $p }}acl to_private_networks dst 0.0.0.0/8
+        {{ $p }}acl to_private_networks dst 10.0.0.0/8
+        {{ $p }}acl to_private_networks dst 100.64.0.0/10
+        {{ $p }}acl to_private_networks dst 127.0.0.0/8
+        {{ $p }}acl to_private_networks dst 169.254.0.0/16
+        {{ $p }}acl to_private_networks dst 172.16.0.0/12
+        {{ $p }}acl to_private_networks dst 192.168.0.0/16
+        {{ $p }}acl to_private_networks dst 224.0.0.0/4
+        {{ $p }}acl to_private_networks dst 240.0.0.0/4
+        {{ $p }}acl to_private_networks dst ::/128
+        {{ $p }}acl to_private_networks dst ::1/128
+        {{ $p }}acl to_private_networks dst ::ffff:0:0/96
+        {{ $p }}acl to_private_networks dst fc00::/7
+        {{ $p }}acl to_private_networks dst fe80::/10
+        {{ $p }}acl to_private_networks dst ff00::/8
+
+        {{ $p }}acl SSL_ports port 443
+        {{ $p }}acl Safe_ports port 80
+        {{ $p }}acl Safe_ports port 21
+        {{ $p }}acl Safe_ports port 443
+        {{ $p }}acl Safe_ports port 1025-65535
+        {{ $p }}acl CONNECT method CONNECT
+
+        {{ $p }}# Domains permitted by name regardless of the address they resolve to.
+        {{ $p }}# The plugin marketplace the platform installs from is always named;
+        {{ $p }}# anything else is named by the Aggregate.
+        {{ $p }}acl allowed_domains dstdomain .marketplace.dify.ai
+        {{- range $domains }}
+        {{ $p }}acl allowed_domains dstdomain {{ . }}
+        {{- end }}
+        {{- if $networks }}
+
+        {{ $p }}# Private destinations the Aggregate named. They are permitted ahead
+        {{ $p }}# of the private-network refusal below, which is the only way a
+        {{ $p }}# private address becomes reachable through the proxy.
+        {{ $p }}acl allowed_private_networks dst
+        {{- range $networks }} {{ . }}
+        {{- end }}
+        {{- end }}
+
+        {{ $p }}http_port {{ .infra.port }}
+        {{ $p }}coredump_dir /var/spool/squid
+        {{ $p }}client_request_buffer_max_size {{ $bodySize }}
+        {{ $p }}cache_mem 256 MB
+        {{ $p }}memory_cache_mode disk
+        {{ $p }}max_filedescriptors 65536
+        {{ $p }}connect_timeout 30 seconds
+        {{ $p }}request_timeout 2 minutes
+        {{ $p }}read_timeout 2 minutes
+        {{ $p }}# Both logs are files in the image's own log directory. Squid opens
+        {{ $p }}# them after it has dropped from root to its proxy user, which can
+        {{ $p }}# write that directory but cannot reopen the container's standard
+        {{ $p }}# streams, since those belong to root. The cache log's messages reach
+        {{- if $compose }}
+        {{ $p }}# docker compose logs all the same, through the -d 1 the service
+        {{ $p }}# starts squid with; the access log is read inside the container, at
+        {{- else if $tf }}
+        {{ $p }}# the container's output all the same, since the image's entrypoint
+        {{ $p }}# follows both files onto it; the access log is read inside the
+        {{ $p }}# container as well, at
+        {{- else }}
+        {{ $p }}# kubectl logs all the same, through the -d 1 the container starts
+        {{ $p }}# squid with; the access log is read inside the container, at
+        {{- end }}
+        {{ $p }}# /var/log/squid/access.log. Nothing rotates either file, so each
+        {{ $p }}# grows for as long as the container runs. access_log names a module
+        {{ $p }}# and a destination; cache_log names a destination only.
+        {{ $p }}access_log stdio:/var/log/squid/access.log
+        {{ $p }}cache_log /var/log/squid/cache.log
+        {{ $p }}logfile_rotate 0
+
+        {{ $p }}# Access rules, evaluated in order. The refusals come first, then the
+        {{ $p }}# named private destinations, then the named domains, then the calling
+        {{- if or $compose $tf }}
+        {{ $p }}# services, then a final deny.
+        {{- else }}
+        {{ $p }}# workloads, then a final deny.
+        {{- end }}
+        {{ $p }}http_access deny !Safe_ports
+        {{ $p }}http_access deny CONNECT !SSL_ports
+        {{ $p }}http_access allow localhost manager
+        {{ $p }}http_access deny manager
+        {{- if $networks }}
+        {{ $p }}http_access allow client_localnet allowed_private_networks
+        {{- end }}
+        {{ $p }}http_access deny to_private_networks
+        {{ $p }}http_access allow allowed_domains
+        {{ $p }}http_access allow client_localnet
+        {{ $p }}http_access allow localhost
+        {{ $p }}http_access deny all
