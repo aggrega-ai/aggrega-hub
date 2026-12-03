@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: fluentd
+  version: 1.1.0
+  license: Apache-2.0
+  description: >
+    Fluentd log aggregator for local development via Docker Compose.
+    Synthesized-mode Workload — the compose provider translates the Workload
+    into a service entry. Fluentd is the receiving end: its configuration comes
+    from the FluentdConfig bundle every Recipe of the Component imports, as a
+    compose config mounted at /fluentd/etc/fluent.conf, the file the image's
+    own command starts Fluentd with: a `forward` input source bound to the
+    infra port, and records whose tag matches the developer's output match
+    routed to standard output. The buffer is in-memory by default; when
+    infra.storage.size is set a named volume backs a file buffer. provides.host
+    is the bare service name, resolved on the compose network, and provides.port
+    is the forward input port upstream forwarders ship records to.
+  maintainers:
+    - name: "Massimiliano Ferrero"
+      email: "m.ferrero@cognitio.it"
+spec:
+  capability: compose
+  implements: core/observability/fluentd:1.0.0
+  # This Recipe reads no infra.overrides keys.
+  #
+  # The configuration, from the FluentdConfig bundle every Recipe of
+  # core/observability/fluentd imports, so the configuration has one text on
+  # every target: with config_delivery set to compose_configs, one compose
+  # config named config_name, which this target delivers as one file at the
+  # path it is mounted at. The bundle checks config_name against its own side,
+  # and writes each $ of values.output_match as $$, since Compose reads $ in a
+  # config's content as the start of a variable of its own.
+  locals:
+    config_delivery: compose_configs
+    config_name: "{{ .context.instance_id }}-config"
+  artifacts:
+    config:
+      $import: FluentdConfig:1.0.0#/artifacts/Config
+
+  provides:
+    host: "{{ .context.instance_id }}"
+    port: "{{ .infra.port }}"
+    protocol: "forward"
+
+  workload: |
+    apiVersion: aggrega.ai/v1beta1
+    kind: Workload
+    containers:
+      main:
+        image: "fluent/fluentd:{{ .infra.engine_version }}"
+        # The image's own command starts Fluentd with -c /fluentd/etc/fluent.conf;
+        # the configuration is mounted there from the compose config the bundle
+        # emits. When infra.storage.size is set, the bundle writes a file buffer
+        # under the mounted volume.
+        ports:
+          forward: {{ .infra.port }}
+        # Fluentd documents no health endpoint for its forward input, which
+        # listens on a TCP socket for the event stream, so the healthcheck opens
+        # a TCP connection to that port. The image carries neither curl nor nc,
+        # so the connection is made by the image's own bash. A service keeps one
+        # healthcheck, so one probe is declared.
+        health:
+          ready:
+            exec:
+              - bash
+              - "-c"
+              - "exec 3<>/dev/tcp/127.0.0.1/{{ .infra.port }}"
+            periodSeconds: 10
+            timeoutSeconds: 5
+        volumeMounts:
+          - name: config
+            path: /fluentd/etc/fluent.conf
+        {{- if and .infra.storage .infra.storage.size }}
+          - name: data
+            path: /fluentd/log
+        {{- end }}
+    volumes:
+      config:
+        configmap:
+          source: "{{ .locals.config_name }}"
+    {{- if and .infra.storage .infra.storage.size }}
+      data:
+        persistent:
+          size: "{{ .infra.storage.size }}"
+    {{- end }}
+    services:
+      default:
+        type: NodePort
+        ports:
+          forward: {{ .infra.port }}
