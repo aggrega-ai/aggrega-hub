@@ -24,8 +24,8 @@ metadata:
     size from infra.compute, and env entries are delivered as variables,
     refusing by name what Fargate cannot take. What differs between importers
     is read from the locals each declares: a default image, the container's
-    port, and the variable each own value and each socket's connections are
-    delivered as by default.
+    port, command and further ports, and the variable each own value and
+    each socket's connections are delivered as by default.
 
     Each fragment also reads the component's attachments: each
     core/referenced-secret attachment, or one a connection carries at a slot
@@ -100,7 +100,21 @@ spec:
     #   gpu             refused where it is declared: the Amazon ECS
     #                   developer guide's "Amazon ECS task definition
     #                   differences for Fargate" lists gpu among the task
-    #                   definition parameters not valid in Fargate tasks.
+    #                   definition parameters not valid in Fargate tasks;
+    #   container_args  a JSON list of one string or more, the arguments the
+    #                   image's entrypoint runs with in place of its default
+    #                   command, each rendered by the Recipe from the
+    #                   component's values and infra and its earlier locals,
+    #                   written as the container's Command, each argument as
+    #                   it stands. While it is not declared, the container
+    #                   runs the image's default command;
+    #   additional_ports
+    #                   a JSON list of one port mapping or more beside the
+    #                   container's port, each {"port": <port>, "protocol":
+    #                   <protocol>} or {"port_range": "<first>-<last>",
+    #                   "protocol": <protocol>}, the protocol tcp or udp, such
+    #                   as [{"port": 7882, "protocol": "udp"}] (Further
+    #                   ports, below).
     #
     # The name. The task definition's family is the component's name, which
     # the Amazon ECS task definition parameters take as up to 255 letters,
@@ -155,9 +169,27 @@ spec:
     # write a file's content into the container — the storage a Fargate task
     # mounts is an Amazon EBS or Amazon EFS volume or a bind mount, as the
     # same guide's "Task storage" lists, and the task definition fills none of
-    # them; an arg entry, because no command line is rendered, and Amazon ECS
-    # takes a container's command in place of the image's default one; and
-    # any custom mechanism.
+    # them; an arg entry, because the container's command is the Recipe's,
+    # its local container_args, which Amazon ECS runs in place of the image's
+    # default one, and an inject block has no place in it; and any custom
+    # mechanism.
+    #
+    # Further ports. The container maps its port, container_port or
+    # infra.port, over TCP, and each mapping additional_ports lists after it:
+    # a port as ContainerPort, or a range of ports from its first to its last
+    # as ContainerPortRange, over its protocol. Amazon ECS takes a port of a
+    # container in one mapping for each protocol, ranges that do not overlap,
+    # a range's first port below its last, and at most 100 ranges for a
+    # container, as the task definition's PortMappings states, so a mapping
+    # outside those rules, the container's own port among them, halts,
+    # naming the local. None is registered with a load balancer: TargetGroupArn
+    # and a core/public-ingress attachment serve the container's own port
+    # alone, and a further port is reached at the task's own address, through
+    # the operator's security groups. DELIBERATE NEAR-DUPLICATE:
+    # EcsFargateArguments reads container_args and additional_ports for
+    # Terraform with the same checks; a values mapping and a CloudFormation
+    # template share no catalog kind that composes one into the other, so a
+    # change to one is made to the other.
     #
     # The size. The task runs at the first pair of the task-size table of the
     # same guide ("Task CPU and memory"), by CPU and then by memory, that
@@ -360,7 +392,7 @@ spec:
         {{- fail (printf "the component %q is handed a file at %q by %s, and an Amazon ECS task definition on Fargate offers no way to write a file's content into the container: the storage a Fargate task mounts is an Amazon EBS or Amazon EFS volume or a bind mount, and the task definition fills none of them. Dictate the value as an env entry in that inject block instead" $id $name $by) }}
         {{- end }}
         {{- if eq $mechanism "arg" }}
-        {{- fail (printf "the component %q is handed the command-line argument %q by %s, and this realization renders no command line: Amazon ECS takes a container's command in place of the image's default one, which stays the image's own. Dictate the value as an env entry in that inject block instead" $id $name $by) }}
+        {{- fail (printf "the component %q is handed the command-line argument %q by %s, and this realization renders no command line from an inject block: the container's command is the Recipe's, its local container_args, which Amazon ECS runs in place of the image's default one. Dictate the value as an env entry in that inject block instead" $id $name $by) }}
         {{- end }}
         {{- fail (printf "the component %q is handed %q under the delivery mechanism %q by %s, and this realization delivers env entries only: dictate the value as an env entry in that inject block instead" $id $name $mechanism $by) }}
         {{- end }}
@@ -404,6 +436,64 @@ spec:
         {{- end }}
         {{- with toString (optional .locals "probe_path" "") }}
         {{- fail (printf "the Recipe importing %s declares the local probe_path as %q, and this realization declares no container health check: Amazon ECS runs one as a command inside the container, and an image this realization does not build may hold no tool to run one, while a load balancer target group's own health check is the operator's. Leave probe_path out of the Recipe realizing the component on Amazon ECS" $entry .) }}
+        {{- end }}
+        {{- $containerArgs := list }}
+        {{- with toString (optional .locals "container_args" "") }}
+        {{- $parsed := fromJson . }}
+        {{- $ok := and (kindIs "slice" $parsed) (gt (len $parsed) 0) }}
+        {{- if $ok }}{{ range $parsed }}{{ if not (typeIs "string" .) }}{{ $ok = false }}{{ end }}{{ end }}{{ end }}
+        {{- if not $ok }}
+        {{- fail (printf "the Recipe importing %s declares the local container_args as %s, and this fragment reads it as a JSON list of one string or more, the arguments the image's entrypoint runs with in place of its default command, such as [\"--port\", \"8080\"]: declare it so, or leave it out to run the image's default command" $entry .) }}
+        {{- end }}
+        {{- $containerArgs = $parsed }}
+        {{- end }}
+        {{- $additionalPorts := list }}
+        {{- with toString (optional .locals "additional_ports" "") }}
+        {{- $parsed := fromJson . }}
+        {{- $ok := and (kindIs "slice" $parsed) (gt (len $parsed) 0) }}
+        {{- if $ok }}
+        {{- range $parsed }}
+        {{- if not (and (kindIs "map" .) (eq (len .) 2) (has (toString (optional . "protocol" "")) (list "tcp" "udp"))) }}{{ $ok = false }}
+        {{- else if hasKey . "port" }}
+        {{- $p := toString (index . "port") }}
+        {{- if not (and (regexMatch `^[0-9]{1,5}$` $p) (ge (atoi $p) 1) (le (atoi $p) 65535)) }}{{ $ok = false }}{{ end }}
+        {{- else }}
+        {{- $r := toString (optional . "port_range" "") }}
+        {{- if not (regexMatch `^[0-9]{1,5}-[0-9]{1,5}$` $r) }}{{ $ok = false }}
+        {{- else if not (and (ge (atoi (first (splitList "-" $r))) 1) (lt (atoi (first (splitList "-" $r))) (atoi (last (splitList "-" $r)))) (le (atoi (last (splitList "-" $r))) 65535)) }}{{ $ok = false }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        {{- if not $ok }}
+        {{- fail (printf "the Recipe importing %s declares the local additional_ports as %s, and this fragment reads it as a JSON list of one port mapping or more, each {\"port\": <port>, \"protocol\": <protocol>} or {\"port_range\": \"<first>-<last>\", \"protocol\": <protocol>}, a port from 1 to 65535, a range's first port below its last, and the protocol tcp or udp, such as [{\"port\": 7882, \"protocol\": \"udp\"}]: declare it so" $entry .) }}
+        {{- end }}
+        {{- $spans := list }}
+        {{- if $port }}{{ $spans = append $spans (list "tcp" (atoi $port) (atoi $port) (printf "the container's own port %s" $port)) }}{{ end }}
+        {{- $ranges := 0 }}
+        {{- range $parsed }}
+        {{- $protocol := toString (index . "protocol") }}
+        {{- if hasKey . "port" }}
+        {{- $p := atoi (toString (index . "port")) }}
+        {{- $spans = append $spans (list $protocol $p $p (printf "port %d" $p)) }}
+        {{- $additionalPorts = append $additionalPorts (dict "port" $p "protocol" $protocol) }}
+        {{- else }}
+        {{- $r := toString (index . "port_range") }}
+        {{- $ranges = add1 $ranges }}
+        {{- $spans = append $spans (list $protocol (atoi (first (splitList "-" $r))) (atoi (last (splitList "-" $r))) (printf "ports %s" $r)) }}
+        {{- $additionalPorts = append $additionalPorts (dict "port_range" $r "protocol" $protocol) }}
+        {{- end }}
+        {{- end }}
+        {{- if gt $ranges 100 }}
+        {{- fail (printf "the Recipe importing %s declares the local additional_ports with %d port ranges, and Amazon ECS takes at most 100 port ranges for a container: join neighbouring ranges until 100 or fewer remain" $entry $ranges) }}
+        {{- end }}
+        {{- range $i, $one := $spans }}
+        {{- range $j, $other := $spans }}
+        {{- if and (lt $i $j) (eq (index $one 0) (index $other 0)) (le (index $one 1) (index $other 2)) (le (index $other 1) (index $one 2)) }}
+        {{- fail (printf "the Recipe importing %s declares the local additional_ports, which maps %s over %s where %s is mapped as well, and Amazon ECS maps a port of a container once for each protocol, with no two ranges overlapping: declare each port once for each protocol" $entry (index $other 3) (index $other 0) (index $one 3)) }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
         {{- end }}
         {{- $env := dict }}
         {{- $source := dict }}
@@ -771,11 +861,24 @@ spec:
               ContainerDefinitions:
                 - Name: main
                   Image: {{ toJson $image }}
+                  {{- with $containerArgs }}
+                  Command: {{ toJson . }}
+                  {{- end }}
                   Essential: true
-                  {{- if $port }}
+                  {{- if or $port $additionalPorts }}
                   PortMappings:
+                    {{- if $port }}
                     - ContainerPort: {{ $port }}
                       Protocol: tcp
+                    {{- end }}
+                    {{- range $additionalPorts }}
+                    {{- if hasKey . "port" }}
+                    - ContainerPort: {{ index . "port" }}
+                    {{- else }}
+                    - ContainerPortRange: {{ toJson (index . "port_range") }}
+                    {{- end }}
+                      Protocol: {{ index . "protocol" }}
+                    {{- end }}
                   {{- end }}
                   {{- if $env }}
                   Environment:
@@ -835,7 +938,7 @@ spec:
         {{- fail (printf "the component %q is handed a file at %q by %s, and an Amazon ECS task definition on Fargate offers no way to write a file's content into the container: the storage a Fargate task mounts is an Amazon EBS or Amazon EFS volume or a bind mount, and the task definition fills none of them. Dictate the value as an env entry in that inject block instead" $id $name $by) }}
         {{- end }}
         {{- if eq $mechanism "arg" }}
-        {{- fail (printf "the component %q is handed the command-line argument %q by %s, and this realization renders no command line: Amazon ECS takes a container's command in place of the image's default one, which stays the image's own. Dictate the value as an env entry in that inject block instead" $id $name $by) }}
+        {{- fail (printf "the component %q is handed the command-line argument %q by %s, and this realization renders no command line from an inject block: the container's command is the Recipe's, its local container_args, which Amazon ECS runs in place of the image's default one. Dictate the value as an env entry in that inject block instead" $id $name $by) }}
         {{- end }}
         {{- fail (printf "the component %q is handed %q under the delivery mechanism %q by %s, and this realization delivers env entries only: dictate the value as an env entry in that inject block instead" $id $name $mechanism $by) }}
         {{- end }}
@@ -879,6 +982,64 @@ spec:
         {{- end }}
         {{- with toString (optional .locals "probe_path" "") }}
         {{- fail (printf "the Recipe importing %s declares the local probe_path as %q, and this realization declares no container health check: Amazon ECS runs one as a command inside the container, and an image this realization does not build may hold no tool to run one, while a load balancer target group's own health check is the operator's. Leave probe_path out of the Recipe realizing the component on Amazon ECS" $entry .) }}
+        {{- end }}
+        {{- $containerArgs := list }}
+        {{- with toString (optional .locals "container_args" "") }}
+        {{- $parsed := fromJson . }}
+        {{- $ok := and (kindIs "slice" $parsed) (gt (len $parsed) 0) }}
+        {{- if $ok }}{{ range $parsed }}{{ if not (typeIs "string" .) }}{{ $ok = false }}{{ end }}{{ end }}{{ end }}
+        {{- if not $ok }}
+        {{- fail (printf "the Recipe importing %s declares the local container_args as %s, and this fragment reads it as a JSON list of one string or more, the arguments the image's entrypoint runs with in place of its default command, such as [\"--port\", \"8080\"]: declare it so, or leave it out to run the image's default command" $entry .) }}
+        {{- end }}
+        {{- $containerArgs = $parsed }}
+        {{- end }}
+        {{- $additionalPorts := list }}
+        {{- with toString (optional .locals "additional_ports" "") }}
+        {{- $parsed := fromJson . }}
+        {{- $ok := and (kindIs "slice" $parsed) (gt (len $parsed) 0) }}
+        {{- if $ok }}
+        {{- range $parsed }}
+        {{- if not (and (kindIs "map" .) (eq (len .) 2) (has (toString (optional . "protocol" "")) (list "tcp" "udp"))) }}{{ $ok = false }}
+        {{- else if hasKey . "port" }}
+        {{- $p := toString (index . "port") }}
+        {{- if not (and (regexMatch `^[0-9]{1,5}$` $p) (ge (atoi $p) 1) (le (atoi $p) 65535)) }}{{ $ok = false }}{{ end }}
+        {{- else }}
+        {{- $r := toString (optional . "port_range" "") }}
+        {{- if not (regexMatch `^[0-9]{1,5}-[0-9]{1,5}$` $r) }}{{ $ok = false }}
+        {{- else if not (and (ge (atoi (first (splitList "-" $r))) 1) (lt (atoi (first (splitList "-" $r))) (atoi (last (splitList "-" $r)))) (le (atoi (last (splitList "-" $r))) 65535)) }}{{ $ok = false }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        {{- if not $ok }}
+        {{- fail (printf "the Recipe importing %s declares the local additional_ports as %s, and this fragment reads it as a JSON list of one port mapping or more, each {\"port\": <port>, \"protocol\": <protocol>} or {\"port_range\": \"<first>-<last>\", \"protocol\": <protocol>}, a port from 1 to 65535, a range's first port below its last, and the protocol tcp or udp, such as [{\"port\": 7882, \"protocol\": \"udp\"}]: declare it so" $entry .) }}
+        {{- end }}
+        {{- $spans := list }}
+        {{- if $port }}{{ $spans = append $spans (list "tcp" (atoi $port) (atoi $port) (printf "the container's own port %s" $port)) }}{{ end }}
+        {{- $ranges := 0 }}
+        {{- range $parsed }}
+        {{- $protocol := toString (index . "protocol") }}
+        {{- if hasKey . "port" }}
+        {{- $p := atoi (toString (index . "port")) }}
+        {{- $spans = append $spans (list $protocol $p $p (printf "port %d" $p)) }}
+        {{- $additionalPorts = append $additionalPorts (dict "port" $p "protocol" $protocol) }}
+        {{- else }}
+        {{- $r := toString (index . "port_range") }}
+        {{- $ranges = add1 $ranges }}
+        {{- $spans = append $spans (list $protocol (atoi (first (splitList "-" $r))) (atoi (last (splitList "-" $r))) (printf "ports %s" $r)) }}
+        {{- $additionalPorts = append $additionalPorts (dict "port_range" $r "protocol" $protocol) }}
+        {{- end }}
+        {{- end }}
+        {{- if gt $ranges 100 }}
+        {{- fail (printf "the Recipe importing %s declares the local additional_ports with %d port ranges, and Amazon ECS takes at most 100 port ranges for a container: join neighbouring ranges until 100 or fewer remain" $entry $ranges) }}
+        {{- end }}
+        {{- range $i, $one := $spans }}
+        {{- range $j, $other := $spans }}
+        {{- if and (lt $i $j) (eq (index $one 0) (index $other 0)) (le (index $one 1) (index $other 2)) (le (index $other 1) (index $one 2)) }}
+        {{- fail (printf "the Recipe importing %s declares the local additional_ports, which maps %s over %s where %s is mapped as well, and Amazon ECS maps a port of a container once for each protocol, with no two ranges overlapping: declare each port once for each protocol" $entry (index $other 3) (index $other 0) (index $one 3)) }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
         {{- end }}
         {{- $env := dict }}
         {{- $source := dict }}
@@ -1246,11 +1407,24 @@ spec:
               ContainerDefinitions:
                 - Name: main
                   Image: {{ toJson $image }}
+                  {{- with $containerArgs }}
+                  Command: {{ toJson . }}
+                  {{- end }}
                   Essential: true
-                  {{- if $port }}
+                  {{- if or $port $additionalPorts }}
                   PortMappings:
+                    {{- if $port }}
                     - ContainerPort: {{ $port }}
                       Protocol: tcp
+                    {{- end }}
+                    {{- range $additionalPorts }}
+                    {{- if hasKey . "port" }}
+                    - ContainerPort: {{ index . "port" }}
+                    {{- else }}
+                    - ContainerPortRange: {{ toJson (index . "port_range") }}
+                    {{- end }}
+                      Protocol: {{ index . "protocol" }}
+                    {{- end }}
                   {{- end }}
                   {{- if $env }}
                   Environment:
