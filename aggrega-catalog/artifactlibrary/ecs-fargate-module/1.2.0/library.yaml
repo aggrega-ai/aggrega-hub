@@ -29,9 +29,10 @@ metadata:
     carrying no such attachment is unaffected by them.
 
     Each body also sets the variables a Recipe names in artifact_env, each an
-    artifact read with templatefile against uses, and the connection secrets
-    socket_secret_env names; a Recipe declaring none of these locals renders
-    as with EcsFargateModule 1.1.0.
+    artifact read with templatefile against uses, the connection secrets
+    socket_secret_env names, the command container_args gives and the
+    further port mappings additional_ports lists; a Recipe declaring none of
+    these locals renders as with EcsFargateModule 1.1.0.
 spec:
   artifacts:
     # The bundles. Each is one file, main.tf, which lands in the importing
@@ -39,12 +40,14 @@ spec:
     # fixed pass-through calls with its config input and hands back as its
     # service output; a Recipe therefore reads an output below as
     # module.<instance>.service.<output>. The template actions in each file
-    # read the component's attachments, as "Attachments" below sets out, and
+    # read the component's attachments, as "Attachments" below sets out,
     # whether the importing Recipe declares a route, as "The routes" below
-    # sets out, so every component of one Recipe importing a bundle and
-    # carrying the same attachments gets the same bytes, and everything else
-    # that differs between components arrives in config, which the
-    # EcsFargateArguments entry of the same name renders and checks.
+    # sets out, and whether it declares the locals container_args and
+    # additional_ports, as "The container" below sets out, so every component
+    # of one Recipe importing a bundle and carrying the same attachments gets
+    # the same bytes, and everything else that differs between components
+    # arrives in config, which the EcsFargateArguments entry of the same name
+    # renders and checks.
     #
     # Attachments. The lines at the top of each body read the component's own
     # attachments, each found by its Feature's type with any version set
@@ -100,11 +103,24 @@ spec:
     # to; in the Task body, cluster sets the schedule target's arn and
     # scheduler_role_arn its role_arn as well. A key a component does not need
     # is left out of config and reads as null, so nothing is emitted for it;
-    # artifact_env and uses are what "The routes" below sets out.
+    # command and additional_ports are what "The container" below sets out,
+    # and artifact_env and uses what "The routes" below sets out.
     #
     # The container. One essential container, main, runs the image with one
     # variable per key of environment, in the key order Terraform iterates a
-    # map in, and, where config carries port, maps that port. No health check
+    # map in, and, where config carries port, maps that port over TCP.
+    # Where the importing Recipe declares the local container_args, which
+    # EcsFargateArguments reads and checks, the body declares config's
+    # command, the list of arguments the container runs with in place of its
+    # image's default command, which Amazon ECS passes to the image's
+    # entrypoint as Docker's Cmd; the entrypoint stays the image's own. Where
+    # it declares the local additional_ports, the body declares config's
+    # additional_ports and maps each after the container's own port, a port
+    # as containerPort or a range of ports as containerPortRange, each over
+    # its protocol, tcp or udp; none is registered with a load balancer, so a
+    # port the operator's target group does not serve is reached at the
+    # task's own address, through the operator's security groups. A Recipe
+    # declaring neither gets the bytes it gets without them. No health check
     # is declared: Amazon ECS runs a container health check as a command
     # inside the container, and an image a body does not name may hold no
     # tool to run one. Where config names awslogs_group, the container's
@@ -151,6 +167,8 @@ spec:
     Service:
       main.tf: |
         {{- $routes := toString (optional .locals "artifact_env" "") -}}
+        {{- $args := toString (optional .locals "container_args" "") -}}
+        {{- $ports := toString (optional .locals "additional_ports" "") -}}
         {{- $public := false -}}
         {{- $secrets := dict -}}
         {{- range $name, $a := (default dict .features) -}}
@@ -212,7 +230,17 @@ spec:
           type = object({
             name               = string
             image              = string
+        {{- if $args }}
+            command            = list(string)
+        {{- end }}
             port               = optional(number)
+        {{- if $ports }}
+            additional_ports = list(object({
+              port       = optional(number)
+              port_range = optional(string)
+              protocol   = string
+            }))
+        {{- end }}
             cpu                = string
             memory             = string
             desired_count      = number
@@ -262,6 +290,29 @@ spec:
         }
 
         locals {
+        {{- if $ports }}
+          # The container's port mappings: its port over TCP, where config carries one,
+          # then each of additional_ports, a port or a range of ports over its protocol.
+          port_mappings = {
+            portMappings = concat(
+              var.config.port == null ? [] : [
+                {
+                  containerPort = var.config.port
+                  protocol      = "tcp"
+                }
+              ],
+              [
+                for p in var.config.additional_ports : {
+                  for k, v in {
+                    containerPort      = p.port
+                    containerPortRange = p.port_range
+                    protocol           = p.protocol
+                  } : k => v if v != null
+                }
+              ],
+            )
+          }
+        {{- else }}
           # The container's port mapping, present only where config carries a port.
           port_mappings = {
             for k, v in {
@@ -273,6 +324,7 @@ spec:
               ]
             } : k => v if v != null
           }
+        {{- end }}
 
           # The container's log configuration, present only where config names a log
           # group. The stream prefix is the service's name, so each task's stream is
@@ -308,6 +360,9 @@ spec:
               {
                 name        = "main"
                 image       = var.config.image
+        {{- if $args }}
+                command     = var.config.command
+        {{- end }}
                 essential   = true
                 environment = [for k, v in var.config.environment : { name = k, value = v }]
                 {{- if $secrets }}
@@ -383,6 +438,8 @@ spec:
     Task:
       main.tf: |
         {{- $routes := toString (optional .locals "artifact_env" "") -}}
+        {{- $args := toString (optional .locals "container_args" "") -}}
+        {{- $ports := toString (optional .locals "additional_ports" "") -}}
         {{- $secrets := dict -}}
         {{- range $name, $a := (default dict .features) -}}
         {{- $type := first (splitList ":" (toString (optional $a "type" ""))) -}}
@@ -444,7 +501,17 @@ spec:
           type = object({
             name                         = string
             image                        = string
+        {{- if $args }}
+            command                      = list(string)
+        {{- end }}
             port                         = optional(number)
+        {{- if $ports }}
+            additional_ports = list(object({
+              port       = optional(number)
+              port_range = optional(string)
+              protocol   = string
+            }))
+        {{- end }}
             cpu                          = string
             memory                       = string
             environment                  = map(string)
@@ -495,6 +562,29 @@ spec:
         }
 
         locals {
+        {{- if $ports }}
+          # The container's port mappings: its port over TCP, where config carries one,
+          # then each of additional_ports, a port or a range of ports over its protocol.
+          port_mappings = {
+            portMappings = concat(
+              var.config.port == null ? [] : [
+                {
+                  containerPort = var.config.port
+                  protocol      = "tcp"
+                }
+              ],
+              [
+                for p in var.config.additional_ports : {
+                  for k, v in {
+                    containerPort      = p.port
+                    containerPortRange = p.port_range
+                    protocol           = p.protocol
+                  } : k => v if v != null
+                }
+              ],
+            )
+          }
+        {{- else }}
           # The container's port mapping, present only where config carries a port.
           port_mappings = {
             for k, v in {
@@ -506,6 +596,7 @@ spec:
               ]
             } : k => v if v != null
           }
+        {{- end }}
 
           # The container's log configuration, present only where config names a log
           # group. The stream prefix is the task definition's family, so each run's
@@ -541,6 +632,9 @@ spec:
               {
                 name        = "main"
                 image       = var.config.image
+        {{- if $args }}
+                command     = var.config.command
+        {{- end }}
                 essential   = true
                 environment = [for k, v in var.config.environment : { name = k, value = v }]
                 {{- if $secrets }}
