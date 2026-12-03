@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: nats-container-apps
+  version: 1.0.0
+  # The licence of the vendored module, the Azure Verified Modules programme's
+  # container app module: the third-party template this Recipe pins and wraps in
+  # the output. The container app it creates is a service the reader contracts
+  # for directly with Microsoft, under Azure's terms.
+  license: MIT
+  description: >
+    A NATS server as one Azure Container Apps app running the upstream nats
+    image at infra.engine_version as one replica, at the smallest Consumption
+    size meeting infra.compute, deployed from an Azure Resource Manager
+    template through Microsoft's Azure Verified Modules module
+    avm/res/app/container-app at 0.23.1, MIT, pinned by digest in entity.lock,
+    with the module's telemetry off. Clients speak NATS's own protocol over
+    TCP on 4222, the port the image's configuration fixes. Reach for it where
+    the Release deploys an Azure Resource Manager template: the Container Apps
+    environment is the operator's, required under infra.overrides.
+
+    The app's ingress is internal and carries TCP: the other apps and jobs of
+    its environment reach the server at the app's name and port 4222, which it
+    publishes as host and port, with protocol nats. Nothing outside the
+    environment reaches it, and no load balancer or address is created.
+
+    The server runs without authentication: NATS reads its credentials from
+    its command line or its configuration file, and this realization renders
+    neither, so a credential attached to the password slot is refused by
+    name, as are an infra.port other than 4222, a core/public-ingress
+    attachment, which Container Apps routes over HTTP by host name, and an
+    infra.overrides key this Recipe does not read.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: arm
+  implements: core/messaging/nats:1.0.0
+
+  # The module's compiled template, as the Azure Verified Modules programme
+  # publishes it to its registry at version 0.23.1, the module Bicep names
+  # br/public:avm/res/app/container-app:0.23.1. `aggrega pin` records the
+  # digests of its manifest and of its template layer in entity.lock, and every
+  # build reads exactly those bytes. The provider reads the template, main.json,
+  # and wraps it as one nested deployment, which creates only the app, with the
+  # module's telemetry turned off. It is the module arm/worker-container-apps
+  # sources, at the same version and digest.
+  source:
+    kind: bicep-module-oci
+    url: oci://mcr.microsoft.com/bicep/avm/res/app/container-app
+    version: 0.23.1
+
+  # This Recipe reads from infra.overrides:
+  #   container_app_environment_id - string (environmentResourceId; location), required
+  #   identity_ids                 - []string (managedIdentities.userAssignedResourceIds), required beside a referenced secret
+  #   registry_server              - string (registries[0].server)
+  #   registry_identity            - string (registries[0].identity)
+  #   registry_username            - string (registries[0].username)
+  #   registry_password_secret_id  - string (a secrets entry's keyVaultUrl)
+  #   registry_password_identity   - string (that secrets entry's identity)
+  #   secrets                      - map[string]{origin: string, identity: string} (secrets; containers[0].env)
+  #   enable_telemetry             - refused while true: telemetry is always off
+  #   registry_password            - refused: the password is read from Key Vault
+  #
+  # Each is read as arm/worker-container-apps reads it, under the same name, and
+  # ContainerAppParameters#/mappings/AppParameters sets out how; the module
+  # parameter each sets is given in brackets. The environment, the operator's,
+  # is read by its resource ID,
+  # /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/managedEnvironments/<name>,
+  # which also gives the app its region and the network it sits in.
+  # identity_ids are the resource IDs of user-assigned managed identities that
+  # already exist, and Container Apps reads each secret delivered by reference
+  # with the one named first, so the operator allows that identity to read
+  # them; no identity and no role assignment is created. A private image is
+  # pulled from registry_server with registry_identity, or with
+  # registry_username and the password Container Apps reads from the Key Vault
+  # secret registry_password_secret_id names, with the identity
+  # registry_password_identity names. secrets maps a variable to a Key Vault
+  # secret the app reads by reference, as a core/referenced-secret attachment
+  # on the component does. The app is created in the resource group the
+  # template is deployed to, on the environment's Consumption workload
+  # profile. Any other infra.overrides key halts the build, by the assertion
+  # overrides_known below, since ContainerAppParameters refuses no key it does
+  # not read: resource_group_name and workload_profile_name among them, which
+  # the Container Apps realization on Terraform reads and this one does not,
+  # as the sentence above says, and container_app_environment_certificate_id,
+  # which the server products read beside a core/public-ingress attachment,
+  # refused here.
+  #
+  # Who reaches the server. The local ingress_transport below makes the app's
+  # ingress TCP: ContainerAppParameters binds ingressTransport tcp and
+  # exposedPort equal to infra.port, the target port, to the module. The
+  # ingress is internal, ingressExternal false: the other apps and jobs of the
+  # app's environment reach the server at the app's name and that port, as
+  # Microsoft's "Ingress in Azure Container Apps" says of TCP ingress; the
+  # address is not published at the environment's inbound address, and
+  # Container Apps holds an exposed port unique in the environment for
+  # external TCP ingress alone, so two internal TCP apps may share it. That a
+  # running environment routes the connection is unverified: no build reaches
+  # one. host publishes the app's name, the module's name output, read from
+  # the nested deployment this component becomes, whose symbolic name is the
+  # instance id folded into words; Azure Resource Manager evaluates the
+  # expression when the template deploys. port publishes infra.port and
+  # protocol nats, as helm/nats publishes its Service. No load balancer,
+  # address or DNS record is created.
+  #
+  # The port. The nats image starts the server with the configuration file it
+  # carries, which fixes the client port at 4222, and NATS reads its port
+  # from its command line or a configuration file alone, not from the
+  # environment. This realization renders neither, so the server listens on
+  # 4222 whatever infra.port says: an infra.port other than 4222, which would
+  # expose a port nothing answers on, halts the build by the assertion
+  # client_port_is_4222 below. The same file opens the monitoring port 8222
+  # and the cluster port 6222, whose routes it authorizes with a user and
+  # password written in it; the ingress carries neither.
+  #
+  # Authentication. helm/nats starts the server with --user and --pass
+  # arguments when a credential is attached to the password slot, the
+  # password taken from the variable the runtime expands into the argument.
+  # NATS reads its credentials from its command line or a configuration file
+  # alone, this realization renders no command line, and
+  # ContainerAppParameters carries no file into the container. A referenced
+  # secret on the slot would reach the container as a variable the server
+  # never reads, leaving it unauthenticated without a word. So any credential
+  # attached to the password slot halts the build, by the assertion
+  # password_not_delivered below, and the server runs without
+  # authentication, the Component's own default, reached only from inside
+  # its environment.
+  #
+  # Public ingress. core/public-ingress publishes a server at a host name,
+  # which Container Apps routes over HTTP, and NATS's clients speak its own
+  # protocol over TCP. So this Recipe declares no native_ingress, and a
+  # core/public-ingress attachment halts the build by the assertion
+  # public_ingress_not_served below, which runs first;
+  # ContainerAppParameters refuses the attachment beside ingress_transport as
+  # well, and arm/public-ingress-native a Recipe declaring no native_ingress.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — infra.engine_version as the tag of the nats image, the image
+  #     the app runs, since the Component declares no infra.image; infra.port,
+  #     4222, as the ingress's target and exposed port, the readiness probe's
+  #     port and the port published; infra.compute.cpu and
+  #     infra.compute.memory as the Consumption size
+  #     ContainerAppParameters#/mappings/AppParameters chooses; the overrides
+  #     above; env entries of the component's own inject block, each a
+  #     variable the server does not read; and a core/referenced-secret
+  #     attachment on the component, one more variable read from the Key
+  #     Vault secret it names.
+  #   refused — a credential on the password slot, an infra.port other than
+  #     4222, a core/public-ingress attachment and an infra.overrides key
+  #     this Recipe does not read, by the assertions below; infra.replicas
+  #     and infra.published_port, which the Component does not declare, so
+  #     aggrega pull refuses each by name, and ContainerAppParameters binds
+  #     the app's replica count to 1, as helm/nats runs one replica; and, by
+  #     ContainerAppParameters, a compute quantity it cannot read and a pair
+  #     no Consumption size meets, a component name Container Apps does not
+  #     take for an app, a variable under a name Container Apps sets itself,
+  #     a variable two sources deliver, a value declared sensitive that an
+  #     inject block delivers into a variable, a file entry of an inject
+  #     block, whose content the template would carry as text, an arg or
+  #     custom-mechanism entry, registry_password, enable_telemetry while it
+  #     is true, an override not of the form above, a referenced secret
+  #     naming no Key Vault secret's resource ID or set beside no
+  #     identity_ids, and a core/referenced-secret-set attachment, since Key
+  #     Vault holds one value in each secret.
+  #   not read — values.user, which names the client user only beside a
+  #     credential on the password slot, refused above;
+  #     infra.monitoring_port, read by the chart-backed realization alone, as
+  #     helm/nats ignores it; and infra.source_version, the chart version
+  #     that realization pulls.
+  #
+  # The probes. helm/nats opens a TCP connection to the client port for its
+  # readiness and liveness probes. ContainerAppParameters renders a readiness
+  # probe opening a TCP connection to infra.port and no other probe; the
+  # ingress sends the replica no connection until the server accepts one.
+  locals:
+    # The locals ContainerAppParameters reads. DELIBERATE NEAR-DUPLICATE: the
+    # same facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import; helm/nats is their
+    # source, the image it runs, and a change to one is made to each. The
+    # port is infra.port; no own value, connection or credential is
+    # delivered by default, and no probe path and no GPU.
+    default_image: 'nats:{{ .infra.engine_version }}'
+    # The app's ingress carries TCP to infra.port, exposed at that port
+    # inside the environment, as "Who reaches the server" above sets out.
+    ingress_transport: tcp
+
+  assertions:
+    # registry_password passes this assertion, so that ContainerAppParameters
+    # refuses it, saying how the password is given by reference instead.
+    overrides_known: >-
+      {{- $known := list "container_app_environment_id" "identity_ids" "registry_server" "registry_identity" "registry_username" "registry_password_secret_id" "registry_password_identity" "secrets" "enable_telemetry" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (or (has $k $known) (eq $k "registry_password")) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads container_app_environment_id, identity_ids, registry_server, registry_identity, registry_username, registry_password_secret_id, registry_password_identity, secrets and enable_telemetry from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    client_port_is_4222: >-
+      {{- if ne (toString .infra.port) "4222" -}}
+      {{- fail (printf "infra.port of %q is %v, and the nats image starts the server with its own configuration file, which fixes the client port at 4222, while NATS reads its port from its command line or a configuration file alone and this realization renders neither, so nothing would answer on %v: remove infra.port from the Release, or set it to 4222" .metadata.instance_id .infra.port .infra.port) -}}
+      {{- end -}}
+    password_not_delivered: >-
+      {{- if hasKey (default dict .features) "password" -}}
+      {{- fail (printf "%q carries a credential on its password slot, and NATS reads a user and password from its command line or its configuration file alone, which this realization renders neither of on Azure Container Apps, so the credential would reach the container as a variable the server never reads and the server would run without authentication: remove the password attachment from %q for this target" .metadata.instance_id .metadata.instance_id) -}}
+      {{- end -}}
+    public_ingress_not_served: >-
+      {{- range $name, $a := (default dict .features) -}}
+      {{- if eq (first (splitList ":" (toString (optional $a "type" "")))) "core/public-ingress" -}}
+      {{- fail (printf "core/public-ingress attachment %q on %q publishes it at a host name, which Azure Container Apps routes over HTTP, and NATS's clients speak its own protocol over TCP, which that route does not carry: remove the attachment, and reach the server over TCP from inside its environment at the app's name and port" $name $.metadata.instance_id) -}}
+      {{- end -}}
+      {{- end -}}
+
+  # The String Pipe: the compiler does not interpret these strings. host reads
+  # the module's name output from the nested deployment this component
+  # becomes, as "Who reaches the server" above sets out: it resolves for a
+  # consumer in the same template, through the link for a consumer in another
+  # arm template, and as text on another target.
+  provides:
+    host: "[reference('{{ capitalizedWords .context.instance_id }}').outputs.name.value]"
+    port: "{{ .infra.port }}"
+    protocol: "nats"
+
+  valuesMapping:
+    $import: ContainerAppParameters:1.2.0#/mappings/AppParameters
