@@ -1,0 +1,302 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: vllm-cloud-run
+  version: 1.0.0
+  license: Apache-2.0
+  description: >
+    vLLM as one Cloud Run service with one NVIDIA L4 GPU, running
+    vllm/vllm-openai at infra.engine_version on infra.port, on the catalog's
+    shared Cloud Run body. The server takes the model values.model names, its
+    port and, where the Aggregate sets them, values.served_model_name and
+    values.context_window on its command line, as helm/vllm passes them, and
+    downloads the model when it starts, into the instance's memory. Reach for
+    it in a Google Cloud project with a VPC network and GPU quota in its
+    region: the project, region, network and service account are the
+    operator's, each required under infra.overrides, and infra.gpu.count is
+    1. It publishes the service's URL with /v1 as endpoint, with its host,
+    port 443, protocol https and the name a request asks the model for.
+
+    Its ingress is internal; core/public-ingress, bound to
+    terraform/public-ingress-cloud-run, publishes it through a load balancer.
+    A core/referenced-secret at api_key, values.key VLLM_API_KEY, is the key
+    the server then requires under /v1, and one at model_pull_token,
+    values.key HF_TOKEN, the token gated weights are downloaded with; Cloud
+    Run reads each from the Secret Manager secret version it names. A
+    component with no GPU, more than one GPU, a runtime class and an
+    infra.overrides key this Recipe does not read are refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-model/vllm:1.0.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's Service body documents, and each is read as
+  # terraform/server-cloud-run reads it, under the same name: the project,
+  # the network and the identity the service runs as are provisioned outside
+  # this Release, and this Recipe never chooses one for the operator.
+  # private_network is the network's resource link,
+  # projects/<project>/global/networks/<name>; egress to a private address
+  # goes through it by Direct VPC egress, and the server reaches the Hugging
+  # Face Hub, where it downloads the model, through the egress the operator
+  # gives the project. service_account is the email of the account the
+  # server runs as, and it reads each secret delivered below, so the
+  # operator grants it the Secret Manager Secret Accessor role on them; no
+  # IAM binding is emitted. Any other infra.overrides key halts the build,
+  # by the assertion below, since CloudRunArguments refuses no key it does
+  # not read.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the locals native_ingress, project_id and region, each written as
+  # terraform/server-cloud-run writes it.
+  #
+  # Who reaches the server. The service's ingress is internal, fixed in the
+  # body, and Cloud Run checks every request for the Cloud Run Invoker role,
+  # which this Recipe grants to nobody: the operator grants it outside the
+  # Release to the identities that may call. A core/public-ingress
+  # attachment, bound to terraform/public-ingress-cloud-run, publishes the
+  # server at the attachment's host name through an external Application
+  # Load Balancer that FeatureRecipe renders from the locals project_id and
+  # region; the Service body opens the service's ingress to the load
+  # balancer and grants allUsers the Cloud Run Invoker role, since the load
+  # balancer forwards each request without an identity token, and the server
+  # then answers any caller unless an api_key secret is attached.
+  # A caller that presents no Google identity token, as a client holding
+  # only the server's key does, reaches the service only through that
+  # attachment, so a working install attaches core/public-ingress; the
+  # attachment is the Release's, and this Recipe never adds one.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.model, infra.port, values.served_model_name and
+  #     values.context_window, where the Aggregate sets them, as the server's
+  #     command line, the local container_args below, which Cloud Run runs in
+  #     place of the image's default command; infra.engine_version as the
+  #     image's tag; infra.port also as the container's port; infra.compute.cpu
+  #     and infra.compute.memory as the size
+  #     CloudRunArguments#/mappings/ServiceArguments chooses, at least 4 vCPU
+  #     with 16 GiB beside the GPU; infra.replicas as the service's instance
+  #     count, or, where the Release sets infra.min_replicas, the service
+  #     scaled automatically from infra.min_replicas to infra.max_replicas,
+  #     infra.replicas then unread; infra.gpu.count, required and 1, as
+  #     below; the overrides above; env and file entries of an inject block,
+  #     each a variable or a file mounted from a secret volume; the api_key
+  #     and model_pull_token slots, and any other core/referenced-secret
+  #     attachment on the component, one more variable read from the Secret
+  #     Manager secret version it names; and a core/public-ingress
+  #     attachment, as above.
+  #   refused — an infra.overrides key this Recipe does not read, a missing
+  #     infra.gpu.count, a count above 1 or an infra.gpu.runtime_class, and
+  #     an attachment at api_key or model_pull_token that is no
+  #     core/referenced-secret naming the variable the server reads, by the
+  #     assertions below; a values.context_window below 1, which aggrega
+  #     pull refuses against the Component's schema (E0168); and, by
+  #     CloudRunArguments, a size no Cloud Run size meets, a component name
+  #     Cloud Run does not take, a variable Cloud Run reserves, PORT among
+  #     them, a file path it cannot mount, an arg or custom-mechanism inject
+  #     entry, since the command line is this Recipe's alone, a
+  #     core/referenced-secret attachment naming no Secret Manager secret
+  #     version, a core/referenced-secret-set attachment, and an attachment of
+  #     a Feature labelled feature.aggrega.ai/kind: secret that
+  #     the library delivers nothing for, such as core/random-password, whether on
+  #     the component or carried by a connection. A core/secret-provided
+  #     attachment passes it, since the library reads no attachment's own inject
+  #     block, so one written without such a block builds and delivers nothing.
+  #   not read — infra.model_cache.size and infra.model_cache.class: a Cloud
+  #     Run instance mounts no disk of its own, and the server downloads the
+  #     weights into its file system, which Cloud Run holds in the instance's
+  #     memory, so infra.compute.memory holds the weights beside the server;
+  #     infra.model_artifact, a pointer the Component declares ahead of any
+  #     realization reading it, the weights coming from values.model, as on
+  #     helm/vllm; infra.max_replicas without infra.min_replicas, which
+  #     CloudRunArguments reads only as the bound of an automatically scaled
+  #     service, as helm/vllm reads neither; and values.display_name and
+  #     values.description, which describe the model to its readers.
+  #
+  # The GPU. vLLM runs here only with a GPU. Its image, vllm/vllm-openai, is
+  # the CUDA build and starts only on a GPU, and its documented CPU form is
+  # another image, vllm/vllm-openai-cpu, which this Recipe does not select,
+  # so a component setting no infra.gpu.count halts the build by the
+  # assertion below rather than run without one. Cloud Run gives an
+  # instance one GPU, and no runtime class, so infra.gpu.count 1 is one
+  # NVIDIA L4, the local gpu below, which CloudRunArguments sizes to at
+  # least 4 vCPU with 16 GiB, the L4's floor; the NVIDIA RTX PRO 6000, the
+  # other GPU Cloud Run offers, needs 20 vCPU with 80 GiB, beyond every size
+  # CloudRunArguments chooses, so it is never named here. The image's tag is
+  # a CUDA build of the server, as the Component's default is. The one GPU
+  # is one worker, so the server runs no tensor parallelism, which is what
+  # its Docker guide's --ipc=host or --shm-size serves; helm/vllm sets
+  # neither, and this Recipe sets neither. The project's GPU quota in the
+  # region bounds the instances Cloud Run can start, and a service scaled
+  # automatically keeps infra.max_replicas within it. Cloud Run gives a
+  # service with a GPU zonal redundancy unless it is turned off, which this
+  # Recipe does not do, so the quota it draws on is the zonally redundant
+  # one. Google's "Configure GPU" page
+  # (docs.cloud.google.com/run/docs/configuring/services/gpu, read) states
+  # one GPU per instance, 4 CPU and 16 GiB at least for an L4, 20 CPU and
+  # 80 GiB at least for the RTX PRO 6000, and zonal redundancy on by default
+  # for a new service.
+  #
+  # The command line. The server takes its model on its command line alone,
+  # as --model, and no environment variable names one, so the local
+  # container_args below is the list helm/vllm passes the image, in its
+  # order: --model with values.model, --port with infra.port, then
+  # --served-model-name with values.served_model_name and --max-model-len
+  # with values.context_window where the Aggregate sets each. The image's
+  # entrypoint is the server, so the list is its arguments, and an inject
+  # block's arg entry, which would add to them, halts the build by
+  # CloudRunArguments. The name a request asks the server for is
+  # values.served_model_name where set and values.model otherwise, as
+  # helm/vllm publishes it.
+  #
+  # Whether the server keeps --model is not verified beyond one tag: its log at
+  # v0.17.0, run here, calls the flag deprecated and still serves with it; no
+  # later tag was run, and the Component's default tag, v0.6.3, takes it as
+  # helm/vllm does.
+  #
+  # The weights. helm/vllm downloads the model in a step of its own before
+  # the server starts; here the server downloads it itself when it starts,
+  # given --model, from the Hugging Face Hub into its cache under the
+  # container's home, which Cloud Run holds in the instance's memory, so the
+  # weights count against infra.compute.memory, and each instance downloads
+  # them again when it starts. Google's container runtime contract
+  # (docs.cloud.google.com/run/docs/container-contract, read) says the file
+  # system is "an in-memory file system, so writing to it uses the instance's
+  # memory", with no size limit to set. With the model_pull_token slot attached, the
+  # token reaches the server as HF_TOKEN, the variable it downloads with,
+  # where helm/vllm hands it to the download step; a gated model needs it,
+  # from an account that accepted the model's terms.
+  #
+  # The key. With the api_key slot attached the server reads VLLM_API_KEY at
+  # start and answers a request under /v1 only when it carries the key as a
+  # bearer token; its /health and /metrics routes sit outside /v1 and stay
+  # open.
+  #
+  # The probes. The server documents /health, and documents no start-up
+  # time. No probe path is declared: no local the shared Cloud Run arguments
+  # read sets a probe's timing, and the service keeps Cloud Run's default
+  # startup probe. Google's Cloud Run health checks page
+  # (docs.cloud.google.com/run/docs/configuring/healthchecks, read) gives it
+  # as a TCP probe with a 240-second timeout and one failure allowed, so a
+  # model that takes longer than that to download and load fails the
+  # revision's start.
+  #
+  # The metrics. The server serves its Prometheus metrics at /metrics on the
+  # port it serves the API on. While one instance runs, metrics_endpoint is
+  # that address on the service's URL, reached with the Cloud Run Invoker
+  # role as any other request is; while more can run, it is empty, since
+  # the URL reaches one instance a scrape, and metrics_service,
+  # metrics_service_port, metrics_pod_selector, metrics_pod_port and
+  # metrics_path, which name a Kubernetes Service or its pods, are empty on
+  # Cloud Run.
+  locals:
+    # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+    # facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import; helm/vllm is their
+    # source, the image and the arguments it hands the server, and a change
+    # to one is made to each. The port is infra.port; no connection, since
+    # the Component declares no socket; no probe path, as above.
+    default_image: 'vllm/vllm-openai:{{ .infra.engine_version }}'
+    container_args: '["--model", {{ toJson .values.model }}, "--port", "{{ .infra.port }}"{{ with .values.served_model_name }}, "--served-model-name", {{ toJson . }}{{ end }}{{ if hasKey .values "context_window" }}, "--max-model-len", "{{ int64 (index .values "context_window") }}"{{ end }}]'
+    # One NVIDIA L4 while infra.gpu.count is set, as "The GPU" above sets
+    # out. The assertions gpu_required and gpu_fits_the_service refuse a
+    # missing count and a count above 1.
+    gpu: '{{ if optional (optional .infra "gpu" dict) "count" 0 }}{"count": 1, "type": "nvidia-l4"}{{ end }}'
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's ingress and its invoker binding, written by CloudRunModule's
+    # Service body. terraform/public-ingress-cloud-run reads it and halts
+    # when it is empty, and when it is not exactly this value; the value is
+    # the contract between the two, and a change to one is made to the
+    # other.
+    native_ingress: Cloud Run ingress and invoker
+    # The project and the region the service runs in,
+    # infra.overrides.project_id and infra.overrides.region as the Release
+    # writes them, each empty while the Release writes none or writes other
+    # than a string; CloudRunArguments requires both, and halts on either
+    # missing. A FeatureRecipe attached to the server reads them to place
+    # what it renders beside the service, and halts when either is empty.
+    # Each is named after the infra.overrides key it reads.
+    project_id: '{{ $v := optional (optional .infra "overrides" dict) "project_id" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    region: '{{ $v := optional (optional .infra "overrides" dict) "region" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+
+  # An attachment is found by its Feature's type, with any version it was
+  # authored with set aside.
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    gpu_required: >-
+      {{- if not (optional (optional .infra "gpu" dict) "count" 0) -}}
+      {{- fail (printf "the component %q sets no infra.gpu.count, and this realization runs vLLM on Cloud Run only with a GPU: its image, vllm/vllm-openai, is the CUDA build, and its CPU form is another image this realization does not select. Set infra.gpu.count to 1 in the Release to run it on one NVIDIA L4, or map the component to a realization that runs it on CPU" .metadata.instance_id) -}}
+      {{- end -}}
+    gpu_fits_the_service: >-
+      {{- with optional .infra "gpu" dict -}}
+      {{- if hasKey . "runtime_class" -}}
+      {{- fail (printf "infra.gpu.runtime_class of %q is %q, and Cloud Run runs an instance with a GPU under a container runtime of its own choosing, taking no runtime class: remove infra.gpu.runtime_class from the Release" $.metadata.instance_id (toString .runtime_class)) -}}
+      {{- end -}}
+      {{- if gt (int (optional . "count" 0)) 1 -}}
+      {{- fail (printf "infra.gpu.count of %q is %d, and Cloud Run gives an instance one GPU: set infra.gpu.count in the Release to 1, or map the component to a realization that gives it more" $.metadata.instance_id (int (optional . "count" 0))) -}}
+      {{- end -}}
+      {{- end -}}
+    secret_slots_reach_their_variables: >-
+      {{- range $slot, $variable := dict "api_key" "VLLM_API_KEY" "model_pull_token" "HF_TOKEN" -}}
+      {{- with optional (default dict $.features) $slot dict -}}
+      {{- $type := first (splitList ":" (toString (optional . "type" ""))) -}}
+      {{- $key := toString (optional (optional . "values" dict) "key" "") -}}
+      {{- if not (and (eq $type "core/referenced-secret") (eq $key $variable)) -}}
+      {{- fail (printf "the %s slot of %q holds a %s attachment naming values.key %q, and vLLM reads that secret from %s alone, which this realization delivers only from a core/referenced-secret naming values.key %s, read by Cloud Run from the Secret Manager secret version it names; any other attachment would reach the server under no name it reads. Attach core/referenced-secret at %s with values.key %s, or remove the attachment" $slot $.metadata.instance_id $type $key $variable $variable $slot $variable) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the service, the secrets holding its files, the
+    # variables Cloud Run reads from Secret Manager and, with
+    # core/public-ingress, the public invoker binding.
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/Service
+
+  # The service's run.app URL, read off the body's uri output, and its parts:
+  # the host is the URL's third /-separated field, the separator read from
+  # the URL itself so the expression holds no quoted text, and Cloud Run
+  # serves the URL over HTTPS on 443 whatever port the container listens on.
+  # The OpenAI-compatible routes answer under /v1, as on helm/vllm.
+  provides:
+    host: "${split(substr(module.{{ .context.instance_id }}.service.uri, 6, 1), module.{{ .context.instance_id }}.service.uri)[2]}"
+    port: "443"
+    endpoint: "${module.{{ .context.instance_id }}.service.uri}/v1"
+    model: "{{ default .values.model .values.served_model_name }}"
+    protocol: "https"
+    metrics_endpoint: "{{ if and (le (int .infra.replicas) 1) (not (hasKey .infra \"min_replicas\")) }}${module.{{ .context.instance_id }}.service.uri}/metrics{{ end }}"
+    metrics_service: ""
+    metrics_service_port: ""
+    metrics_pod_selector: ""
+    metrics_pod_port: ""
+    metrics_path: ""
+
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/ServiceArguments
