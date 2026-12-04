@@ -2863,15 +2863,21 @@ does not declare reads as empty rather than stopping the build:
 | `value_env` | a JSON object mapping each own value the Recipe delivers by default, `values.<key>`, to the variable it is delivered as |
 | `socket_env` | a JSON object mapping each socket whose connections the Recipe delivers by default to an object mapping each variable to the key of the target's `provides` it carries; locals cannot read connections, so the names travel as this table |
 | `probe_path` | the HTTP path the container's probes request; where it is undeclared no HTTP probe is rendered, and a target's own probe stays: a Container Apps app listening on a port keeps a TCP readiness probe on it, and a Cloud Run service keeps Cloud Run's default startup probe |
-| `gpu` | `{"count": 1, "type": <accelerator>}`, read on Cloud Run alone |
+| `gpu` | `{"count": 1, "type": <accelerator>}` on Cloud Run; `{"count": 1}` on Container Apps through Terraform, where the app runs on the GPU workload profile `infra.overrides.workload_profile_name` names |
 | `artifact_files` | a JSON object mapping each path a file is mounted at to the artifact holding the file, read on Cloud Run and Container Apps through Terraform ("The routes" below) |
 | `artifact_env` | a JSON object mapping each variable to the artifact holding its value, read on the three Terraform services ("The routes" below) |
 | `socket_secret_env` | a JSON object mapping each socket whose connections carry a referenced secret the Recipe delivers by default to an object mapping each variable to the slot of the connection holding it, read on every container target ("A connection's referenced secret" below) |
+| `container_args` | a JSON list of one string or more, the arguments the container runs with in place of the image's default command, each rendered by the Recipe; read on every container target, and an empty string halts |
+| `additional_ports` | a JSON list of `{"port": <number>, "protocol": "tcp" or "udp"}` or `{"port_range": "<from>-<to>", "protocol": ...}`, the further port mappings of a task, read on Amazon ECS |
+| `ingress_transport` | how the platform's ingress reaches the container: `http2` on Cloud Run, which names the port `h2c`; `tcp` or `http2` on Container Apps |
+| `request_timeout_seconds` | a whole number of seconds from 1 to 3600, how long Cloud Run lets a service's request run; read on a Cloud Run service |
+| `volume_mount` | `{"path": "<absolute directory>", "read_only": <true or false>}`, the directory the container mounts the operator's network file system at ("What each service cannot run" below) |
 
 A local holds a string, so `value_env`, `socket_env`, `socket_secret_env`, `gpu`,
-`artifact_files` and `artifact_env` are written as JSON text. A target that cannot
+`artifact_files`, `artifact_env`, `container_args`, `additional_ports` and
+`volume_mount` are written as JSON text. A target that cannot
 realize a local refuses it by name where it is declared: the Amazon ECS entries
-refuse `probe_path`, `gpu` and `artifact_files`, and Container Apps refuses `gpu`. A
+refuse `probe_path`, `gpu` and `artifact_files`, and `ContainerAppParameters` refuses `gpu`. A
 refusal is the build halting with an error naming what to remove, never a silent
 drop.
 
@@ -2898,8 +2904,12 @@ app.
 
 **Library versioning.** A published library version is final, and a Release's lock
 records the version each library resolved to. A Recipe imports a library by its bare
-name, which reads the highest version the catalog holds when a Release is pulled, and
-a Recipe's `entity.lock` pins its own source alone, not the libraries it imports: a
+name, which reads the highest version the catalog holds when a Release is pulled, or
+with a `:<version>` floor before the `#`, written when the Recipe relies on an entry
+or behaviour the library first carries at that version, as the cloud container
+Recipes floor the 1.2.0 container libraries; "A reference to a library entry carries
+whitespace" in the language reference's fatal-halts page defines the reference. A
+Recipe's `entity.lock` pins its own source alone, not the libraries it imports: a
 later library version reaches every published Recipe that imports it, at the next
 `aggrega pull` of each Release. On a workspace's catalog folders, a build of a Release
 whose lock records an earlier version halts with `E0130` until that pull.
@@ -3067,6 +3077,190 @@ change to one is made to all of them.
 product and its Recipes. Its negatives fix one fault each in a Recipe, an Aggregate
 or a Manifest, and assert the refusal the library raises, so a change to a library
 is proven by the fixture that reaches it.
+
+### Container products on the cloud container services
+
+A container product, a Component such as a web interface, a gateway or a model
+server that runs from the product's own image, reaches Cloud Run, Amazon ECS and
+Azure Container Apps through a thin Recipe on the shared shape ("The shared
+container-service shape" above). The Recipe holds what is particular to the
+product on that service and nothing the shared body already does.
+
+**What a product Recipe carries.** One Recipe per Component and service, named
+`<product>-cloud-run`, `<product>-ecs` or `<product>-container-apps` on the
+capability the service is reached through ("Naming a cloud realization" gives the
+rule for the generic ones). `<product>` is the base the product's helm and compose
+Recipes carry, without the `-chart` or `-knative` a Recipe wrapping a chart or a
+Knative service adds. A Recipe on a Terraform service holds the fixed
+pass-through module, the body imported as `artifacts.service`, the arguments entry
+as `valuesMapping`, its locals, an assertion admitting the `infra.overrides` keys
+its entry reads and no other, and its `provides`. The entry is the one the
+Component's type takes (a `server` the `Service` entry, a `worker` the
+`WorkerPool` entry on Cloud Run, a `task` the `Job` or `Task` entry), and no
+entry reads the type label itself. It imports each library at the version it was
+proven against:
+
+```yaml
+# recipe/terraform/nginx-cloud-run/1.0.0/recipe.yaml — comments and the other locals left out
+  locals:
+    default_image: 'nginx:{{ .infra.engine_version }}'
+    artifact_files: '{"/etc/nginx/conf.d/default.conf": "config/default.conf"}'
+    config_delivery: terraform_template
+    native_ingress: Cloud Run ingress and invoker
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads ... and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+  artifacts:
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/Service
+    config:
+      $import: NginxServerConfig:1.0.0#/artifacts/Config
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/ServiceArguments
+```
+
+The assertion is the Recipe's own: the arguments entries refuse no key they do not
+read, so without it a misspelled `infra.overrides` key would be dropped. A Recipe
+on CloudFormation imports the fragment as `artifacts.service` and has no
+`valuesMapping`; a Recipe on Azure Resource Manager sources the Verified Module and
+imports the `ContainerAppParameters` entry.
+
+**The product's facts are read from its helm Recipe and written again in each
+container Recipe.** The image (`default_image`), the port, the variables the
+product reads, the probe path and the directory its data lives in are facts about
+the product. A Recipe's `locals` take no import, so no library can hold them for
+the Recipes of several services: the helm Recipe is their source, and each
+container Recipe writes them again, says in a comment that it is a deliberate
+near-duplicate of the others with that reason, and a change to one is made to each.
+Where the helm Recipe wraps a chart, the facts are those the chart and its
+`valuesMapping` pin. A product whose helm Recipe delivers a variable the cloud
+service cannot carry is refused or left without a Recipe on that service, as
+"What each service cannot run" says.
+
+**A configuration the product reads is a bundle shared with compose and helm.** A
+configuration file a cloud Recipe renders is held once in an ArtifactLibrary that
+the product's helm, compose and container Recipes all import, so the text lives
+in one place. The importing Recipe picks how it is delivered with a local the
+bundle names in its description (`config_delivery` in the example above):
+`config_map` for Kubernetes, `compose_configs` for Compose and, on Terraform,
+`terraform_template`, which writes the file for the service's body to read with
+`templatefile` against `uses` ("The routes" under "The shared container-service shape"). A bundle halts, naming the
+accepted values, when the local is undeclared or holds another one; a bundle with
+no `terraform_template` delivery has no Recipe on the Terraform services.
+
+**`native_ingress` on servers.** A server product declares the same
+`native_ingress` value as the generic server Recipe of its service. The
+FeatureRecipes check it, `terraform/public-ingress-cloud-run` with
+`host_configures_its_ingress` and `host_ingress_is_cloud_run` and the Amazon ECS
+ones with `host_configures_its_ingress`; "Features on the cloud targets" gives the
+values and "Features with no realization on the cloud targets" the Features no
+FeatureRecipe realizes.
+
+**An Amazon ECS server has no address of its own.** The body outputs the
+service's name and ARN and no address, so a server product on Amazon ECS publishes
+`host` from `infra.overrides.host`, the name the operator points at the service,
+as "The name a managed datastore is reached at from another target" sets out; the
+product's Recipe checks it is a bare name with `operator_host_is_bare` and
+publishes an empty `host` while the Release sets none.
+
+**What each service cannot run.** A rule below is a reason a product is left
+without a Recipe on a service, or has a Recipe that refuses a request by name. The
+catalog states each as a rule of the service, never as a list of products; which
+products a rule leaves out is read from the Recipes the catalog holds. Where a
+library checks the rule, the check is named. Where the rule rests on a vendor's
+documentation, the vendor says so, and where no check refuses the product, the
+absence of a Recipe is a convention of the catalog.
+
+- **Cloud Run takes requests as HTTP/1 or gRPC at one container port.** Cloud
+  Run's container contract states that "requests are proxied as HTTP/1 or gRPC to
+  the container", and the `Service` body declares one port. A product whose
+  clients speak another protocol, or open a second port, has no Recipe on Cloud
+  Run; nothing checks the protocol a port speaks, so this is the catalog's
+  convention. A product that streams gRPC natively declares the local
+  `ingress_transport` as `http2`, which names the port `h2c`; the entry halts on
+  any other value, and on a worker pool or a job, which take no requests.
+- **Container Apps carries HTTP and TCP ingress, and no UDP.** Microsoft's
+  documentation states that "Container Apps supports two protocols for ingress:
+  HTTP and TCP". A product whose clients speak TCP on its one port declares
+  `ingress_transport` as `tcp`, or as `http2` for one that streams gRPC (the entry
+  halts a `tcp` one where the app scales on HTTP requests, where a
+  `core/public-ingress` attachment publishes a host name, and where no port is
+  declared); a product that needs UDP, or further TCP ports, has
+  no Recipe there, by convention.
+- **Amazon ECS carries further ports, TCP or UDP, through `additional_ports`.** A
+  Recipe lists them; the entries halt on a mapping that repeats a port or exceeds
+  Amazon ECS's port-range limit.
+- **A request is bounded by the service.** Container Apps ends a request after 240
+  seconds, which Microsoft's documentation states, and Cloud Run after 300 seconds
+  unless the Recipe declares `request_timeout_seconds`, up to 3600, which the
+  entry halts outside of. No library checks a product's own timeout: a Recipe for a
+  product that bounds its own requests (a product's `values.timeout_seconds`)
+  carries its own assertion, `timeout_within_the_request_limit`, which halts on a
+  value above the service's limit.
+- **AWS Fargate offers no GPU.** The Amazon ECS developer guide lists `gpu` among
+  the task definition parameters not valid in Fargate tasks, and the Amazon ECS
+  entries refuse the local ("The locals contract" above gives which entries refuse
+  `gpu` and which read it). A model server that needs a GPU runs on Cloud Run or on
+  Container Apps through Terraform, on the GPU workload profile
+  `infra.overrides.workload_profile_name` names.
+- **A product whose configuration only a file can carry has no Recipe on Amazon ECS
+  or Azure Resource Manager, by convention.** An environment variable can carry it
+  through `artifact_env` on Terraform; "Files on each container service" gives the
+  paths each service takes. What is new here is the local `artifact_files`, which
+  `EcsFargateArguments` alone refuses.
+- **A stateful product runs on a network file system the operator provides, with
+  one replica.** The Recipe declares the local `volume_mount`, the directory its
+  helm Recipe mounts the volume at, and the entry mounts the share the operator's
+  `infra.overrides` names, which it never creates: on Cloud Run an NFS share
+  (`nfs_server`, `nfs_path`), on Container Apps an Azure Files share defined as
+  storage on the environment (`storage_name`; SMB, so `read_only` true halts), on
+  Amazon ECS an Amazon EFS file system (`file_system_id` on Terraform and
+  `FilesystemId` on CloudFormation, and optionally `access_point_id` or
+  `AccessPointId`). `CloudRunArguments`, `ContainerAppArguments`, `ContainerAppParameters`,
+  `EcsFargateArguments` and `EcsFargateFragment` each halt, in their entries, on
+  `infra.replicas` above 1 and on `infra.min_replicas`, naming the key, since the
+  share takes one writer; the Cloud Run entries halt on the local in a worker
+  pool or a job, and the Container Apps ones in a job. A product is realized only where its documentation
+  says it runs on such a share, which is the catalog's judgement and not a check.
+- **A `function` product on AWS runs as a Lambda function from the Release's
+  image.** `LambdaFunctionArguments` on Terraform and `LambdaFunctionFragment` on
+  CloudFormation hold the shape, and each product has a `<product>-lambda`
+  Recipe on both. The image is in Amazon ECR, in the function's Region, which
+  the operator matches; the entry halts on an image that is not an Amazon ECR
+  repository's URI; a file and an attachment a connection carries are
+  refused by name. The Amazon ECS entries render no scale-to-zero floor,
+  so the one a `function` declares has no rendering there, and no Amazon ECS
+  Recipe of a `function` product exists.
+
+**Hosted services are referenced, not run.** A Component for a service someone
+else operates (a hosted model API, an agent or messaging service) has a reference
+realization on each cloud target, following "Reference-realization Recipes". On
+`terraform` one Recipe serves the Google Cloud, Azure and AWS roots: its module
+declares no resource and no provider, only an output for each value the Component
+publishes, so it shares a root with a module at any provider version. On
+`cloudformation` the fragment declares no resource, and the cloudformation
+provider halts, with "assembled stack carries no Resources", on a stack that holds
+only such fragments, so a reference is built beside a Component whose Recipe
+declares one. On `arm` the fragment declares `resources: {}` and an output for
+each value. A reference carries no credential: a consumer holds its own on the
+connection that reaches it.
+
+**Gateway Features render nothing, as on compose.** A Feature a gateway honours
+inside its own configuration, such as `core/concurrency-limit`,
+`core/prompt-injection-shield` or `core/upstream-key-pinning`, has a FeatureRecipe that renders nothing: the
+gateway's Recipe, or the configuration bundle it imports, reads the attachment, as
+the compose Recipe does. The FeatureRecipe is named as its compose one is, on the
+`terraform` capability, where one FeatureRecipe serves the three clouds, and its
+assertion refuses a gateway other than the one it names, since the Feature's
+selector admits several (for the cap, `carrier_writes_the_cap`; for the shield,
+`component_forwards_through_the_guard`). A gateway with no Recipe on a target has
+no FeatureRecipe there: no self-hosted gateway runs on CloudFormation or Azure
+Resource Manager, so those targets hold none.
 
 ### Optional credential slots for self-managed datastores
 
@@ -6191,9 +6385,13 @@ attachment, the Feature and the capability. The reasons, by family:
   catalog holds no realization of it.
 - **Gateway Features without a counterpart to mirror.** `context-propagation`,
   `data-masking`, `response-validation` and `target-selection` have no Compose
-  realization to follow. `concurrency-limit`, `fallback-chain`,
-  `prompt-deny-patterns`, `traffic-shadowing` and `upstream-key-pinning` are
-  realized on the self-hosted gateways. `period-budget`, `prompt-injection-shield`,
+  realization to follow. `concurrency-limit`, `prompt-injection-shield`,
+  `traffic-shadowing` and `upstream-key-pinning` are realized on the self-hosted gateways that run on a
+  cloud service, as a `terraform` FeatureRecipe rendering nothing that the
+  gateway's Recipe reads ("Container products on the cloud container services").
+  `fallback-chain` and `prompt-deny-patterns` are realized on the self-hosted
+  gateways of Kubernetes and Compose alone, the configuration bundles that read
+  them running on no cloud service. `period-budget`, `prompt-injection-shield`,
   `retry-policy` and `semantic-caching` are realized on Azure API Management, and
   `period-budget` and `retry-policy` also on the Cloudflare AI Gateway;
   `cloudformation` has no managed gateway that realizes them. On Azure API
