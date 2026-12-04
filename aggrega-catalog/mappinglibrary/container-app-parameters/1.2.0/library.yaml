@@ -31,14 +31,13 @@ metadata:
     which needs infra.overrides.identity_ids.
 
     The local container_args is the container's arguments;
-    ingress_transport makes an app's ingress TCP.
+    ingress_transport sets an app's ingress transport to tcp or http2.
 
-    An environment variable the component's own inject block writes that
-    opens with [ and closes with ] is written opening with [[, so the
-    variable holds the text where ContainerAppParameters 1.1.0 lets Azure
-    Resource Manager evaluate it. A Recipe importing an entry by its bare
-    name, as the published Container Apps Recipes do, reads this version at
-    a Release's next pull.
+    An environment variable the component's own inject block writes that opens
+    with [ and closes with ] is written opening with [[, so the variable holds
+    the text rather than Azure Resource Manager evaluating it. A Recipe
+    importing an entry by its bare name reads this version at a Release's next
+    pull.
 spec:
   mappings:
     # The entries. Each renders the parameters of the module the importing
@@ -99,18 +98,46 @@ spec:
     #                   with [ and closing with ] written opening with [[ as
     #                   an own value is, so Azure Resource Manager reads the
     #                   text as it stands. While it is not declared, the
-    #                   container runs the image's default command;
+    #                   container runs the image's default command; declared
+    #                   as an empty string, it halts rather than reading as
+    #                   not declared;
     #   ingress_transport
     #                   tcp: an app's ingress carries TCP to the container's
     #                   port, bound as ingressTransport, and exposedPort is
-    #                   that same port inside the environment; the ingress
+    #                   that same port inside the environment; http2: the
+    #                   ingress stays an HTTP one carrying HTTP/2, bound as
+    #                   ingressTransport with no exposedPort. The ingress
     #                   carries HTTP while the local is not declared. Any
-    #                   other value halts, and so does the local on a job, on
-    #                   an app with no port, on an app infra.min_replicas
+    #                   other value halts, an empty string halts, and so does
+    #                   the local on a job and on an app with no port. For tcp
+    #                   alone it also halts on an app infra.min_replicas
     #                   scales automatically, since its default scale rule
     #                   counts the HTTP requests its ingress receives, and on
     #                   an app carrying core/public-ingress, which publishes
-    #                   a host name Container Apps routes over HTTP.
+    #                   a host name Container Apps routes over HTTP; http2
+    #                   takes both, read from the documentation, not run;
+    #   volume_mount    a JSON object {"path": "<absolute directory>"}: the
+    #                   directory an app's container mounts an Azure Files
+    #                   share at, SMB (The mounted file share, below). Its
+    #                   read_only, where declared, must be false.
+    #
+    # The mounted file share. Where the importing Recipe declares the local
+    # volume_mount on an app, the container mounts one Azure Files share at
+    # its path: the template's volumes hold one of storage type AzureFile
+    # named after the storage on the Container Apps environment,
+    # infra.overrides.storage_name, required and a string, and the container's
+    # volume mounts mount it at the path. The storage is the operator's, an
+    # Azure Files share, SMB, defined on the environment with the access the
+    # app is to have; an NFS share is not mounted by this form, and no
+    # setting of the app makes the mount read-only, so read_only true halts.
+    # The path is an absolute directory written plainly, never / and never
+    # under /dev, /proc or /sys, with no colon and no . or .. segment. An app
+    # that mounts a share runs one replica: infra.replicas above 1 and
+    # infra.min_replicas halt, naming the key. A job halts on the local, and
+    # a Recipe declaring none renders none of this. DELIBERATE
+    # NEAR-DUPLICATE of the rule CloudRunArguments, EcsFargateArguments and
+    # ContainerAppArguments each hold for the same path: no catalog kind
+    # shares a rule across libraries.
     #
     # The name. The app or job is named after the component, so the name is
     # checked here: 2 to 32 lowercase letters, digits and hyphens that begins
@@ -178,9 +205,9 @@ spec:
     # provider refuses every literal the entry produces and the build halts
     # naming the parameters, rather than write the value into the template as
     # text. A connection whose target publishes such a value that nothing
-    # delivers builds. The route for such a credential is Key Vault: store it there, name it under
-    # infra.overrides.secrets, and drop the delivery from the inject block, so
-    # the container reads it through a secret by secretRef.
+    # delivers builds. The route for such a credential is Key Vault: store it
+    # there, name it under infra.overrides.secrets, and drop the delivery from
+    # the inject block, so the container reads it through a secret by secretRef.
     #
     # Files and other mechanisms. This realization delivers env entries alone,
     # and every other entry on the pipe halts, naming the entry, its mechanism
@@ -517,6 +544,9 @@ spec:
       {{- fail (printf "the Recipe importing %s declares the local gpu as %s, and this realization runs every Container Apps app and job on its environment's Consumption workload profile, which gives a container no GPU, and names no GPU workload profile: leave gpu out of the Recipe realizing the component on Container Apps, or map the component to a realization that runs it with a GPU" $entry .) }}
       {{- end }}
       {{- $containerArgs := list }}
+      {{- if and (hasKey (default dict .locals) "container_args") (eq (toString (index .locals "container_args")) "") }}
+      {{- fail (printf "the Recipe importing %s declares the local container_args as an empty string, and this entry reads it as a JSON list of one string or more, the arguments the image's entrypoint runs with in place of its default command, such as [\"--port\", \"8080\"]: declare it so, or leave it out to run the image's default command" $entry) }}
+      {{- end }}
       {{- with toString (optional .locals "container_args" "") }}
       {{- $parsed := fromJson . }}
       {{- $ok := and (kindIs "slice" $parsed) (gt (len $parsed) 0) }}
@@ -903,7 +933,7 @@ spec:
       {{- end }}
       {{- end }}
       {{- end }}
-      {{- range $name, $a := (default dict .features) }}
+      {{- range $name, $a := $features }}
       {{- $type := first (splitList ":" (toString (optional $a "type" ""))) }}
       {{- if and (eq (toString (optional (default dict (optional $a "labels" dict)) "feature.aggrega.ai/kind" "")) "secret") (not (has $type (list "core/referenced-secret" "core/referenced-secret-set" "core/secret-value" "core/secret-provided"))) }}
       {{- fail (printf "%s attachment %q on %q holds a secret, and this realization reads no attachment of that Feature, delivering a secret from an attachment as the variable a core/referenced-secret attachment names, which Container Apps reads from an Azure Key Vault secret, so this one would reach no container: attach core/referenced-secret in its place, naming the Key Vault secret that holds the value, or remove the attachment" $type $name $id) }}
@@ -940,22 +970,60 @@ spec:
       {{- $_ := set $entries $s.variable (dict "name" $s.variable "secretRef" $s.secret) }}
       {{- end }}
       {{- $transport := toString (optional .locals "ingress_transport" "") }}
-      {{- if $transport }}
-      {{- if ne $transport "tcp" }}
-      {{- fail (printf "the Recipe importing %s declares the local ingress_transport as %q, and this entry reads it as tcp, the one transport it sets in place of the HTTP ingress it renders while the local is not declared: declare it so, or leave it out" $entry $transport) }}
+      {{- if hasKey (default dict .locals) "ingress_transport" }}
+      {{- if not $transport }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport as an empty string, and this entry reads it as tcp or http2, the transports it sets in place of the ingress it renders while the local is not declared: declare one, or leave it out" $entry) }}
+      {{- end }}
+      {{- if not (has $transport (list "tcp" "http2")) }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport as %q, and this entry reads it as tcp or http2, the transports it sets in place of the ingress it renders while the local is not declared: declare one, or leave it out" $entry $transport) }}
       {{- end }}
       {{- if not $app }}
       {{- fail (printf "the Recipe importing %s declares the local ingress_transport, and the component %q runs as a %s, which takes no requests and has no ingress to carry them: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
       {{- end }}
       {{- if not $port }}
-      {{- fail (printf "the Recipe importing %s declares the local ingress_transport, so the component %q is reached over TCP at the port its container listens on, and it listens on none, neither the local container_port of the Recipe realizing it nor infra.port naming one: declare container_port, or leave ingress_transport out" $entry $id) }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport, so the component %q is reached at the port its container listens on, and it listens on none, neither the local container_port of the Recipe realizing it nor infra.port naming one: declare container_port, or leave ingress_transport out" $entry $id) }}
       {{- end }}
+      {{- if eq $transport "tcp" }}
       {{- if $automatic }}
       {{- fail (printf "infra.min_replicas of %q has a value, so its %s scales automatically on the HTTP requests its ingress receives, and the local ingress_transport of the Recipe realizing it makes that ingress TCP, which receives none: nothing would add a replica, or start one once none runs. Run the app at a fixed replica count, leaving infra.min_replicas without a value" $id $resource) }}
       {{- end }}
       {{- with $ingress }}
       {{- fail (printf "core/public-ingress attachment %s on %q publishes it at a host name, which Container Apps routes over HTTP, and the local ingress_transport of the Recipe realizing it makes its ingress TCP: remove the attachment from %q in the Aggregate or the Release, and reach the app over TCP from inside its environment" (first .) $id $id) }}
       {{- end }}
+      {{- end }}
+      {{- end }}
+      {{- /* DELIBERATE NEAR-DUPLICATE: the mounted directory's path rule is repeated in CloudRunArguments, EcsFargateArguments and ContainerAppArguments; no catalog kind shares a rule across libraries, so each holds its own copy. */ -}}
+      {{- $volumeMount := dict }}
+      {{- if hasKey (default dict .locals) "volume_mount" }}
+      {{- if not $app }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount, and the component %q runs as a %s, which this entry mounts no file share in: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
+      {{- end }}
+      {{- $parsed := fromJson (toString (index .locals "volume_mount")) }}
+      {{- $ok := and (kindIs "map" $parsed) (hasKey $parsed "path") (typeIs "string" (index $parsed "path")) }}
+      {{- if $ok }}{{ range $k, $_ := $parsed }}{{ if not (has $k (list "path" "read_only")) }}{{ $ok = false }}{{ end }}{{ end }}{{ end }}
+      {{- if not $ok }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount as %s, and this entry reads it as a JSON object holding the absolute path of the directory the container mounts the file share at, as path, and optionally read_only, true or false, such as {\"path\": \"/var/lib/data\"}: declare it so, or leave it out to mount no file share" $entry (toString (index .locals "volume_mount"))) }}
+      {{- end }}
+      {{- if and (hasKey $parsed "read_only") (not (kindIs "bool" (index $parsed "read_only"))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with read_only %s, and this entry reads read_only as true or false: declare it so, or leave it out" $entry (toJson (index $parsed "read_only"))) }}
+      {{- end }}
+      {{- if optional $parsed "read_only" false }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with read_only true, and a Container Apps app mounts an Azure Files share with the access the environment's storage definition gives it, which no setting of the app makes read-only: define the environment storage read-only and leave read_only out, or declare the local without it" $entry) }}
+      {{- end }}
+      {{- if not (and (regexMatch `^(/[^/:]+)+$` $parsed.path) (not (regexMatch `(^|/)\.\.?(/|$)` $parsed.path)) (not (regexMatch `^/(dev|proc|sys)(/|$)` $parsed.path))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with the path %q, and the directory the container mounts the file share at is an absolute path written plainly, with no colon and no . or .. segment, and is neither / nor a directory under /dev, /proc or /sys: set the directory so" $entry $parsed.path) }}
+      {{- end }}
+      {{- if gt (atoi (toString (optional .infra "replicas" 1))) 1 }}
+      {{- fail (printf "the component %q sets infra.replicas to %v, and the file share it mounts takes one writer: an app that mounts a file share runs one replica. Remove infra.replicas from the Release" $id (optional .infra "replicas" 1)) }}
+      {{- end }}
+      {{- if hasKey .infra "min_replicas" }}
+      {{- fail (printf "the component %q sets infra.min_replicas, and the file share it mounts takes one writer: an app that mounts a file share runs one replica and scales to no more. Remove infra.min_replicas from the Release" $id) }}
+      {{- end }}
+      {{- $storage := optional $o "storage_name" "" }}
+      {{- if not (and (typeIs "string" $storage) $storage) }}
+      {{- fail (printf "the component %q mounts a file share through the local volume_mount, which a Container Apps app takes from an Azure Files share defined as storage on the Container Apps environment, SMB, and infra.overrides.storage_name names none: set infra.overrides.storage_name in the Release to the name of that storage. An NFS share is not mounted by this form" $id) }}
+      {{- end }}
+      {{- $volumeMount = dict "path" $parsed.path "storage_name" $storage }}
       {{- end }}
       {{- $envList := list }}
       {{- range $k, $e := $entries }}{{ $envList = append $envList $e }}{{ end }}
@@ -972,11 +1040,15 @@ spec:
       {{- $container := dict "name" "main" "image" $image "resources" (dict "cpu" (printf $cpuForm (index $size 0)) "memory" (index $size 1)) }}
       {{- if $probes }}{{ $_ := set $container "probes" $probes }}{{ end }}
       {{- with $containerArgs }}{{ $_ := set $container "args" . }}{{ end }}
+      {{- with $volumeMount }}{{ $_ := set $container "volumeMounts" (list (dict "volumeName" "mounted-share" "mountPath" .path)) }}{{ end }}
       {{- if $envList }}{{ $_ := set $container "env" $envList }}{{ end }}
       name: {{ toJson $id }}
       location: {{ toJson (printf "[reference('%s', '2026-01-01', 'full').location]" $environment) }}
       environmentResourceId: {{ toJson $environment }}
       containers: {{ toJson (list $container) }}
+      {{- with $volumeMount }}
+      volumes: {{ toJson (list (dict "name" "mounted-share" "storageType" "AzureFile" "storageName" .storage_name)) }}
+      {{- end }}
       {{- if $app }}
       scaleSettings:
         {{- if $automatic }}
@@ -993,7 +1065,9 @@ spec:
       ingressTargetPort: {{ $port }}
       {{- with $transport }}
       ingressTransport: {{ toJson . }}
+      {{- if eq . "tcp" }}
       exposedPort: {{ $port }}
+      {{- end }}
       {{- end }}
       ingressAllowInsecure: false
       traffic:
@@ -1119,6 +1193,9 @@ spec:
       {{- fail (printf "the Recipe importing %s declares the local gpu as %s, and this realization runs every Container Apps app and job on its environment's Consumption workload profile, which gives a container no GPU, and names no GPU workload profile: leave gpu out of the Recipe realizing the component on Container Apps, or map the component to a realization that runs it with a GPU" $entry .) }}
       {{- end }}
       {{- $containerArgs := list }}
+      {{- if and (hasKey (default dict .locals) "container_args") (eq (toString (index .locals "container_args")) "") }}
+      {{- fail (printf "the Recipe importing %s declares the local container_args as an empty string, and this entry reads it as a JSON list of one string or more, the arguments the image's entrypoint runs with in place of its default command, such as [\"--port\", \"8080\"]: declare it so, or leave it out to run the image's default command" $entry) }}
+      {{- end }}
       {{- with toString (optional .locals "container_args" "") }}
       {{- $parsed := fromJson . }}
       {{- $ok := and (kindIs "slice" $parsed) (gt (len $parsed) 0) }}
@@ -1505,7 +1582,7 @@ spec:
       {{- end }}
       {{- end }}
       {{- end }}
-      {{- range $name, $a := (default dict .features) }}
+      {{- range $name, $a := $features }}
       {{- $type := first (splitList ":" (toString (optional $a "type" ""))) }}
       {{- if and (eq (toString (optional (default dict (optional $a "labels" dict)) "feature.aggrega.ai/kind" "")) "secret") (not (has $type (list "core/referenced-secret" "core/referenced-secret-set" "core/secret-value" "core/secret-provided"))) }}
       {{- fail (printf "%s attachment %q on %q holds a secret, and this realization reads no attachment of that Feature, delivering a secret from an attachment as the variable a core/referenced-secret attachment names, which Container Apps reads from an Azure Key Vault secret, so this one would reach no container: attach core/referenced-secret in its place, naming the Key Vault secret that holds the value, or remove the attachment" $type $name $id) }}
@@ -1542,22 +1619,60 @@ spec:
       {{- $_ := set $entries $s.variable (dict "name" $s.variable "secretRef" $s.secret) }}
       {{- end }}
       {{- $transport := toString (optional .locals "ingress_transport" "") }}
-      {{- if $transport }}
-      {{- if ne $transport "tcp" }}
-      {{- fail (printf "the Recipe importing %s declares the local ingress_transport as %q, and this entry reads it as tcp, the one transport it sets in place of the HTTP ingress it renders while the local is not declared: declare it so, or leave it out" $entry $transport) }}
+      {{- if hasKey (default dict .locals) "ingress_transport" }}
+      {{- if not $transport }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport as an empty string, and this entry reads it as tcp or http2, the transports it sets in place of the ingress it renders while the local is not declared: declare one, or leave it out" $entry) }}
+      {{- end }}
+      {{- if not (has $transport (list "tcp" "http2")) }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport as %q, and this entry reads it as tcp or http2, the transports it sets in place of the ingress it renders while the local is not declared: declare one, or leave it out" $entry $transport) }}
       {{- end }}
       {{- if not $app }}
       {{- fail (printf "the Recipe importing %s declares the local ingress_transport, and the component %q runs as a %s, which takes no requests and has no ingress to carry them: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
       {{- end }}
       {{- if not $port }}
-      {{- fail (printf "the Recipe importing %s declares the local ingress_transport, so the component %q is reached over TCP at the port its container listens on, and it listens on none, neither the local container_port of the Recipe realizing it nor infra.port naming one: declare container_port, or leave ingress_transport out" $entry $id) }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport, so the component %q is reached at the port its container listens on, and it listens on none, neither the local container_port of the Recipe realizing it nor infra.port naming one: declare container_port, or leave ingress_transport out" $entry $id) }}
       {{- end }}
+      {{- if eq $transport "tcp" }}
       {{- if $automatic }}
       {{- fail (printf "infra.min_replicas of %q has a value, so its %s scales automatically on the HTTP requests its ingress receives, and the local ingress_transport of the Recipe realizing it makes that ingress TCP, which receives none: nothing would add a replica, or start one once none runs. Run the app at a fixed replica count, leaving infra.min_replicas without a value" $id $resource) }}
       {{- end }}
       {{- with $ingress }}
       {{- fail (printf "core/public-ingress attachment %s on %q publishes it at a host name, which Container Apps routes over HTTP, and the local ingress_transport of the Recipe realizing it makes its ingress TCP: remove the attachment from %q in the Aggregate or the Release, and reach the app over TCP from inside its environment" (first .) $id $id) }}
       {{- end }}
+      {{- end }}
+      {{- end }}
+      {{- /* DELIBERATE NEAR-DUPLICATE: the mounted directory's path rule is repeated in CloudRunArguments, EcsFargateArguments and ContainerAppArguments; no catalog kind shares a rule across libraries, so each holds its own copy. */ -}}
+      {{- $volumeMount := dict }}
+      {{- if hasKey (default dict .locals) "volume_mount" }}
+      {{- if not $app }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount, and the component %q runs as a %s, which this entry mounts no file share in: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
+      {{- end }}
+      {{- $parsed := fromJson (toString (index .locals "volume_mount")) }}
+      {{- $ok := and (kindIs "map" $parsed) (hasKey $parsed "path") (typeIs "string" (index $parsed "path")) }}
+      {{- if $ok }}{{ range $k, $_ := $parsed }}{{ if not (has $k (list "path" "read_only")) }}{{ $ok = false }}{{ end }}{{ end }}{{ end }}
+      {{- if not $ok }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount as %s, and this entry reads it as a JSON object holding the absolute path of the directory the container mounts the file share at, as path, and optionally read_only, true or false, such as {\"path\": \"/var/lib/data\"}: declare it so, or leave it out to mount no file share" $entry (toString (index .locals "volume_mount"))) }}
+      {{- end }}
+      {{- if and (hasKey $parsed "read_only") (not (kindIs "bool" (index $parsed "read_only"))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with read_only %s, and this entry reads read_only as true or false: declare it so, or leave it out" $entry (toJson (index $parsed "read_only"))) }}
+      {{- end }}
+      {{- if optional $parsed "read_only" false }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with read_only true, and a Container Apps app mounts an Azure Files share with the access the environment's storage definition gives it, which no setting of the app makes read-only: define the environment storage read-only and leave read_only out, or declare the local without it" $entry) }}
+      {{- end }}
+      {{- if not (and (regexMatch `^(/[^/:]+)+$` $parsed.path) (not (regexMatch `(^|/)\.\.?(/|$)` $parsed.path)) (not (regexMatch `^/(dev|proc|sys)(/|$)` $parsed.path))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with the path %q, and the directory the container mounts the file share at is an absolute path written plainly, with no colon and no . or .. segment, and is neither / nor a directory under /dev, /proc or /sys: set the directory so" $entry $parsed.path) }}
+      {{- end }}
+      {{- if gt (atoi (toString (optional .infra "replicas" 1))) 1 }}
+      {{- fail (printf "the component %q sets infra.replicas to %v, and the file share it mounts takes one writer: an app that mounts a file share runs one replica. Remove infra.replicas from the Release" $id (optional .infra "replicas" 1)) }}
+      {{- end }}
+      {{- if hasKey .infra "min_replicas" }}
+      {{- fail (printf "the component %q sets infra.min_replicas, and the file share it mounts takes one writer: an app that mounts a file share runs one replica and scales to no more. Remove infra.min_replicas from the Release" $id) }}
+      {{- end }}
+      {{- $storage := optional $o "storage_name" "" }}
+      {{- if not (and (typeIs "string" $storage) $storage) }}
+      {{- fail (printf "the component %q mounts a file share through the local volume_mount, which a Container Apps app takes from an Azure Files share defined as storage on the Container Apps environment, SMB, and infra.overrides.storage_name names none: set infra.overrides.storage_name in the Release to the name of that storage. An NFS share is not mounted by this form" $id) }}
+      {{- end }}
+      {{- $volumeMount = dict "path" $parsed.path "storage_name" $storage }}
       {{- end }}
       {{- $envList := list }}
       {{- range $k, $e := $entries }}{{ $envList = append $envList $e }}{{ end }}
@@ -1574,11 +1689,15 @@ spec:
       {{- $container := dict "name" "main" "image" $image "resources" (dict "cpu" (printf $cpuForm (index $size 0)) "memory" (index $size 1)) }}
       {{- if $probes }}{{ $_ := set $container "probes" $probes }}{{ end }}
       {{- with $containerArgs }}{{ $_ := set $container "args" . }}{{ end }}
+      {{- with $volumeMount }}{{ $_ := set $container "volumeMounts" (list (dict "volumeName" "mounted-share" "mountPath" .path)) }}{{ end }}
       {{- if $envList }}{{ $_ := set $container "env" $envList }}{{ end }}
       name: {{ toJson $id }}
       location: {{ toJson (printf "[reference('%s', '2026-01-01', 'full').location]" $environment) }}
       environmentResourceId: {{ toJson $environment }}
       containers: {{ toJson (list $container) }}
+      {{- with $volumeMount }}
+      volumes: {{ toJson (list (dict "name" "mounted-share" "storageType" "AzureFile" "storageName" .storage_name)) }}
+      {{- end }}
       {{- if $app }}
       scaleSettings:
         {{- if $automatic }}
@@ -1595,7 +1714,9 @@ spec:
       ingressTargetPort: {{ $port }}
       {{- with $transport }}
       ingressTransport: {{ toJson . }}
+      {{- if eq . "tcp" }}
       exposedPort: {{ $port }}
+      {{- end }}
       {{- end }}
       ingressAllowInsecure: false
       traffic:
