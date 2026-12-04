@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: thanos-store-cloud-run
+  version: 1.0.0
+  license: Apache-2.0
+  description: >
+    Thanos Store Gateway, the read side of a Thanos metrics stack, as one
+    Cloud Run service running quay.io/thanos/thanos at infra.engine_version,
+    serving the StoreAPI over gRPC on infra.grpc_port, one instance sized from
+    infra.compute, on the catalog's shared Cloud Run body. Reach for it in a
+    Google Cloud project with a VPC network: the project, region, network and
+    service account are the operator's, each required under infra.overrides.
+
+    The image's entrypoint is thanos, so the service runs it with the
+    arguments store, its gRPC and HTTP addresses, a data directory under /tmp
+    and --objstore.config=$(THANOS_OBJSTORE_CONFIG), a variable holding the S3
+    configuration composed from the endpoint the store wired to objstore
+    publishes, its bucket values.bucket and the AWS SDK credential chain.
+    AWS_ACCESS_KEY_ID is values.s3_access_key; AWS_SECRET_ACCESS_KEY is read
+    by Cloud Run from the Secret Manager secret attached at credential. A
+    store publishing no endpoint, or a connection with nothing at credential
+    and no unauthenticated: true, is refused by name.
+
+    The container's port is named h2c, so Cloud Run sends every request to the
+    gateway over HTTP/2 cleartext, which the StoreAPI's streaming Series call
+    needs. Its ingress is internal and Cloud Run checks every request for the
+    Cloud Run Invoker role; core/public-ingress, bound to
+    terraform/public-ingress-cloud-run, publishes it through a load balancer.
+    It publishes the service's host, port 443, protocol grpc and its https
+    endpoint. metrics_endpoint is published empty: Cloud Run sends requests to
+    one container port, the gRPC one, and the gateway's HTTP address, where it
+    serves health and metrics, answers only inside the container. An
+    infra.overrides key this Recipe does not read is refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/observability/thanos-store:1.0.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's Service body documents, and each is read as
+  # terraform/otel-collector-cloud-run reads it, under the same name: the
+  # project, the network and the identity the service runs as are provisioned
+  # outside this Release, and this Recipe never chooses one for the operator.
+  # private_network is the network's resource link,
+  # projects/<project>/global/networks/<name>; egress to the object store at a
+  # private address goes through it by Direct VPC egress. service_account is
+  # the email of the account the service runs as, and it reads the secret
+  # holding the secret key, so the operator grants it the Secret Manager
+  # Secret Accessor role on it; no IAM binding is emitted. Any other
+  # infra.overrides key halts the build, by the assertion below, since
+  # CloudRunArguments refuses no key it does not read.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the locals native_ingress, project_id and region, each written as
+  # terraform/otel-collector-cloud-run writes it.
+  #
+  # Who reaches the server. The service's ingress is internal, fixed in the
+  # body, and Cloud Run checks every request for the Cloud Run Invoker role,
+  # which this Recipe grants to nobody, so a query front end's requests are
+  # refused until the operator grants the role to the identity it sends as, or
+  # a core/public-ingress attachment publishes the server at the attachment's
+  # host name through an external Application Load Balancer, as for
+  # terraform/otel-collector-cloud-run. The StoreAPI authenticates no caller:
+  # with that attachment anyone reaching the host name reads the metric blocks
+  # the gateway serves. Whether that load balancer carries streaming gRPC to
+  # the service is read from neither Google's pages nor a run, so it is not
+  # claimed here.
+  #
+  # gRPC through Cloud Run. Cloud Run sends requests to the container over
+  # HTTP/1 unless the container's port is named h2c, "with the exception of
+  # native gRPC traffic, which requires HTTP/2 to function correctly", and asks
+  # for HTTP/2 end to end where a service uses streaming gRPC (Google's "Using
+  # HTTP/2" and "Using gRPC" pages for Cloud Run). The local ingress_transport
+  # asks for that port name. This is read from those pages, not run against
+  # Cloud Run. A client sends to the published endpoint, https on 443, where
+  # Cloud Run's front end ends TLS.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.bucket, written into the object-store configuration;
+  #     values.s3_access_key, delivered as AWS_ACCESS_KEY_ID; infra.engine_version,
+  #     the image's tag; infra.grpc_port as the container's port and the
+  #     StoreAPI's address; infra.http_port as the address the gateway binds
+  #     its health and metrics at, inside the container; infra.compute.cpu and
+  #     infra.compute.memory as the size
+  #     CloudRunArguments#/mappings/ServiceArguments chooses; the overrides
+  #     above; the objstore connection, as below; env entries of an inject
+  #     block, each a variable; a core/referenced-secret attachment on the
+  #     component, one more variable read from the Secret Manager secret
+  #     version it names; and a core/public-ingress attachment, as above.
+  #   refused — an infra.overrides key this Recipe does not read, by the
+  #     assertion below; a second objstore connection, a store publishing no
+  #     endpoint, one publishing an endpoint with another scheme than http and
+  #     https or with a path, a store publishing another bucket than
+  #     values.bucket, and an objstore connection with nothing at credential and
+  #     no unauthenticated: true, each where the artifact objstore-config below
+  #     renders; a credential_id attached on the objstore connection, by
+  #     CloudRunArguments, since it would deliver AWS_ACCESS_KEY_ID as
+  #     values.s3_access_key does; infra.replicas, which the Component does not
+  #     declare, so aggrega pull refuses it by name, and CloudRunArguments
+  #     renders the service's instance count as 1, as helm/thanos-store runs one
+  #     replica; and, by CloudRunArguments, a size no Cloud Run size meets, a
+  #     component name Cloud Run does not take, a variable Cloud Run reserves,
+  #     PORT among them, a variable or a file an inject block delivers where
+  #     this Recipe delivers one, a file path it cannot mount, an arg or
+  #     custom-mechanism inject entry, and a core/referenced-secret-set
+  #     attachment.
+  #   not read — nothing else: the Component declares no other value or infra
+  #     key.
+  #
+  # The command line. Thanos takes its component and its whole configuration as
+  # flags and reads none from the environment, so the local container_args
+  # gives the arguments the image's entrypoint, /bin/thanos, runs with: store,
+  # --grpc-address and --http-address on every interface, --data-dir, and
+  # --objstore.config=$(THANOS_OBJSTORE_CONFIG). Thanos itself substitutes
+  # $(VARIABLE) references in the content of a flag that takes configuration;
+  # Cloud Run's container reference states nothing about expanding a
+  # reference in args, so the flag's text is read as written here and the
+  # reference is left for Thanos to resolve from its environment. The data
+  # directory is /tmp/thanos/store: the image runs as the user
+  # 1001, which cannot create a directory under /var, and the gateway keeps
+  # only an ephemeral cache there, the object store being its system of
+  # record, so an instance starts with it empty.
+  #
+  # The object store. THANOS_OBJSTORE_CONFIG is the text of the artifact
+  # objstore-config below, which artifact_env delivers: the S3 stanza helm
+  # writes inline, with the endpoint's host and port and the scheme as insecure
+  # composed in the engine from the connection's published endpoint, which may
+  # be a reference a neighbour publishes, and aws_sdk_auth selecting the AWS
+  # SDK credential chain so the configuration holds no secret. The access key
+  # is delivered as helm/thanos-store delivers it: AWS_ACCESS_KEY_ID from
+  # values.s3_access_key, and AWS_SECRET_ACCESS_KEY from the credential the
+  # connection carries, a core/referenced-secret attached on the connection at
+  # credential, which socket_secret_env names, read by Cloud Run from its
+  # Secret Manager secret when it starts an instance, so it is never written
+  # into the configuration or the Terraform state. A credential_id attached on
+  # the connection would deliver AWS_ACCESS_KEY_ID as well, so
+  # CloudRunArguments halts naming the variable and both sources. The route
+  # renders a variable composed from a connection, so the body's config also
+  # carries uses, and a target publishing a key it declares sensitive halts the
+  # build (E0291). The checks of the artifact are a DELIBERATE NEAR-DUPLICATE
+  # of helm/thanos-store's own, because a Recipe's artifact takes no import
+  # from another Recipe's workload, so a change to one is made to the other.
+  #
+  # The probes. helm/thanos-store asks /-/ready and /-/healthy on
+  # infra.http_port. This Recipe declares no probe_path: Cloud Run's probes
+  # ask the container's port, the gRPC one, and whether a probe's HTTP request
+  # is served on a port named h2c is unverified, so the service keeps Cloud
+  # Run's default startup probe, a TCP connection to that port.
+  locals:
+    # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+    # facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import; helm/thanos-store is
+    # their source, the image, the ports and the arguments, and a change to one
+    # is made to each. No GPU.
+    default_image: 'quay.io/thanos/thanos:{{ .infra.engine_version }}'
+    container_port: '{{ .infra.grpc_port }}'
+    # The arguments of /bin/thanos, one JSON string each.
+    container_args: '["store", "--grpc-address", "0.0.0.0:{{ .infra.grpc_port }}", "--http-address", "0.0.0.0:{{ .infra.http_port }}", "--data-dir", "/tmp/thanos/store", "--objstore.config=$(THANOS_OBJSTORE_CONFIG)"]'
+    # Cloud Run sends every request over HTTP/2 cleartext, as the StoreAPI's
+    # streaming call needs.
+    ingress_transport: http2
+    # The own value delivered by default, and the one variable composed from a
+    # connection.
+    value_env: '{"values.s3_access_key": "AWS_ACCESS_KEY_ID"}'
+    artifact_env: '{"THANOS_OBJSTORE_CONFIG": "objstore-config"}'
+    # The credential the objstore connection carries. AWS_ACCESS_KEY_ID names
+    # credential_id as well, which with value_env above halts a connection
+    # attaching it, as the header sets out.
+    socket_secret_env: '{"objstore": {"AWS_ACCESS_KEY_ID": "credential_id", "AWS_SECRET_ACCESS_KEY": "credential"}}'
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's ingress and its invoker binding, written by CloudRunModule's
+    # Service body. terraform/public-ingress-cloud-run reads it and halts when
+    # it is empty, and when it is not exactly this value; the value is the
+    # contract between the two, and a change to one is made to the other.
+    native_ingress: Cloud Run ingress and invoker
+    # The project and the region the service runs in, infra.overrides.project_id
+    # and infra.overrides.region as the Release writes them, each empty while
+    # the Release writes none or writes other than a string; a FeatureRecipe
+    # attached to the server reads them to place what it renders beside the
+    # service, and halts when either is empty.
+    project_id: '{{ $v := optional (optional .infra "overrides" dict) "project_id" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    region: '{{ $v := optional (optional .infra "overrides" dict) "region" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the service, its container's arguments and variables,
+    # the secret key Cloud Run reads from Secret Manager among them and, with
+    # core/public-ingress, the public invoker binding.
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/Service
+    # The value of THANOS_OBJSTORE_CONFIG: the S3 stanza of the one store the
+    # objstore socket reaches. Its endpoint's host and port and its scheme are
+    # written as expressions over the endpoint the store publishes, read with
+    # templatefile against uses, so a reference a neighbour publishes resolves;
+    # where the endpoint is a literal, the scheme and the path are checked
+    # here, as helm/thanos-store does.
+    objstore-config: |-
+      {{- $stores := list -}}
+      {{- range $alias, $edge := .context.uses }}{{ if eq (toString $edge.socket) "objstore" }}{{ $stores = append $stores $alias }}{{ end }}{{ end -}}
+      {{- if gt (len $stores) 1 -}}
+      {{- fail (printf "core/observability/thanos-store %q reads one object store, the one its objstore socket reaches, and the connections %s reach it there: keep one of them" .context.instance_id (join " and " $stores)) -}}
+      {{- end -}}
+      {{- range $alias := $stores -}}
+      {{- $edge := index $.context.uses $alias -}}
+      {{- $published := default dict (optional $edge "provides" dict) -}}
+      {{- $endpoint := toString (optional $published "endpoint" "") -}}
+      {{- if not $endpoint -}}
+      {{- fail (printf "the objstore connection %s of %q is wired to %q, which publishes no endpoint, but the Store Gateway's S3 client is pointed at the address the object store publishes, scheme included; wire a store publishing endpoint, such as core/storage/s3-object-store, to the objstore socket instead" $alias $.context.instance_id $edge.target) -}}
+      {{- end -}}
+      {{- if not (contains "${" $endpoint) -}}
+      {{- if not (or (hasPrefix "http://" $endpoint) (hasPrefix "https://" $endpoint)) -}}
+      {{- fail (printf "the objstore connection %s of %q is wired to %q, which publishes the endpoint %q, but the Store Gateway's S3 client reaches a store over http or https alone and takes the scheme from that endpoint; publish the store's address with one of the two" $alias $.context.instance_id $edge.target $endpoint) -}}
+      {{- end -}}
+      {{- $u := urlParse $endpoint -}}
+      {{- if and $u.path (ne $u.path "/") -}}
+      {{- fail (printf "the objstore connection %s of %q is wired to %q, which publishes the endpoint %q carrying the path %q, but the Store Gateway's S3 client takes a host and port alone and refuses a path; publish the store's address as scheme, host and port" $alias $.context.instance_id $edge.target $endpoint $u.path) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- $storeBucket := toString (optional $published "bucket" "") -}}
+      {{- if and $storeBucket (not (contains "${" $storeBucket)) (ne $storeBucket (toString $.values.bucket)) -}}
+      {{- fail (printf "%q reads metric blocks from the bucket %q its bucket value names, but %q, the store its objstore connection %s is wired to, publishes the bucket %q, so the Store Gateway would read a bucket other than the one the store publishes; set bucket in the values of %q to %q" $.context.instance_id (toString $.values.bucket) $edge.target $alias $storeBucket $.context.instance_id $storeBucket) -}}
+      {{- end -}}
+      {{- if and (not (hasKey (default dict $edge.features) "credential")) (not (optional (default dict $edge.values) "unauthenticated" false)) -}}
+      {{- fail (printf "the objstore connection %s of %q reaches %q with nothing in its credential slot, and the secret key the Store Gateway presents to the object store has no default; attach the store's secret key under credential on that connection, or set unauthenticated: true in its values if the store takes no credential" $alias $.context.instance_id $edge.target) -}}
+      {{- end -}}
+      type: S3
+      config:
+        bucket: {{ $.values.bucket | replace "${" "$${" | replace "%{" "%%{" }}
+        endpoint: ${trimsuffix(replace(replace(uses["{{ $alias }}"].endpoint, "https://", ""), "http://", ""), "/")}
+        insecure: ${substr(uses["{{ $alias }}"].endpoint, 0, 7) == "http://"}
+        aws_sdk_auth: true
+      {{- end -}}
+
+  # The service's run.app URL, read off the body's uri output, and its parts:
+  # the host is the URL's third /-separated field, the separator read from the
+  # URL itself so the expression holds no quoted text, and Cloud Run serves the
+  # URL over HTTPS on 443 whatever port the container listens on. A caller
+  # inside the project's VPC networks reaches it there. The HTTP address
+  # answers only inside the container, so metrics_endpoint is published empty.
+  provides:
+    host: "${split(substr(module.{{ .context.instance_id }}.service.uri, 6, 1), module.{{ .context.instance_id }}.service.uri)[2]}"
+    port: "443"
+    protocol: "grpc"
+    endpoint: "${module.{{ .context.instance_id }}.service.uri}"
+    metrics_endpoint: ""
+
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/ServiceArguments
