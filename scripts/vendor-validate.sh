@@ -298,6 +298,19 @@ THE SHARED ENTRIES (--staged, --all)
   refused, naming both libraries and the line. A library no Recipe imports
   has no engine, and its escape lines are held to none.
 
+  The refusal of a sensitive value. Where an entry delivers a value its
+  Component declares sensitive, a copy of the block imported by CloudFormation
+  Recipes alone refuses it, since there the value would be written into the
+  template as plain text: each such refusal is three lines, the first
+  opening with {{- if declaredSensitive, standing before the two lines
+  writing a delivered value. These lines are held out of the comparison above
+  and compared apart: every copy on the CloudFormation engine holds them and
+  reads them as the first such copy does. A copy on any other engine holds
+  none; for Terraform the compiler's own refusal is E0291, a value declared
+  sensitive reaching a module input. A copy lacking the lines on
+  CloudFormation, one carrying them on another engine, and one whose lines
+  differ are each refused, naming the library.
+
   --staged judges each shared library version the commit changes, and the
   environment block whenever it changes one; --all judges all of them. A
   version the record holds as published (THE CANONICAL PASS-THROUGH says
@@ -1076,7 +1089,7 @@ environment_block() {
     return 1
   fi
   found="$(awk -v first="$ENV_FIRST" -v last="$ENV_LAST" -v record="$PIPE_RECORD" \
-    -v placeholder="$ESCAPE_PLACEHOLDER" -v out="$2/block" -v escapes="$2/escapes" '
+    -v placeholder="$ESCAPE_PLACEHOLDER" -v out="$2/block" -v escapes="$2/escapes" -v sensitive="$2/sensitive" '
     function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
     !on && trim($0) == first { on = 1 }
     !on { next }
@@ -1088,6 +1101,11 @@ environment_block() {
       if (!ended) { print "last"; exit }
       if (!records || (0 in escape)) { print "record"; exit }
       for (i = 1; i <= n; i++) {
+        if (trim(line[i]) ~ /^\{\{- if declaredSensitive / && trim(line[i + 2]) == "{{- end }}") {
+          for (j = 0; j < 3; j++) print trim(line[i + j]) > sensitive
+          i += 2
+          continue
+        }
         print ((i in escape) ? placeholder : line[i]) > out
         if (i in escape) print line[i] > escapes
       }
@@ -1199,6 +1217,32 @@ shared_entries_rule() {
     ref_file="$(library_file "$ref_vdir")"
     if [ "$line" = 1 ]; then what="sets a variable from the inject pipe"; else what="sets one from value_env"; fi
     refuse "$(library_file "$vdir"): its escape line $line, which $what, differs from the one in $ref_file, each the newest version of a library its $engine Recipes import: $ref_file reads $(quoted_line "$ref" "$line") and this library reads $(quoted_line "$dir/escapes" "$line"). The copies on one engine escape a delivered value alike: make the same change to every copy on $engine."
+  done
+  # The declared-sensitive refusal lines, held identical among the copies on the
+  # CloudFormation engine and absent from the copies on any other.
+  local cfn_ref=""
+  for vdir in "${newest[@]}"; do
+    dir="$TMP/shared-blocks/${vdir//\//_}"
+    [ -d "$dir" ] || continue
+    engine="$(library_engine "$vdir")"
+    [ -n "$engine" ] || continue
+    library_published "$vdir" && continue
+    file="$(library_file "$vdir")"
+    if [ "$engine" != cloudformation ]; then
+      [ -s "$dir/sensitive" ] || continue
+      refuse "$file: its environment block carries the refusal of a delivered value its Component declares sensitive (three lines, the first opening with {{- if declaredSensitive), and the library is imported by $engine Recipes, not by CloudFormation ones alone. Only a CloudFormation copy of the block holds those lines, since only there is a delivered value written into the template as plain text; on another engine the compiler refuses it where the value is bound: remove the lines."
+      continue
+    fi
+    if [ ! -s "$dir/sensitive" ]; then
+      refuse "$file: its environment block lacks the refusal of a delivered value its Component declares sensitive (three lines, the first opening with {{- if declaredSensitive), which every copy of the block imported by CloudFormation Recipes holds, since a delivered value is written into the template as plain text there: write those lines as the other CloudFormation copies write them."
+      continue
+    fi
+    if [ -z "$cfn_ref" ]; then cfn_ref="$vdir"; continue; fi
+    ref="$TMP/shared-blocks/${cfn_ref//\//_}/sensitive"
+    line="$(first_difference "$ref" "$dir/sensitive")"
+    [ -n "$line" ] || continue
+    ref_file="$(library_file "$cfn_ref")"
+    refuse "$file: its declared-sensitive refusal lines differ from the ones in $ref_file, each the newest version of a library its CloudFormation Recipes import, at line $line of those lines: $ref_file reads $(quoted_line "$ref" "$line") and this library reads $(quoted_line "$dir/sensitive" "$line"). The CloudFormation copies refuse a sensitive value alike: make the same change to every copy."
   done
 }
 
@@ -3184,6 +3228,9 @@ ST_CASES=(
   st_shared_block_drifted
   st_shared_block_escapes_differ
   st_shared_escape_line_drifted
+  st_sensitive_refusal_held
+  st_sensitive_refusal_on_terraform
+  st_sensitive_refusal_missing
   st_host_assertion_drifted
   st_host_assertion_identical
   st_host_assertion_name_alone
@@ -5026,10 +5073,12 @@ st_fixture_recording() {
     printf '%s\n' "entities:" "    - kind: recipe" "      uri: $2" "      resolved_version: ${2##*:}" >"$fx/release.lock"
 }
 
-# st_shared_library DIR NAME ENGINE — writes in ST_REPO the MappingLibrary
-# version DIR, under the catalog's mappinglibrary/, named NAME: two entries
-# differing only in their preludes, each holding the environment block with the
-# escape lines ENGINE writes, terraform or arm.
+# st_shared_library DIR NAME ENGINE [REFUSAL] — writes in ST_REPO the
+# MappingLibrary version DIR, under the catalog's mappinglibrary/, named NAME:
+# two entries differing only in their preludes, each holding the environment
+# block with the escape lines ENGINE writes, terraform, arm or cloudformation,
+# and, given REFUSAL, the three lines refusing a value declared sensitive with
+# the text REFUSAL.
 # shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
 st_shared_library() {
   local file="$ST_REPO/$CATALOG_ROOT/mappinglibrary/$1/library.yaml" pipe own entry
@@ -5041,7 +5090,14 @@ st_shared_library() {
     arm)
       pipe='{{- $text := toString $v }}{{ if and (hasKey $ownEnv $k) (hasPrefix "[" $text) }}{{ $text = printf "[%s" $text }}{{ end }}{{ $_ := set $env $k $text }}'
       own='{{- $text := toString $v }}{{ if hasPrefix "[" $text }}{{ $text = printf "[%s" $text }}{{ end }}{{ $_ := set $env $name $text }}' ;;
+    cloudformation)
+      pipe='{{- $_ := set $env $k (toString $v) }}'
+      own='{{- $_ := set $env $name (toString $v) }}' ;;
   esac
+  if [ -n "${4:-}" ]; then
+    # shellcheck disable=SC2016 # template text, not the shell's
+    own="{{- if declaredSensitive \"values\" \$key }}"$'\n'"      {{- fail \"$4\" }}"$'\n'"      {{- end }}"$'\n'"      $own"
+  fi
   mkdir -p "$(dirname -- "$file")" || return 1
   {
     printf '%s\n' "apiVersion: aggrega.ai/v1beta1" "kind: MappingLibrary" "metadata:" "  name: $2" \
@@ -5094,8 +5150,9 @@ st_shared_block_drifted() {
 }
 
 # st_importers — commits in ST_REPO a terraform Recipe importing ProbeArguments,
-# another importing ProbeMoreArguments and an arm Recipe importing
-# ProbeParameters, which give those libraries their engines.
+# another importing ProbeMoreArguments, an arm Recipe importing ProbeParameters
+# and a cloudformation Recipe importing ProbeCfnArguments, which give those
+# libraries their engines.
 # shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
 st_importers() {
   local cap name lib dir
@@ -5108,6 +5165,7 @@ st_importers() {
 terraform probe-first ProbeArguments
 terraform probe-second ProbeMoreArguments
 arm probe-third ProbeParameters
+cloudformation probe-fourth ProbeCfnArguments
 END_OF_IMPORTERS
   git -C "$ST_REPO" add -- "$CATALOG_ROOT/recipe" && git -C "$ST_REPO" commit -q -m importers
 }
@@ -5141,6 +5199,48 @@ st_shared_escape_line_drifted() {
   st_run --staged
   st_caught "an escape line differing from the other copy's on its engine" 1 \
     "$b/library.yaml: its escape line 1, which sets a variable from the inject pipe, differs from the one in $a/library.yaml"
+}
+
+# st_sensitive_libraries [TERRAFORM_REFUSAL [CFN_REFUSAL]] — stages four
+# libraries, two on terraform, one on arm and one on cloudformation, ProbeArguments
+# and ProbeCfnArguments carrying the sensitive-value refusal with the text given,
+# each only when its text is non-empty.
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+st_sensitive_libraries() {
+  local d="$CATALOG_ROOT/mappinglibrary"
+  st_repo && st_importers &&
+    st_shared_library probe-arguments/1.0.0 ProbeArguments terraform ${1:+"$1"} &&
+    st_shared_library probe-more-arguments/1.0.0 ProbeMoreArguments terraform &&
+    st_shared_library probe-parameters/1.0.0 ProbeParameters arm &&
+    st_shared_library probe-cfn-arguments/1.0.0 ProbeCfnArguments cloudformation ${2:+"$2"} &&
+    git -C "$ST_REPO" add -- "$d/probe-arguments/1.0.0" "$d/probe-more-arguments/1.0.0" "$d/probe-parameters/1.0.0" "$d/probe-cfn-arguments/1.0.0"
+}
+
+# The cloudformation copy holds the sensitive-value refusal and no other engine's
+# copy does.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_sensitive_refusal_held() {
+  st_sensitive_libraries "" "refused" || { st_broken "stage four libraries"; return; }
+  st_run --staged
+  st_passed "the sensitive-value refusal on the cloudformation copy alone"
+}
+
+# A terraform copy carrying the sensitive-value refusal.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_sensitive_refusal_on_terraform() {
+  st_sensitive_libraries "refused" "refused" || { st_broken "stage four libraries"; return; }
+  st_run --staged
+  st_caught "a terraform copy carrying the sensitive-value refusal" 1 \
+    "$CATALOG_ROOT/mappinglibrary/probe-arguments/1.0.0/library.yaml: its environment block carries the refusal of a delivered value its Component declares sensitive"
+}
+
+# A cloudformation copy lacking the sensitive-value refusal.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_sensitive_refusal_missing() {
+  st_sensitive_libraries "" "" || { st_broken "stage four libraries"; return; }
+  st_run --staged
+  st_caught "a cloudformation copy lacking the sensitive-value refusal" 1 \
+    "$CATALOG_ROOT/mappinglibrary/probe-cfn-arguments/1.0.0/library.yaml: its environment block lacks the refusal of a delivered value its Component declares sensitive"
 }
 
 # st_assertion_recipe DIR TEXT [ASSERTION] — writes in ST_REPO the Recipe version

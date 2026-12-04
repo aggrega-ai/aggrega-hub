@@ -38,6 +38,9 @@ metadata:
     secret a connection carries, container_args is the container's command,
     and additional_ports lists its further port mappings, TCP or UDP. A
     Recipe declaring none of them renders as with EcsFargateArguments 1.1.1.
+    volume_mount names the directory the container mounts an Amazon EFS file
+    system at, which infra.overrides.file_system_id and, optionally,
+    access_point_id name.
 spec:
   mappings:
     # The entries. Each renders one key, config, the one argument of the
@@ -111,7 +114,11 @@ spec:
     #                   <protocol>} or {"port_range": "<first>-<last>",
     #                   "protocol": <protocol>}, the protocol tcp or udp, such
     #                   as [{"port": 7882, "protocol": "udp"}] (Further
-    #                   ports, below).
+    #                   ports, below);
+    #   volume_mount    a JSON object {"path": "<absolute directory>",
+    #                   "read_only": <true or false, optional>}: the
+    #                   directory the container mounts an Amazon EFS file
+    #                   system at (The mounted file system, below).
     #
     # The name. The task definition's family and the service or the schedule
     # are named after the component, so the name is checked here: for a
@@ -191,6 +198,26 @@ spec:
     # core/public-ingress attachment serve the container's own port alone,
     # and a further port is reached at the task's own address, through the
     # operator's security groups.
+    #
+    # The mounted file system. Where the importing Recipe declares the local
+    # volume_mount, the container mounts one Amazon EFS file system at its
+    # path, read-only where read_only is true, and config carries efs: the
+    # file system's ID, the access point's where one is named, the path and
+    # read_only. The path is an absolute directory written plainly, never /
+    # and never under /dev, /proc or /sys, with no colon, no . or .. segment
+    # and no character outside letters, digits and ._@+-. infra.overrides
+    # names the file system: file_system_id, required, the ID of an existing
+    # file system whose mount targets the task's subnets reach, and
+    # access_point_id, an optional string, the ID of an access point of that
+    # file system, which sets the user and group every request runs as and
+    # the directory the task sees, and the operator creates with them. The
+    # module mounts it with transit encryption on, which an access point
+    # requires. The file system and its mount targets are the operator's, as
+    # the cluster is. A service that mounts one keeps one task running and
+    # stops the old task before it starts the new one, so two tasks never
+    # hold the share together: infra.replicas above 1 and infra.min_replicas
+    # halt, naming the key, and a Recipe declaring no volume_mount renders
+    # none of this.
     #
     # The routes. The local artifact_env carries what no inject block or
     # default delivers: a variable whose value is composed from a
@@ -496,6 +523,31 @@ spec:
       {{- end }}
       {{- range $parsed }}{{ $containerArgs = append $containerArgs (replace "${" "$${" .) }}{{ end }}
       {{- end }}
+      {{- $mount := dict }}
+      {{- with toString (optional .locals "volume_mount" "") }}
+      {{- $parsed := fromJson . }}
+      {{- $ok := and (kindIs "map" $parsed) (hasKey $parsed "path") (typeIs "string" (index $parsed "path")) }}
+      {{- if $ok }}{{ range $k, $_ := $parsed }}{{ if not (has $k (list "path" "read_only")) }}{{ $ok = false }}{{ end }}{{ end }}{{ end }}
+      {{- if not $ok }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount as %s, and this entry reads it as a JSON object holding the absolute path of the directory the container mounts the file system at, as path, and optionally read_only, true or false, such as {\"path\": \"/var/lib/data\", \"read_only\": false}: declare it so, or leave it out to mount no file system" $entry .) }}
+      {{- end }}
+      {{- if and (hasKey $parsed "read_only") (not (kindIs "bool" (index $parsed "read_only"))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with read_only %s, and this entry reads read_only as true or false: declare it so, or leave it out to mount the file system for writing" $entry (toJson (index $parsed "read_only"))) }}
+      {{- end }}
+      {{- if not (and (regexMatch `^(/[A-Za-z0-9._@+-]+)+$` $parsed.path) (not (regexMatch `(^|/)\.\.?(/|$)` $parsed.path)) (not (regexMatch `^/(dev|proc|sys)(/|$)` $parsed.path))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with the path %q, and the directory the container mounts the file system at is an absolute path written plainly, with no colon, no . or .. segment and no character Amazon ECS does not take in a path, and is neither / nor a directory under /dev, /proc or /sys: set the directory so" $entry $parsed.path) }}
+      {{- end }}
+      {{- $mount = $parsed }}
+      {{- end }}
+      {{- if and $mount $instances }}
+      {{- if gt (atoi (toString (optional .infra "replicas" 1))) 1 }}
+      {{- fail (printf "the component %q sets infra.replicas to %v, and the file system it mounts takes one writer: a service that mounts a file system keeps one task running, and stops the old task before it starts the new one. Remove infra.replicas from the Release" $id (optional .infra "replicas" 1)) }}
+      {{- end }}
+      {{- if hasKey .infra "min_replicas" }}
+      {{- fail (printf "the component %q sets infra.min_replicas, and the file system it mounts takes one writer: a service that mounts a file system keeps one task running and scales to no more. Remove infra.min_replicas from the Release" $id) }}
+      {{- end }}
+      {{- end }}
+
       {{- $additionalPorts := list }}
       {{- with toString (optional .locals "additional_ports" "") }}
       {{- $parsed := fromJson . }}
@@ -661,9 +713,17 @@ spec:
       {{- if not (and (typeIs "string" $v) $v) }}
       {{- fail (printf "the component %q runs its tasks under a task execution role that already exists, with which Amazon ECS pulls the image and writes the container's logs, but infra.overrides.execution_role_arn is %s: set infra.overrides.execution_role_arn in the Release to the ARN of an existing role" $id (toJson $v)) }}
       {{- end }}
+      {{- if $mount }}
+      {{- $v := optional $o "file_system_id" "" }}
+      {{- if not (and (typeIs "string" $v) $v) }}
+      {{- fail (printf "the component %q keeps its data on an Amazon EFS file system that already exists in the target account, which Amazon ECS mounts at %s in each task, but infra.overrides.file_system_id is %s: set infra.overrides.file_system_id in the Release to the ID of an existing file system, such as fs-0123456789abcdef0, whose mount targets the task's subnets reach" $id $mount.path (toJson $v)) }}
+      {{- end }}
+      {{- end }}
+
       {{- $strings := list "task_role_arn" "awslogs_group" }}
       {{- if $instances }}{{ $strings = append $strings "target_group_arn" }}{{ end }}
       {{- if $scheduled }}{{ $strings = append $strings "schedule_expression_timezone" }}{{ end }}
+      {{- if $mount }}{{ $strings = concat $strings (list "file_system_id" "access_point_id") }}{{ end }}
       {{- range $k := $strings }}
       {{- if hasKey $o $k }}
       {{- $v := index $o $k }}
@@ -868,6 +928,11 @@ spec:
       {{- $_ := set $uses $alias $keys }}
       {{- end }}
       {{- end }}
+      {{- $efs := dict }}
+      {{- if $mount }}
+      {{- $efs = dict "file_system_id" $o.file_system_id "container_path" $mount.path "read_only" (optional $mount "read_only" false) }}
+      {{- with optional $o "access_point_id" "" }}{{ $_ := set $efs "access_point_id" . }}{{ end }}
+      {{- end }}
       config:
         name: {{ toJson $id }}
         image: {{ toJson $image }}
@@ -886,6 +951,9 @@ spec:
         desired_count: {{ optional .infra "replicas" 1 }}
         {{- end }}
         environment: {{ toJson $env }}
+        {{- if $mount }}
+        efs: {{ toJson $efs }}
+        {{- end }}
         {{- if $routes }}
         artifact_env: {{ toJson $artifactEnv }}
         uses: {{ toJson $uses }}
@@ -1015,6 +1083,31 @@ spec:
       {{- end }}
       {{- range $parsed }}{{ $containerArgs = append $containerArgs (replace "${" "$${" .) }}{{ end }}
       {{- end }}
+      {{- $mount := dict }}
+      {{- with toString (optional .locals "volume_mount" "") }}
+      {{- $parsed := fromJson . }}
+      {{- $ok := and (kindIs "map" $parsed) (hasKey $parsed "path") (typeIs "string" (index $parsed "path")) }}
+      {{- if $ok }}{{ range $k, $_ := $parsed }}{{ if not (has $k (list "path" "read_only")) }}{{ $ok = false }}{{ end }}{{ end }}{{ end }}
+      {{- if not $ok }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount as %s, and this entry reads it as a JSON object holding the absolute path of the directory the container mounts the file system at, as path, and optionally read_only, true or false, such as {\"path\": \"/var/lib/data\", \"read_only\": false}: declare it so, or leave it out to mount no file system" $entry .) }}
+      {{- end }}
+      {{- if and (hasKey $parsed "read_only") (not (kindIs "bool" (index $parsed "read_only"))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with read_only %s, and this entry reads read_only as true or false: declare it so, or leave it out to mount the file system for writing" $entry (toJson (index $parsed "read_only"))) }}
+      {{- end }}
+      {{- if not (and (regexMatch `^(/[A-Za-z0-9._@+-]+)+$` $parsed.path) (not (regexMatch `(^|/)\.\.?(/|$)` $parsed.path)) (not (regexMatch `^/(dev|proc|sys)(/|$)` $parsed.path))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with the path %q, and the directory the container mounts the file system at is an absolute path written plainly, with no colon, no . or .. segment and no character Amazon ECS does not take in a path, and is neither / nor a directory under /dev, /proc or /sys: set the directory so" $entry $parsed.path) }}
+      {{- end }}
+      {{- $mount = $parsed }}
+      {{- end }}
+      {{- if and $mount $instances }}
+      {{- if gt (atoi (toString (optional .infra "replicas" 1))) 1 }}
+      {{- fail (printf "the component %q sets infra.replicas to %v, and the file system it mounts takes one writer: a service that mounts a file system keeps one task running, and stops the old task before it starts the new one. Remove infra.replicas from the Release" $id (optional .infra "replicas" 1)) }}
+      {{- end }}
+      {{- if hasKey .infra "min_replicas" }}
+      {{- fail (printf "the component %q sets infra.min_replicas, and the file system it mounts takes one writer: a service that mounts a file system keeps one task running and scales to no more. Remove infra.min_replicas from the Release" $id) }}
+      {{- end }}
+      {{- end }}
+
       {{- $additionalPorts := list }}
       {{- with toString (optional .locals "additional_ports" "") }}
       {{- $parsed := fromJson . }}
@@ -1180,9 +1273,17 @@ spec:
       {{- if not (and (typeIs "string" $v) $v) }}
       {{- fail (printf "the component %q runs its tasks under a task execution role that already exists, with which Amazon ECS pulls the image and writes the container's logs, but infra.overrides.execution_role_arn is %s: set infra.overrides.execution_role_arn in the Release to the ARN of an existing role" $id (toJson $v)) }}
       {{- end }}
+      {{- if $mount }}
+      {{- $v := optional $o "file_system_id" "" }}
+      {{- if not (and (typeIs "string" $v) $v) }}
+      {{- fail (printf "the component %q keeps its data on an Amazon EFS file system that already exists in the target account, which Amazon ECS mounts at %s in each task, but infra.overrides.file_system_id is %s: set infra.overrides.file_system_id in the Release to the ID of an existing file system, such as fs-0123456789abcdef0, whose mount targets the task's subnets reach" $id $mount.path (toJson $v)) }}
+      {{- end }}
+      {{- end }}
+
       {{- $strings := list "task_role_arn" "awslogs_group" }}
       {{- if $instances }}{{ $strings = append $strings "target_group_arn" }}{{ end }}
       {{- if $scheduled }}{{ $strings = append $strings "schedule_expression_timezone" }}{{ end }}
+      {{- if $mount }}{{ $strings = concat $strings (list "file_system_id" "access_point_id") }}{{ end }}
       {{- range $k := $strings }}
       {{- if hasKey $o $k }}
       {{- $v := index $o $k }}
@@ -1387,6 +1488,11 @@ spec:
       {{- $_ := set $uses $alias $keys }}
       {{- end }}
       {{- end }}
+      {{- $efs := dict }}
+      {{- if $mount }}
+      {{- $efs = dict "file_system_id" $o.file_system_id "container_path" $mount.path "read_only" (optional $mount "read_only" false) }}
+      {{- with optional $o "access_point_id" "" }}{{ $_ := set $efs "access_point_id" . }}{{ end }}
+      {{- end }}
       config:
         name: {{ toJson $id }}
         image: {{ toJson $image }}
@@ -1405,6 +1511,9 @@ spec:
         desired_count: {{ optional .infra "replicas" 1 }}
         {{- end }}
         environment: {{ toJson $env }}
+        {{- if $mount }}
+        efs: {{ toJson $efs }}
+        {{- end }}
         {{- if $routes }}
         artifact_env: {{ toJson $artifactEnv }}
         uses: {{ toJson $uses }}

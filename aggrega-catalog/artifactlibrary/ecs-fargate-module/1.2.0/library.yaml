@@ -32,7 +32,9 @@ metadata:
     artifact read with templatefile against uses, the connection secrets
     socket_secret_env names, the command container_args gives and the
     further port mappings additional_ports lists; a Recipe declaring none of
-    these locals renders as with EcsFargateModule 1.1.0.
+    these locals renders as with EcsFargateModule 1.1.0. Each body also adds
+    a volume on an Amazon EFS file system, mounted into the container, where
+    the Recipe declares the local volume_mount.
 spec:
   artifacts:
     # The bundles. Each is one file, main.tf, which lands in the importing
@@ -131,6 +133,19 @@ spec:
     # definition names no runtime platform, so Fargate runs the image as
     # linux/amd64.
     #
+    # The mounted file system. Where the importing Recipe declares the local
+    # volume_mount, which EcsFargateArguments reads and checks, each body
+    # declares config's efs and adds one volume, data, to the task definition:
+    # the Amazon EFS file system efs names, mounted with transit encryption
+    # on and through the access point efs names where it names one, and a
+    # mount point on main at efs's container_path, read-only where read_only
+    # is true. The Service body also sets deployment_minimum_healthy_percent
+    # to 0 and deployment_maximum_percent to 100, so Amazon ECS stops the
+    # running task before it starts the next and two tasks never hold the
+    # share together. The file system, its mount targets and its access point
+    # are the operator's. A Recipe declaring no volume_mount gets the bytes it
+    # gets without it.
+    #
     # Files. A body writes no file into the container: the storage a Fargate
     # task mounts is an Amazon EBS or Amazon EFS volume or a bind mount, as
     # the Amazon ECS developer guide's "Amazon ECS task definition differences
@@ -169,6 +184,7 @@ spec:
         {{- $routes := toString (optional .locals "artifact_env" "") -}}
         {{- $args := toString (optional .locals "container_args" "") -}}
         {{- $ports := toString (optional .locals "additional_ports" "") -}}
+        {{- $mount := toString (optional .locals "volume_mount" "") -}}
         {{- $public := false -}}
         {{- $secrets := dict -}}
         {{- range $name, $a := (default dict .features) -}}
@@ -248,6 +264,14 @@ spec:
         {{- if $routes }}
             artifact_env       = optional(map(string), {})
             uses               = optional(map(map(string)), {})
+        {{- end }}
+        {{- if $mount }}
+            efs                = object({
+              file_system_id  = string
+              access_point_id = optional(string)
+              container_path  = string
+              read_only       = bool
+            })
         {{- end }}
             cluster            = string
             subnet_ids         = list(string)
@@ -341,6 +365,20 @@ spec:
               }
             } : k => v if v != null
           }
+        {{- if $mount }}
+
+          # The container's mount point: the one volume of the task definition, at the
+          # directory config's efs names.
+          mount_points = {
+            mountPoints = [
+              {
+                sourceVolume  = "data"
+                containerPath = var.config.efs.container_path
+                readOnly      = var.config.efs.read_only
+              }
+            ]
+          }
+        {{- end }}
         }
 
         # One task definition for Fargate, in the awsvpc network mode Fargate requires,
@@ -382,9 +420,33 @@ spec:
               local.routes,
         {{- end }}
               local.port_mappings,
+        {{- if $mount }}
+              local.mount_points,
+        {{- end }}
               local.log_configuration
             )
           ])
+        {{- if $mount }}
+
+          # The one volume of the task: the Amazon EFS file system config names, mounted
+          # with transit encryption on, which an access point requires, and through the
+          # access point where config names one.
+          volume {
+            name = "data"
+
+            efs_volume_configuration {
+              file_system_id     = var.config.efs.file_system_id
+              transit_encryption = "ENABLED"
+
+              dynamic "authorization_config" {
+                for_each = var.config.efs.access_point_id == null ? [] : [var.config.efs.access_point_id]
+                content {
+                  access_point_id = authorization_config.value
+                }
+              }
+            }
+          }
+        {{- end }}
         }
 
         # One Amazon ECS service keeping desired_count tasks of the definition above
@@ -396,6 +458,13 @@ spec:
           task_definition = aws_ecs_task_definition.this.arn
           launch_type     = "FARGATE"
           desired_count   = var.config.desired_count
+        {{- if $mount }}
+
+          # The file system takes one writer: Amazon ECS stops the running task before it
+          # starts the one of a new deployment.
+          deployment_minimum_healthy_percent = 0
+          deployment_maximum_percent         = 100
+        {{- end }}
 
           network_configuration {
             subnets          = var.config.subnet_ids
@@ -440,6 +509,7 @@ spec:
         {{- $routes := toString (optional .locals "artifact_env" "") -}}
         {{- $args := toString (optional .locals "container_args" "") -}}
         {{- $ports := toString (optional .locals "additional_ports" "") -}}
+        {{- $mount := toString (optional .locals "volume_mount" "") -}}
         {{- $secrets := dict -}}
         {{- range $name, $a := (default dict .features) -}}
         {{- $type := first (splitList ":" (toString (optional $a "type" ""))) -}}
@@ -518,6 +588,14 @@ spec:
         {{- if $routes }}
             artifact_env                 = optional(map(string), {})
             uses                         = optional(map(map(string)), {})
+        {{- end }}
+        {{- if $mount }}
+            efs                          = object({
+              file_system_id  = string
+              access_point_id = optional(string)
+              container_path  = string
+              read_only       = bool
+            })
         {{- end }}
             schedule_expression          = optional(string)
             schedule_expression_timezone = optional(string)
@@ -613,6 +691,20 @@ spec:
               }
             } : k => v if v != null
           }
+        {{- if $mount }}
+
+          # The container's mount point: the one volume of the task definition, at the
+          # directory config's efs names.
+          mount_points = {
+            mountPoints = [
+              {
+                sourceVolume  = "data"
+                containerPath = var.config.efs.container_path
+                readOnly      = var.config.efs.read_only
+              }
+            ]
+          }
+        {{- end }}
         }
 
         # One task definition for Fargate, in the awsvpc network mode Fargate requires,
@@ -654,9 +746,33 @@ spec:
               local.routes,
         {{- end }}
               local.port_mappings,
+        {{- if $mount }}
+              local.mount_points,
+        {{- end }}
               local.log_configuration
             )
           ])
+        {{- if $mount }}
+
+          # The one volume of the task: the Amazon EFS file system config names, mounted
+          # with transit encryption on, which an access point requires, and through the
+          # access point where config names one.
+          volume {
+            name = "data"
+
+            efs_volume_configuration {
+              file_system_id     = var.config.efs.file_system_id
+              transit_encryption = "ENABLED"
+
+              dynamic "authorization_config" {
+                for_each = var.config.efs.access_point_id == null ? [] : [var.config.efs.access_point_id]
+                content {
+                  access_point_id = authorization_config.value
+                }
+              }
+            }
+          }
+        {{- end }}
         }
 
         # The schedule calls the Amazon ECS RunTask operation on the cluster, named by

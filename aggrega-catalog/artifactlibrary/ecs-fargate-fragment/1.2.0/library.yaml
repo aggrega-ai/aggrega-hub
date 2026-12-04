@@ -34,6 +34,8 @@ metadata:
     reads from that key of the AWS Secrets Manager secret it names, and a
     core/public-ingress attachment on a service registers its tasks with the
     target group the attachment's FeatureRecipe renders in the same stack.
+    Where the Recipe declares the local volume_mount, each fragment also
+    mounts an Amazon EFS file system into the container.
 spec:
   artifacts:
     # The bundles. Each is one file, template.yaml, a CloudFormation fragment
@@ -114,7 +116,11 @@ spec:
     #                   <protocol>} or {"port_range": "<first>-<last>",
     #                   "protocol": <protocol>}, the protocol tcp or udp, such
     #                   as [{"port": 7882, "protocol": "udp"}] (Further
-    #                   ports, below).
+    #                   ports, below);
+    #   volume_mount    a JSON object {"path": "<absolute directory>",
+    #                   "read_only": <true or false, optional>}: the
+    #                   directory the container mounts an Amazon EFS file
+    #                   system at (The mounted file system, below).
     #
     # The name. The task definition's family is the component's name, which
     # the Amazon ECS task definition parameters take as up to 255 letters,
@@ -173,6 +179,28 @@ spec:
     # its local container_args, which Amazon ECS runs in place of the image's
     # default one, and an inject block has no place in it; and any custom
     # mechanism.
+    #
+    # The mounted file system. Where the importing Recipe declares the local
+    # volume_mount, the task definition holds one volume, data, on an Amazon
+    # EFS file system, mounted with transit encryption on, which an access
+    # point requires, and the container mounts it at the path, read-only where
+    # read_only is true. The path is an absolute directory written plainly,
+    # never / and never under /dev, /proc or /sys, with no colon, no . or ..
+    # segment and no character outside letters, digits and ._@+-.
+    # infra.overrides names the file system: FilesystemId, required, the ID of
+    # an existing file system whose mount targets the task's subnets reach, and
+    # AccessPointId, an optional string, the ID of an access point of that
+    # file system, which sets the user and group every request runs as and the
+    # directory the task sees, and the operator creates with them. The file
+    # system and its mount targets are the operator's, as the cluster is. A
+    # service that mounts one keeps one task running and its deployment stops
+    # the old task before it starts the new one, as DeploymentConfiguration
+    # with MinimumHealthyPercent 0 and MaximumPercent 100 sets, so two tasks
+    # never hold the share together: infra.replicas above 1 and
+    # infra.min_replicas halt, naming the key. A Recipe declaring no
+    # volume_mount renders none of this. DELIBERATE NEAR-DUPLICATE:
+    # EcsFargateArguments holds the same checks for Terraform; a change to
+    # one is made to the other.
     #
     # Further ports. The container maps its port, container_port or
     # infra.port, over TCP, and each mapping additional_ports lists after it:
@@ -266,6 +294,16 @@ spec:
     # names no runtime platform, so Fargate runs the image as linux/amd64. The
     # service and the schedule reference the task definition by its logical
     # ID, which resolves to its ARN.
+    #
+    # A key a target declares sensitive and an own value its Component declares
+    # sensitive halt the build when socket_env or value_env would deliver them,
+    # since Amazon ECS would hold them in the container's environment as plain
+    # text; the refusal names the variable and the producer, never the value. A
+    # key an inject block dictates is written as that block says. The route the
+    # refusal points at, a core/referenced-secret attachment read into the
+    # container's Secrets, is proven for a credential attachment only, and no
+    # catalog target publishes a locator for a secret today: the refusal is not
+    # exercised by a catalog fixture.
     #
     # A connection's referenced secret. socket_secret_env names, for each
     # socket, the variables a connection on it delivers by default and the
@@ -462,6 +500,31 @@ spec:
         {{- end }}
         {{- $containerArgs = $parsed }}
         {{- end }}
+        {{- $mount := dict }}
+        {{- with toString (optional .locals "volume_mount" "") }}
+        {{- $parsed := fromJson . }}
+        {{- $ok := and (kindIs "map" $parsed) (hasKey $parsed "path") (typeIs "string" (index $parsed "path")) }}
+        {{- if $ok }}{{ range $k, $_ := $parsed }}{{ if not (has $k (list "path" "read_only")) }}{{ $ok = false }}{{ end }}{{ end }}{{ end }}
+        {{- if not $ok }}
+        {{- fail (printf "the Recipe importing %s declares the local volume_mount as %s, and this fragment reads it as a JSON object holding the absolute path of the directory the container mounts the file system at, as path, and optionally read_only, true or false, such as {\"path\": \"/var/lib/data\", \"read_only\": false}: declare it so, or leave it out to mount no file system" $entry .) }}
+        {{- end }}
+        {{- if and (hasKey $parsed "read_only") (not (kindIs "bool" (index $parsed "read_only"))) }}
+        {{- fail (printf "the Recipe importing %s declares the local volume_mount with read_only %s, and this fragment reads read_only as true or false: declare it so, or leave it out to mount the file system for writing" $entry (toJson (index $parsed "read_only"))) }}
+        {{- end }}
+        {{- if not (and (regexMatch `^(/[A-Za-z0-9._@+-]+)+$` $parsed.path) (not (regexMatch `(^|/)\.\.?(/|$)` $parsed.path)) (not (regexMatch `^/(dev|proc|sys)(/|$)` $parsed.path))) }}
+        {{- fail (printf "the Recipe importing %s declares the local volume_mount with the path %q, and the directory the container mounts the file system at is an absolute path written plainly, with no colon, no . or .. segment and no character Amazon ECS does not take in a path, and is neither / nor a directory under /dev, /proc or /sys: set the directory so" $entry $parsed.path) }}
+        {{- end }}
+        {{- $mount = $parsed }}
+        {{- end }}
+        {{- if and $mount $instances }}
+        {{- if gt (atoi (toString (optional .infra "replicas" 1))) 1 }}
+        {{- fail (printf "the component %q sets infra.replicas to %v, and the file system it mounts takes one writer: a service that mounts a file system keeps one task running, and stops the old task before it starts the new one. Remove infra.replicas from the Release" $id (optional .infra "replicas" 1)) }}
+        {{- end }}
+        {{- if hasKey .infra "min_replicas" }}
+        {{- fail (printf "the component %q sets infra.min_replicas, and the file system it mounts takes one writer: a service that mounts a file system keeps one task running and scales to no more. Remove infra.min_replicas from the Release" $id) }}
+        {{- end }}
+        {{- end }}
+
         {{- $additionalPorts := list }}
         {{- with toString (optional .locals "additional_ports" "") }}
         {{- $parsed := fromJson . }}
@@ -544,6 +607,9 @@ spec:
         {{- if hasKey $source $name }}
         {{- fail (printf "the component %q delivers its connection %q as %s by default, and %s dictates a variable under that name as well, so one would silently replace the other: rename the variable in that inject block" $id $alias $name (index $source $name)) }}
         {{- end }}
+        {{- if declaredSensitive "uses" $alias "provides" $key }}
+        {{- fail (printf "the component %q delivers its connection %q, on the socket %q, as the variable %s by default, carrying the key %s that %s declares sensitive, and this realization would write it into the environment as plain text, which it refuses: deliver a locator for the secret instead, and read the secret from AWS Secrets Manager where the workload runs" $id $alias (toString $edge.socket) $name $key (toString $edge.target)) }}
+        {{- end }}
         {{- $_ := set $env $name (toString (index $provides $key)) }}
         {{- $_ := set $source $name (printf "the default for its connection %q" $alias) }}
         {{- $_ := set $defaults $name $alias }}
@@ -556,6 +622,9 @@ spec:
         {{- if and (not (hasKey $named $path)) (not (kindIs "invalid" $v)) }}
         {{- if hasKey $source $name }}
         {{- fail (printf "the component %q delivers its own value %s to the container as %s, and %s delivers a variable under that name as well, so one would silently replace the other: rename that variable, or give the value another name with an entry of the component's own inject block reading it alone" $id $path $name (index $source $name)) }}
+        {{- end }}
+        {{- if declaredSensitive "values" $key }}
+        {{- fail (printf "the component %q delivers its own value %s as the variable %s, and its Component declares that value sensitive, so this realization would write it into the environment as plain text, which it refuses: deliver a locator for the secret instead, and read the secret from AWS Secrets Manager where the workload runs" $id $path $name) }}
         {{- end }}
         {{- if or (kindIs "slice" $v) (kindIs "map" $v) }}{{ $_ := set $env $name (toJson $v) }}{{ else }}{{ $_ := set $env $name (toString $v) }}{{ end }}
         {{- $_ := set $source $name (printf "the default for its own value %s" $path) }}
@@ -621,9 +690,17 @@ spec:
         {{- if not (and (typeIs "string" $v) $v) }}
         {{- fail (printf "the component %q runs its tasks under a task execution role that already exists, with which Amazon ECS pulls the image and writes the container's logs, but infra.overrides.ExecutionRoleArn is %s: set infra.overrides.ExecutionRoleArn in the Release to the ARN of an existing role" $id (toJson $v)) }}
         {{- end }}
+        {{- if $mount }}
+        {{- $v := optional $o "FilesystemId" "" }}
+        {{- if not (and (typeIs "string" $v) $v) }}
+        {{- fail (printf "the component %q keeps its data on an Amazon EFS file system that already exists in the target account, which Amazon ECS mounts at %s in each task, but infra.overrides.FilesystemId is %s: set infra.overrides.FilesystemId in the Release to the ID of an existing file system, such as fs-0123456789abcdef0, whose mount targets the task's subnets reach" $id $mount.path (toJson $v)) }}
+        {{- end }}
+        {{- end }}
+
         {{- $strings := list "TaskRoleArn" "awslogs-group" }}
         {{- if $instances }}{{ $strings = append $strings "TargetGroupArn" }}{{ end }}
         {{- if $scheduled }}{{ $strings = append $strings "ScheduleExpressionTimezone" }}{{ end }}
+        {{- if $mount }}{{ $strings = concat $strings (list "FilesystemId" "AccessPointId") }}{{ end }}
         {{- range $k := $strings }}
         {{- if hasKey $o $k }}
         {{- $v := index $o $k }}
@@ -834,6 +911,11 @@ spec:
               Cluster: {{ toJson $o.Cluster }}
               LaunchType: FARGATE
               DesiredCount: {{ optional .infra "replicas" 1 }}
+              {{- if $mount }}
+              DeploymentConfiguration:
+                MinimumHealthyPercent: 0
+                MaximumPercent: 100
+              {{- end }}
               TaskDefinition: !Ref {{ $logicalId }}TaskDefinition
               NetworkConfiguration:
                 AwsvpcConfiguration:
@@ -923,6 +1005,12 @@ spec:
                       ValueFrom: {{ toJson $v }}
                     {{- end }}
                   {{- end }}
+                  {{- if $mount }}
+                  MountPoints:
+                    - SourceVolume: data
+                      ContainerPath: {{ toJson $mount.path }}
+                      ReadOnly: {{ optional $mount "read_only" false }}
+                  {{- end }}
                   {{- with optional $o "awslogs-group" "" }}
                   LogConfiguration:
                     LogDriver: awslogs
@@ -931,6 +1019,17 @@ spec:
                       awslogs-region: !Ref AWS::Region
                       awslogs-stream-prefix: "{{ $id }}"
                   {{- end }}
+              {{- if $mount }}
+              Volumes:
+                - Name: data
+                  EFSVolumeConfiguration:
+                    FilesystemId: {{ toJson $o.FilesystemId }}
+                    TransitEncryption: ENABLED
+                    {{- with optional $o "AccessPointId" "" }}
+                    AuthorizationConfig:
+                      AccessPointId: {{ toJson . }}
+                    {{- end }}
+              {{- end }}
 
     # An Amazon ECS task on Fargate: its task definition and, where the
     # component has a schedule, the schedule starting its runs. No count of
@@ -1022,6 +1121,31 @@ spec:
         {{- end }}
         {{- $containerArgs = $parsed }}
         {{- end }}
+        {{- $mount := dict }}
+        {{- with toString (optional .locals "volume_mount" "") }}
+        {{- $parsed := fromJson . }}
+        {{- $ok := and (kindIs "map" $parsed) (hasKey $parsed "path") (typeIs "string" (index $parsed "path")) }}
+        {{- if $ok }}{{ range $k, $_ := $parsed }}{{ if not (has $k (list "path" "read_only")) }}{{ $ok = false }}{{ end }}{{ end }}{{ end }}
+        {{- if not $ok }}
+        {{- fail (printf "the Recipe importing %s declares the local volume_mount as %s, and this fragment reads it as a JSON object holding the absolute path of the directory the container mounts the file system at, as path, and optionally read_only, true or false, such as {\"path\": \"/var/lib/data\", \"read_only\": false}: declare it so, or leave it out to mount no file system" $entry .) }}
+        {{- end }}
+        {{- if and (hasKey $parsed "read_only") (not (kindIs "bool" (index $parsed "read_only"))) }}
+        {{- fail (printf "the Recipe importing %s declares the local volume_mount with read_only %s, and this fragment reads read_only as true or false: declare it so, or leave it out to mount the file system for writing" $entry (toJson (index $parsed "read_only"))) }}
+        {{- end }}
+        {{- if not (and (regexMatch `^(/[A-Za-z0-9._@+-]+)+$` $parsed.path) (not (regexMatch `(^|/)\.\.?(/|$)` $parsed.path)) (not (regexMatch `^/(dev|proc|sys)(/|$)` $parsed.path))) }}
+        {{- fail (printf "the Recipe importing %s declares the local volume_mount with the path %q, and the directory the container mounts the file system at is an absolute path written plainly, with no colon, no . or .. segment and no character Amazon ECS does not take in a path, and is neither / nor a directory under /dev, /proc or /sys: set the directory so" $entry $parsed.path) }}
+        {{- end }}
+        {{- $mount = $parsed }}
+        {{- end }}
+        {{- if and $mount $instances }}
+        {{- if gt (atoi (toString (optional .infra "replicas" 1))) 1 }}
+        {{- fail (printf "the component %q sets infra.replicas to %v, and the file system it mounts takes one writer: a service that mounts a file system keeps one task running, and stops the old task before it starts the new one. Remove infra.replicas from the Release" $id (optional .infra "replicas" 1)) }}
+        {{- end }}
+        {{- if hasKey .infra "min_replicas" }}
+        {{- fail (printf "the component %q sets infra.min_replicas, and the file system it mounts takes one writer: a service that mounts a file system keeps one task running and scales to no more. Remove infra.min_replicas from the Release" $id) }}
+        {{- end }}
+        {{- end }}
+
         {{- $additionalPorts := list }}
         {{- with toString (optional .locals "additional_ports" "") }}
         {{- $parsed := fromJson . }}
@@ -1104,6 +1228,9 @@ spec:
         {{- if hasKey $source $name }}
         {{- fail (printf "the component %q delivers its connection %q as %s by default, and %s dictates a variable under that name as well, so one would silently replace the other: rename the variable in that inject block" $id $alias $name (index $source $name)) }}
         {{- end }}
+        {{- if declaredSensitive "uses" $alias "provides" $key }}
+        {{- fail (printf "the component %q delivers its connection %q, on the socket %q, as the variable %s by default, carrying the key %s that %s declares sensitive, and this realization would write it into the environment as plain text, which it refuses: deliver a locator for the secret instead, and read the secret from AWS Secrets Manager where the workload runs" $id $alias (toString $edge.socket) $name $key (toString $edge.target)) }}
+        {{- end }}
         {{- $_ := set $env $name (toString (index $provides $key)) }}
         {{- $_ := set $source $name (printf "the default for its connection %q" $alias) }}
         {{- $_ := set $defaults $name $alias }}
@@ -1116,6 +1243,9 @@ spec:
         {{- if and (not (hasKey $named $path)) (not (kindIs "invalid" $v)) }}
         {{- if hasKey $source $name }}
         {{- fail (printf "the component %q delivers its own value %s to the container as %s, and %s delivers a variable under that name as well, so one would silently replace the other: rename that variable, or give the value another name with an entry of the component's own inject block reading it alone" $id $path $name (index $source $name)) }}
+        {{- end }}
+        {{- if declaredSensitive "values" $key }}
+        {{- fail (printf "the component %q delivers its own value %s as the variable %s, and its Component declares that value sensitive, so this realization would write it into the environment as plain text, which it refuses: deliver a locator for the secret instead, and read the secret from AWS Secrets Manager where the workload runs" $id $path $name) }}
         {{- end }}
         {{- if or (kindIs "slice" $v) (kindIs "map" $v) }}{{ $_ := set $env $name (toJson $v) }}{{ else }}{{ $_ := set $env $name (toString $v) }}{{ end }}
         {{- $_ := set $source $name (printf "the default for its own value %s" $path) }}
@@ -1181,9 +1311,17 @@ spec:
         {{- if not (and (typeIs "string" $v) $v) }}
         {{- fail (printf "the component %q runs its tasks under a task execution role that already exists, with which Amazon ECS pulls the image and writes the container's logs, but infra.overrides.ExecutionRoleArn is %s: set infra.overrides.ExecutionRoleArn in the Release to the ARN of an existing role" $id (toJson $v)) }}
         {{- end }}
+        {{- if $mount }}
+        {{- $v := optional $o "FilesystemId" "" }}
+        {{- if not (and (typeIs "string" $v) $v) }}
+        {{- fail (printf "the component %q keeps its data on an Amazon EFS file system that already exists in the target account, which Amazon ECS mounts at %s in each task, but infra.overrides.FilesystemId is %s: set infra.overrides.FilesystemId in the Release to the ID of an existing file system, such as fs-0123456789abcdef0, whose mount targets the task's subnets reach" $id $mount.path (toJson $v)) }}
+        {{- end }}
+        {{- end }}
+
         {{- $strings := list "TaskRoleArn" "awslogs-group" }}
         {{- if $instances }}{{ $strings = append $strings "TargetGroupArn" }}{{ end }}
         {{- if $scheduled }}{{ $strings = append $strings "ScheduleExpressionTimezone" }}{{ end }}
+        {{- if $mount }}{{ $strings = concat $strings (list "FilesystemId" "AccessPointId") }}{{ end }}
         {{- range $k := $strings }}
         {{- if hasKey $o $k }}
         {{- $v := index $o $k }}
@@ -1394,6 +1532,11 @@ spec:
               Cluster: {{ toJson $o.Cluster }}
               LaunchType: FARGATE
               DesiredCount: {{ optional .infra "replicas" 1 }}
+              {{- if $mount }}
+              DeploymentConfiguration:
+                MinimumHealthyPercent: 0
+                MaximumPercent: 100
+              {{- end }}
               TaskDefinition: !Ref {{ $logicalId }}TaskDefinition
               NetworkConfiguration:
                 AwsvpcConfiguration:
@@ -1483,6 +1626,12 @@ spec:
                       ValueFrom: {{ toJson $v }}
                     {{- end }}
                   {{- end }}
+                  {{- if $mount }}
+                  MountPoints:
+                    - SourceVolume: data
+                      ContainerPath: {{ toJson $mount.path }}
+                      ReadOnly: {{ optional $mount "read_only" false }}
+                  {{- end }}
                   {{- with optional $o "awslogs-group" "" }}
                   LogConfiguration:
                     LogDriver: awslogs
@@ -1491,3 +1640,14 @@ spec:
                       awslogs-region: !Ref AWS::Region
                       awslogs-stream-prefix: "{{ $id }}"
                   {{- end }}
+              {{- if $mount }}
+              Volumes:
+                - Name: data
+                  EFSVolumeConfiguration:
+                    FilesystemId: {{ toJson $o.FilesystemId }}
+                    TransitEncryption: ENABLED
+                    {{- with optional $o "AccessPointId" "" }}
+                    AuthorizationConfig:
+                      AccessPointId: {{ toJson . }}
+                    {{- end }}
+              {{- end }}
