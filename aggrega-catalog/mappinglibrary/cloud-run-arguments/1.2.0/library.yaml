@@ -16,18 +16,14 @@ metadata:
 
     Each entry names the resource after the component, places it in the
     operator's project, region, VPC network and service account from
-    infra.overrides, sizes it from infra.compute, scales it from
-    infra.replicas or infra.min_replicas, and delivers env entries as
-    variables and file entries as files, refusing by name what Cloud Run
-    cannot take. What differs between importers is read from the locals each
-    declares.
+    infra.overrides, sizes it from infra.compute, scales it from infra.replicas
+    or infra.min_replicas, and delivers env entries as variables and file
+    entries as files, refusing by name what Cloud Run cannot take.
 
-    Each entry also checks the component's attachments: a
-    core/referenced-secret attachment is a variable read from Secret
-    Manager, a core/public-ingress attachment publishes a service through a
-    load balancer and is refused on a worker pool or a job, and a
-    core/referenced-secret-set attachment halts. A component carrying none
-    is unaffected.
+    Each entry also checks the component's attachments: a core/referenced-secret
+    attachment is a variable read from Secret Manager, a core/public-ingress
+    attachment publishes a service through a load balancer and is refused on a
+    worker pool or a job, and a core/referenced-secret-set attachment halts.
 
     A ${ in an environment variable the component's own inject block writes
     is written $${, so the variable holds the text; a file it delivers is
@@ -37,8 +33,9 @@ metadata:
     renders, a file or a variable's value, read by the CloudRunModule 1.2.0
     bodies with templatefile against uses, each connection's published keys;
     socket_secret_env delivers a referenced secret a connection carries, and
-    container_args is the container's arguments. A Recipe declaring none of
-    them renders as with CloudRunArguments 1.1.1.
+    container_args is the container's arguments and ingress_transport makes a
+    service's requests reach the container over HTTP/2. A Recipe declaring none
+    of them gets none of this.
 spec:
   mappings:
     # The entries. Each renders one key, config, the one argument of the
@@ -108,7 +105,47 @@ spec:
     #                   config carries it as args, each ${ in it written $${
     #                   as in an own value, so Terraform reads the text as it
     #                   stands. While it is not declared, the container runs
-    #                   the image's default command.
+    #                   the image's default command. Declared as an empty
+    #                   string, it halts rather than reading as not declared;
+    #   ingress_transport
+    #                   http2: a service's container port is named h2c, so
+    #                   Cloud Run sends every request to the container over
+    #                   HTTP/2 cleartext, which native streaming gRPC needs.
+    #                   config carries it as ingress_transport. While it is not
+    #                   declared, the port is unnamed and Cloud Run sends
+    #                   HTTP/1.1. Any other value halts, an empty string
+    #                   halts, and so does the local on a worker pool or a job,
+    #                   which take no requests; on a service with no port the
+    #                   port requirement below halts it first.
+    #   volume_mount    a JSON object {"path": "<absolute directory>",
+    #                   "read_only": <true or false, optional>}: the
+    #                   directory a service's container mounts an NFS file
+    #                   share at (The mounted file system, below);
+    #   request_timeout_seconds
+    #                   a whole number of seconds from 1 to 3600, how long
+    #                   Cloud Run lets a service's request run; config carries
+    #                   it as request_timeout_seconds. While it is not
+    #                   declared, Cloud Run's 300 seconds stand. Anything else
+    #                   halts, and so does the local on a worker pool or a
+    #                   job, which take no requests.
+    #
+    # The mounted file system. Where the importing Recipe declares the local
+    # volume_mount on a service, the container mounts one NFS file share at its
+    # path, read-only where read_only is true, and config carries volume_mount:
+    # the path, read_only, and the share's address and exported path from
+    # infra.overrides.nfs_server and infra.overrides.nfs_path, each required
+    # and a string, the path beginning with /. The share is the operator's: it
+    # exists in the network the service reaches, which this realization never
+    # creates, and a file share that is not NFS is not mounted by this form.
+    # The path is an absolute directory written plainly, never / and never
+    # under /dev, /proc or /sys, with no colon and no . or .. segment, and it
+    # is not a directory a file the component is handed is mounted in. A
+    # service that mounts a share runs one instance: infra.replicas above 1
+    # and infra.min_replicas halt, naming the key. A worker pool and a job
+    # halt on the local, and a Recipe declaring none renders none of this.
+    # DELIBERATE NEAR-DUPLICATE of the rule EcsFargateArguments,
+    # ContainerAppArguments and ContainerAppParameters each hold for the same
+    # path: no catalog kind shares a rule across libraries.
     #
     # The name. The resource is named after the component, so the name is
     # checked here: for a service and a worker pool, against what Cloud Run
@@ -168,19 +205,18 @@ spec:
     # mapping, and no catalog kind composes part of a template into another; a
     # change to it is made to all of them.
     #
-    # Files. Every file entry on the pipe is mounted at the path it was
-    # dictated at, as CloudRunModule describes: a secret volume of its own at
-    # the file's directory, holding the one file. A path that is not absolute
-    # or not written plainly, a path lying beneath another file's, a directory
-    # no volume is mounted at (/dev, /proc and /sys and beneath them and a path
+    # Files. Every file entry on the pipe is mounted at the path it was dictated
+    # at, as CloudRunModule describes: a secret volume of its own at the file's
+    # directory, holding the one file. A path that is not absolute or not
+    # written plainly, a path lying beneath another file's, a directory no
+    # volume is mounted at (/dev, /proc and /sys and beneath them and a path
     # holding a colon, where Cloud Run mounts none, and /, where a volume would
     # hide the whole image), and two files in one directory each halt, naming
     # the file: this realization mounts each file the pipe carries as a secret
-    # volume of its own at the file's directory, and Cloud Run mounts one
-    # volume at a path. A
-    # file whose directory lies beneath another file's directory, such as
-    # /etc/app/a.conf beside /etc/app/conf.d/b.conf, mounts one volume inside
-    # the other; whether Cloud Run takes that is left to Cloud Run, whose
+    # volume of its own at the file's directory, and Cloud Run mounts one volume
+    # at a path. A file whose directory lies beneath another file's directory,
+    # such as /etc/app/a.conf beside /etc/app/conf.d/b.conf, mounts one volume
+    # inside the other; whether Cloud Run takes that is left to Cloud Run, whose
     # documentation neither takes nor refuses it, so it is not checked here. A
     # file whose content is written out in full and is longer than 65536 bytes
     # halts as well, since Secret Manager holds at most 64 KiB in a secret
@@ -256,30 +292,29 @@ spec:
     # infra.overrides is read for project_id, region, private_network and
     # service_account, each required and a string, private_network as
     # projects/<project>/global/networks/<name>; subnetwork, a string;
-    # network_tags, a list of strings; and deletion_protection, true or
-    # false. A job reads two more: time_zone, a non-empty string naming the
-    # time zone of the tz database Cloud Scheduler reads the schedule in,
-    # which Cloud Scheduler judges when the configuration is applied and
-    # which halts on a component with no schedule, as no scheduler job is
-    # rendered for it to apply to; and timeout, how long Cloud Run lets each
-    # attempt of the task run, a duration in seconds ending with s, as the
-    # google provider takes it, more than 0s and at most 604800s, the 168
-    # hours Cloud Run's job documentation gives as the longest task timeout.
-    # A task with a GPU has a lower limit there, which Cloud Run judges when
-    # the configuration is applied.
-    # infra.published_port, a Docker Compose setting, halts, and
-    # infra.replicas is a service's and a worker pool's instance count, 1
-    # where the Component declares none. A service is scaled automatically
-    # instead where infra.min_replicas has a value: the Component's default,
-    # as core/compute/function gives one, which reaches this entry in .infra,
-    # or the Release's, where the Component declares the key with none; a
-    # Release cannot set an infra key its Component does not declare.
-    # infra.min_replicas is then the revision's minimum instance count and
-    # infra.max_replicas, where it has a value, its maximum, and a minimum
-    # above the maximum halts, as Cloud Run refuses it. The two keys
-    # are read with index and never written as .infra.min_replicas: a field
-    # written so anywhere in a template is added to .infra, empty, where the
-    # Component does not declare it, and the entry would then find it.
+    # network_tags, a list of strings; and deletion_protection, true or false. A
+    # job reads two more: time_zone, a non-empty string naming the time zone of
+    # the tz database Cloud Scheduler reads the schedule in, which Cloud
+    # Scheduler judges when the configuration is applied and which halts on a
+    # component with no schedule, as no scheduler job is rendered for it to
+    # apply to; and timeout, how long Cloud Run lets each attempt of the task
+    # run, a duration in seconds ending with s, as the google provider takes it,
+    # more than 0s and at most 604800s, the 168 hours Cloud Run's job
+    # documentation gives as the longest task timeout. A task with a GPU has a
+    # lower limit there, which Cloud Run judges when the configuration is
+    # applied. infra.published_port, a Docker Compose setting, halts, and
+    # infra.replicas is a service's and a worker pool's instance count, 1 where
+    # the Component declares none. A service is scaled automatically instead
+    # where infra.min_replicas has a value: the Component's default, as
+    # core/compute/function gives one, which reaches this entry in .infra, or
+    # the Release's, where the Component declares the key with none; a Release
+    # cannot set an infra key its Component does not declare. infra.min_replicas
+    # is then the revision's minimum instance count and infra.max_replicas,
+    # where it has a value, its maximum, and a minimum above the maximum halts,
+    # as Cloud Run refuses it. The two keys are read with index and never
+    # written as .infra.min_replicas: a field written so anywhere in a template
+    # is added to .infra, empty, where the Component does not declare it, and
+    # the entry would then find it.
     #
     # A connection's referenced secret. socket_secret_env names, for each
     # socket, the variables a connection on it delivers by default and the
@@ -358,6 +393,13 @@ spec:
     #     core/secret-value passes as well and core/secret-provided halts. The
     #     label is the Feature's catalog metadata, read here beside its type;
     #     nothing else of the attachment is read.
+    # DELIBERATE NEAR-DUPLICATE: EcsFargateArguments and EcsFargateFragment,
+    # ContainerAppArguments and ContainerAppParameters hold the same checks of
+    # the same attachments for their targets, CloudRunModule's bodies read them
+    # again to render them, and ServiceArguments, WorkerPoolArguments and
+    # JobArguments below each repeat them, an entry being a template of its
+    # own. No catalog kind composes part of a values mapping or a template into
+    # another, so a change to one is made to each.
 
     # A Cloud Run service, for CloudRunModule#/artifacts/Service. Cloud Run
     # sets PORT, K_SERVICE, K_REVISION and K_CONFIGURATION in every service
@@ -494,6 +536,9 @@ spec:
       {{- end }}
       {{- end }}
       {{- $containerArgs := list }}
+      {{- if and (hasKey (default dict .locals) "container_args") (eq (toString (index .locals "container_args")) "") }}
+      {{- fail (printf "the Recipe importing %s declares the local container_args as an empty string, and this entry reads it as a JSON list of one string or more, the arguments the image's entrypoint runs with in place of its default command, such as [\"--port\", \"8080\"]: declare it so, or leave it out to run the image's default command" $entry) }}
+      {{- end }}
       {{- with toString (optional .locals "container_args" "") }}
       {{- $parsed := fromJson . }}
       {{- $ok := and (kindIs "slice" $parsed) (gt (len $parsed) 0) }}
@@ -529,6 +574,18 @@ spec:
       {{- end }}
       {{- if and $probe (not $port) }}
       {{- fail (printf "the Recipe importing %s declares the local probe_path as %q, and a Cloud Run %s's container declares no port of its own, so the probe has no port to request it on: declare the local container_port as the port the container answers it on" $entry $probe $resource) }}
+      {{- end }}
+      {{- $transport := toString (optional .locals "ingress_transport" "") }}
+      {{- if hasKey (default dict .locals) "ingress_transport" }}
+      {{- if not $transport }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport as an empty string, and this entry reads it as http2, the one transport it sets, which names the container's port h2c so Cloud Run sends every request to the container over HTTP/2 cleartext: declare it so, or leave it out for the HTTP/1.1 Cloud Run sends by default" $entry) }}
+      {{- end }}
+      {{- if ne $transport "http2" }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport as %q, and this entry reads it as http2, the one transport it sets, which names the container's port h2c so Cloud Run sends every request to the container over HTTP/2 cleartext: declare it so, or leave it out for the HTTP/1.1 Cloud Run sends by default" $entry $transport) }}
+      {{- end }}
+      {{- if not $public }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport, and the component %q runs as a Cloud Run %s, which takes no requests and has no ingress to carry them: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
+      {{- end }}
       {{- end }}
       {{- $env := dict }}
       {{- $source := dict }}
@@ -740,6 +797,56 @@ spec:
       {{- fail (printf "infra.min_replicas of %q is %d and infra.max_replicas %d, and Cloud Run takes a revision's minimum instance count no greater than its maximum: set infra.min_replicas in the Release to at most infra.max_replicas, or raise infra.max_replicas" $id (int (index .infra "min_replicas")) (int (index .infra "max_replicas"))) }}
       {{- end }}
       {{- end }}
+      {{- /* DELIBERATE NEAR-DUPLICATE: the mounted directory's path rule is repeated in EcsFargateArguments and in ContainerAppArguments and ContainerAppParameters; no catalog kind shares a rule across libraries, so each holds its own copy. */ -}}
+      {{- $volumeMount := dict }}
+      {{- if hasKey (default dict .locals) "volume_mount" }}
+      {{- if not $public }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount, and the component %q runs as a Cloud Run %s, which this entry mounts no file system in: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
+      {{- end }}
+      {{- $parsed := fromJson (toString (index .locals "volume_mount")) }}
+      {{- $ok := and (kindIs "map" $parsed) (hasKey $parsed "path") (typeIs "string" (index $parsed "path")) }}
+      {{- if $ok }}{{ range $k, $_ := $parsed }}{{ if not (has $k (list "path" "read_only")) }}{{ $ok = false }}{{ end }}{{ end }}{{ end }}
+      {{- if not $ok }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount as %s, and this entry reads it as a JSON object holding the absolute path of the directory the container mounts the file system at, as path, and optionally read_only, true or false, such as {\"path\": \"/var/lib/data\", \"read_only\": false}: declare it so, or leave it out to mount no file system" $entry (toString (index .locals "volume_mount"))) }}
+      {{- end }}
+      {{- if and (hasKey $parsed "read_only") (not (kindIs "bool" (index $parsed "read_only"))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with read_only %s, and this entry reads read_only as true or false: declare it so, or leave it out to mount the file system for writing" $entry (toJson (index $parsed "read_only"))) }}
+      {{- end }}
+      {{- if not (and (regexMatch `^(/[^/:]+)+$` $parsed.path) (not (regexMatch `(^|/)\.\.?(/|$)` $parsed.path)) (not (regexMatch `^/(dev|proc|sys)(/|$)` $parsed.path))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with the path %q, and the directory the container mounts the file system at is an absolute path written plainly, with no colon and no . or .. segment, and is neither / nor a directory under /dev, /proc or /sys: set the directory so" $entry $parsed.path) }}
+      {{- end }}
+      {{- range $filePath, $_ := $paths }}
+      {{- if eq (dir $filePath) $parsed.path }}
+      {{- fail (printf "the component %q is handed a file at %q, and the local volume_mount of the Recipe realizing it mounts a file system at %q, the directory that file is mounted in, where Cloud Run mounts one volume at a path: mount the file system at another directory, or dictate the file in another one" $id $filePath $parsed.path) }}
+      {{- end }}
+      {{- end }}
+      {{- if gt (atoi (toString (optional .infra "replicas" 1))) 1 }}
+      {{- fail (printf "the component %q sets infra.replicas to %v, and the file system it mounts takes one writer: a service that mounts a file system runs one instance. Remove infra.replicas from the Release" $id (optional .infra "replicas" 1)) }}
+      {{- end }}
+      {{- if hasKey .infra "min_replicas" }}
+      {{- fail (printf "the component %q sets infra.min_replicas, and the file system it mounts takes one writer: a service that mounts a file system runs one instance and scales to no more. Remove infra.min_replicas from the Release" $id) }}
+      {{- end }}
+      {{- range $k := list "nfs_server" "nfs_path" }}
+      {{- $v := optional $o $k "" }}
+      {{- if not (and (typeIs "string" $v) $v) }}
+      {{- fail (printf "the component %q mounts a file system through the local volume_mount, which Cloud Run mounts from an NFS share the operator already runs, and infra.overrides.%s carries none: set infra.overrides.nfs_server to the share's address and infra.overrides.nfs_path to the path it exports in the Release" $id $k) }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasPrefix "/" $o.nfs_path) }}
+      {{- fail (printf "infra.overrides.nfs_path of %q is %q, and Cloud Run reads it as the absolute path the NFS share exports: set it in the Release to one beginning with /" $id $o.nfs_path) }}
+      {{- end }}
+      {{- $volumeMount = dict "path" $parsed.path "read_only" (optional $parsed "read_only" false) "nfs_server" $o.nfs_server "nfs_path" $o.nfs_path }}
+      {{- end }}
+      {{- $requestTimeout := "" }}
+      {{- if hasKey (default dict .locals) "request_timeout_seconds" }}
+      {{- if not $public }}
+      {{- fail (printf "the Recipe importing %s declares the local request_timeout_seconds, and the component %q runs as a Cloud Run %s, which takes no requests for a timeout to bound: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
+      {{- end }}
+      {{- $requestTimeout = toString (index .locals "request_timeout_seconds") }}
+      {{- if not (and (regexMatch `^[1-9][0-9]{0,3}$` $requestTimeout) (le (atoi $requestTimeout) 3600)) }}
+      {{- fail (printf "the Recipe importing %s declares the local request_timeout_seconds as %q, and this entry reads it as how long Cloud Run lets a request run before answering it with an error, a whole number of seconds from 1 to 3600: declare it so, or leave it out for the 300 seconds Cloud Run applies by default" $entry $requestTimeout) }}
+      {{- end }}
+      {{- end }}
       {{- if and $scheduled (hasKey $o "time_zone") }}
       {{- $v := index $o "time_zone" }}
       {{- if not (and (typeIs "string" $v) $v) }}
@@ -780,6 +887,15 @@ spec:
         {{- end }}
         {{- if $port }}
         port: {{ $port }}
+        {{- end }}
+        {{- with $transport }}
+        ingress_transport: {{ toJson . }}
+        {{- end }}
+        {{- with $volumeMount }}
+        volume_mount: {{ toJson . }}
+        {{- end }}
+        {{- with $requestTimeout }}
+        request_timeout_seconds: {{ . }}
         {{- end }}
         cpu: "{{ index $size 0 }}"
         memory: "{{ index $size 1 }}Mi"
@@ -962,6 +1078,9 @@ spec:
       {{- end }}
       {{- end }}
       {{- $containerArgs := list }}
+      {{- if and (hasKey (default dict .locals) "container_args") (eq (toString (index .locals "container_args")) "") }}
+      {{- fail (printf "the Recipe importing %s declares the local container_args as an empty string, and this entry reads it as a JSON list of one string or more, the arguments the image's entrypoint runs with in place of its default command, such as [\"--port\", \"8080\"]: declare it so, or leave it out to run the image's default command" $entry) }}
+      {{- end }}
       {{- with toString (optional .locals "container_args" "") }}
       {{- $parsed := fromJson . }}
       {{- $ok := and (kindIs "slice" $parsed) (gt (len $parsed) 0) }}
@@ -997,6 +1116,18 @@ spec:
       {{- end }}
       {{- if and $probe (not $port) }}
       {{- fail (printf "the Recipe importing %s declares the local probe_path as %q, and a Cloud Run %s's container declares no port of its own, so the probe has no port to request it on: declare the local container_port as the port the container answers it on" $entry $probe $resource) }}
+      {{- end }}
+      {{- $transport := toString (optional .locals "ingress_transport" "") }}
+      {{- if hasKey (default dict .locals) "ingress_transport" }}
+      {{- if not $transport }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport as an empty string, and this entry reads it as http2, the one transport it sets, which names the container's port h2c so Cloud Run sends every request to the container over HTTP/2 cleartext: declare it so, or leave it out for the HTTP/1.1 Cloud Run sends by default" $entry) }}
+      {{- end }}
+      {{- if ne $transport "http2" }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport as %q, and this entry reads it as http2, the one transport it sets, which names the container's port h2c so Cloud Run sends every request to the container over HTTP/2 cleartext: declare it so, or leave it out for the HTTP/1.1 Cloud Run sends by default" $entry $transport) }}
+      {{- end }}
+      {{- if not $public }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport, and the component %q runs as a Cloud Run %s, which takes no requests and has no ingress to carry them: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
+      {{- end }}
       {{- end }}
       {{- $env := dict }}
       {{- $source := dict }}
@@ -1208,6 +1339,56 @@ spec:
       {{- fail (printf "infra.min_replicas of %q is %d and infra.max_replicas %d, and Cloud Run takes a revision's minimum instance count no greater than its maximum: set infra.min_replicas in the Release to at most infra.max_replicas, or raise infra.max_replicas" $id (int (index .infra "min_replicas")) (int (index .infra "max_replicas"))) }}
       {{- end }}
       {{- end }}
+      {{- /* DELIBERATE NEAR-DUPLICATE: the mounted directory's path rule is repeated in EcsFargateArguments and in ContainerAppArguments and ContainerAppParameters; no catalog kind shares a rule across libraries, so each holds its own copy. */ -}}
+      {{- $volumeMount := dict }}
+      {{- if hasKey (default dict .locals) "volume_mount" }}
+      {{- if not $public }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount, and the component %q runs as a Cloud Run %s, which this entry mounts no file system in: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
+      {{- end }}
+      {{- $parsed := fromJson (toString (index .locals "volume_mount")) }}
+      {{- $ok := and (kindIs "map" $parsed) (hasKey $parsed "path") (typeIs "string" (index $parsed "path")) }}
+      {{- if $ok }}{{ range $k, $_ := $parsed }}{{ if not (has $k (list "path" "read_only")) }}{{ $ok = false }}{{ end }}{{ end }}{{ end }}
+      {{- if not $ok }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount as %s, and this entry reads it as a JSON object holding the absolute path of the directory the container mounts the file system at, as path, and optionally read_only, true or false, such as {\"path\": \"/var/lib/data\", \"read_only\": false}: declare it so, or leave it out to mount no file system" $entry (toString (index .locals "volume_mount"))) }}
+      {{- end }}
+      {{- if and (hasKey $parsed "read_only") (not (kindIs "bool" (index $parsed "read_only"))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with read_only %s, and this entry reads read_only as true or false: declare it so, or leave it out to mount the file system for writing" $entry (toJson (index $parsed "read_only"))) }}
+      {{- end }}
+      {{- if not (and (regexMatch `^(/[^/:]+)+$` $parsed.path) (not (regexMatch `(^|/)\.\.?(/|$)` $parsed.path)) (not (regexMatch `^/(dev|proc|sys)(/|$)` $parsed.path))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with the path %q, and the directory the container mounts the file system at is an absolute path written plainly, with no colon and no . or .. segment, and is neither / nor a directory under /dev, /proc or /sys: set the directory so" $entry $parsed.path) }}
+      {{- end }}
+      {{- range $filePath, $_ := $paths }}
+      {{- if eq (dir $filePath) $parsed.path }}
+      {{- fail (printf "the component %q is handed a file at %q, and the local volume_mount of the Recipe realizing it mounts a file system at %q, the directory that file is mounted in, where Cloud Run mounts one volume at a path: mount the file system at another directory, or dictate the file in another one" $id $filePath $parsed.path) }}
+      {{- end }}
+      {{- end }}
+      {{- if gt (atoi (toString (optional .infra "replicas" 1))) 1 }}
+      {{- fail (printf "the component %q sets infra.replicas to %v, and the file system it mounts takes one writer: a service that mounts a file system runs one instance. Remove infra.replicas from the Release" $id (optional .infra "replicas" 1)) }}
+      {{- end }}
+      {{- if hasKey .infra "min_replicas" }}
+      {{- fail (printf "the component %q sets infra.min_replicas, and the file system it mounts takes one writer: a service that mounts a file system runs one instance and scales to no more. Remove infra.min_replicas from the Release" $id) }}
+      {{- end }}
+      {{- range $k := list "nfs_server" "nfs_path" }}
+      {{- $v := optional $o $k "" }}
+      {{- if not (and (typeIs "string" $v) $v) }}
+      {{- fail (printf "the component %q mounts a file system through the local volume_mount, which Cloud Run mounts from an NFS share the operator already runs, and infra.overrides.%s carries none: set infra.overrides.nfs_server to the share's address and infra.overrides.nfs_path to the path it exports in the Release" $id $k) }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasPrefix "/" $o.nfs_path) }}
+      {{- fail (printf "infra.overrides.nfs_path of %q is %q, and Cloud Run reads it as the absolute path the NFS share exports: set it in the Release to one beginning with /" $id $o.nfs_path) }}
+      {{- end }}
+      {{- $volumeMount = dict "path" $parsed.path "read_only" (optional $parsed "read_only" false) "nfs_server" $o.nfs_server "nfs_path" $o.nfs_path }}
+      {{- end }}
+      {{- $requestTimeout := "" }}
+      {{- if hasKey (default dict .locals) "request_timeout_seconds" }}
+      {{- if not $public }}
+      {{- fail (printf "the Recipe importing %s declares the local request_timeout_seconds, and the component %q runs as a Cloud Run %s, which takes no requests for a timeout to bound: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
+      {{- end }}
+      {{- $requestTimeout = toString (index .locals "request_timeout_seconds") }}
+      {{- if not (and (regexMatch `^[1-9][0-9]{0,3}$` $requestTimeout) (le (atoi $requestTimeout) 3600)) }}
+      {{- fail (printf "the Recipe importing %s declares the local request_timeout_seconds as %q, and this entry reads it as how long Cloud Run lets a request run before answering it with an error, a whole number of seconds from 1 to 3600: declare it so, or leave it out for the 300 seconds Cloud Run applies by default" $entry $requestTimeout) }}
+      {{- end }}
+      {{- end }}
       {{- if and $scheduled (hasKey $o "time_zone") }}
       {{- $v := index $o "time_zone" }}
       {{- if not (and (typeIs "string" $v) $v) }}
@@ -1248,6 +1429,15 @@ spec:
         {{- end }}
         {{- if $port }}
         port: {{ $port }}
+        {{- end }}
+        {{- with $transport }}
+        ingress_transport: {{ toJson . }}
+        {{- end }}
+        {{- with $volumeMount }}
+        volume_mount: {{ toJson . }}
+        {{- end }}
+        {{- with $requestTimeout }}
+        request_timeout_seconds: {{ . }}
         {{- end }}
         cpu: "{{ index $size 0 }}"
         memory: "{{ index $size 1 }}Mi"
@@ -1437,6 +1627,9 @@ spec:
       {{- end }}
       {{- end }}
       {{- $containerArgs := list }}
+      {{- if and (hasKey (default dict .locals) "container_args") (eq (toString (index .locals "container_args")) "") }}
+      {{- fail (printf "the Recipe importing %s declares the local container_args as an empty string, and this entry reads it as a JSON list of one string or more, the arguments the image's entrypoint runs with in place of its default command, such as [\"--port\", \"8080\"]: declare it so, or leave it out to run the image's default command" $entry) }}
+      {{- end }}
       {{- with toString (optional .locals "container_args" "") }}
       {{- $parsed := fromJson . }}
       {{- $ok := and (kindIs "slice" $parsed) (gt (len $parsed) 0) }}
@@ -1472,6 +1665,18 @@ spec:
       {{- end }}
       {{- if and $probe (not $port) }}
       {{- fail (printf "the Recipe importing %s declares the local probe_path as %q, and a Cloud Run %s's container declares no port of its own, so the probe has no port to request it on: declare the local container_port as the port the container answers it on" $entry $probe $resource) }}
+      {{- end }}
+      {{- $transport := toString (optional .locals "ingress_transport" "") }}
+      {{- if hasKey (default dict .locals) "ingress_transport" }}
+      {{- if not $transport }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport as an empty string, and this entry reads it as http2, the one transport it sets, which names the container's port h2c so Cloud Run sends every request to the container over HTTP/2 cleartext: declare it so, or leave it out for the HTTP/1.1 Cloud Run sends by default" $entry) }}
+      {{- end }}
+      {{- if ne $transport "http2" }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport as %q, and this entry reads it as http2, the one transport it sets, which names the container's port h2c so Cloud Run sends every request to the container over HTTP/2 cleartext: declare it so, or leave it out for the HTTP/1.1 Cloud Run sends by default" $entry $transport) }}
+      {{- end }}
+      {{- if not $public }}
+      {{- fail (printf "the Recipe importing %s declares the local ingress_transport, and the component %q runs as a Cloud Run %s, which takes no requests and has no ingress to carry them: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
+      {{- end }}
       {{- end }}
       {{- $env := dict }}
       {{- $source := dict }}
@@ -1683,6 +1888,56 @@ spec:
       {{- fail (printf "infra.min_replicas of %q is %d and infra.max_replicas %d, and Cloud Run takes a revision's minimum instance count no greater than its maximum: set infra.min_replicas in the Release to at most infra.max_replicas, or raise infra.max_replicas" $id (int (index .infra "min_replicas")) (int (index .infra "max_replicas"))) }}
       {{- end }}
       {{- end }}
+      {{- /* DELIBERATE NEAR-DUPLICATE: the mounted directory's path rule is repeated in EcsFargateArguments and in ContainerAppArguments and ContainerAppParameters; no catalog kind shares a rule across libraries, so each holds its own copy. */ -}}
+      {{- $volumeMount := dict }}
+      {{- if hasKey (default dict .locals) "volume_mount" }}
+      {{- if not $public }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount, and the component %q runs as a Cloud Run %s, which this entry mounts no file system in: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
+      {{- end }}
+      {{- $parsed := fromJson (toString (index .locals "volume_mount")) }}
+      {{- $ok := and (kindIs "map" $parsed) (hasKey $parsed "path") (typeIs "string" (index $parsed "path")) }}
+      {{- if $ok }}{{ range $k, $_ := $parsed }}{{ if not (has $k (list "path" "read_only")) }}{{ $ok = false }}{{ end }}{{ end }}{{ end }}
+      {{- if not $ok }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount as %s, and this entry reads it as a JSON object holding the absolute path of the directory the container mounts the file system at, as path, and optionally read_only, true or false, such as {\"path\": \"/var/lib/data\", \"read_only\": false}: declare it so, or leave it out to mount no file system" $entry (toString (index .locals "volume_mount"))) }}
+      {{- end }}
+      {{- if and (hasKey $parsed "read_only") (not (kindIs "bool" (index $parsed "read_only"))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with read_only %s, and this entry reads read_only as true or false: declare it so, or leave it out to mount the file system for writing" $entry (toJson (index $parsed "read_only"))) }}
+      {{- end }}
+      {{- if not (and (regexMatch `^(/[^/:]+)+$` $parsed.path) (not (regexMatch `(^|/)\.\.?(/|$)` $parsed.path)) (not (regexMatch `^/(dev|proc|sys)(/|$)` $parsed.path))) }}
+      {{- fail (printf "the Recipe importing %s declares the local volume_mount with the path %q, and the directory the container mounts the file system at is an absolute path written plainly, with no colon and no . or .. segment, and is neither / nor a directory under /dev, /proc or /sys: set the directory so" $entry $parsed.path) }}
+      {{- end }}
+      {{- range $filePath, $_ := $paths }}
+      {{- if eq (dir $filePath) $parsed.path }}
+      {{- fail (printf "the component %q is handed a file at %q, and the local volume_mount of the Recipe realizing it mounts a file system at %q, the directory that file is mounted in, where Cloud Run mounts one volume at a path: mount the file system at another directory, or dictate the file in another one" $id $filePath $parsed.path) }}
+      {{- end }}
+      {{- end }}
+      {{- if gt (atoi (toString (optional .infra "replicas" 1))) 1 }}
+      {{- fail (printf "the component %q sets infra.replicas to %v, and the file system it mounts takes one writer: a service that mounts a file system runs one instance. Remove infra.replicas from the Release" $id (optional .infra "replicas" 1)) }}
+      {{- end }}
+      {{- if hasKey .infra "min_replicas" }}
+      {{- fail (printf "the component %q sets infra.min_replicas, and the file system it mounts takes one writer: a service that mounts a file system runs one instance and scales to no more. Remove infra.min_replicas from the Release" $id) }}
+      {{- end }}
+      {{- range $k := list "nfs_server" "nfs_path" }}
+      {{- $v := optional $o $k "" }}
+      {{- if not (and (typeIs "string" $v) $v) }}
+      {{- fail (printf "the component %q mounts a file system through the local volume_mount, which Cloud Run mounts from an NFS share the operator already runs, and infra.overrides.%s carries none: set infra.overrides.nfs_server to the share's address and infra.overrides.nfs_path to the path it exports in the Release" $id $k) }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasPrefix "/" $o.nfs_path) }}
+      {{- fail (printf "infra.overrides.nfs_path of %q is %q, and Cloud Run reads it as the absolute path the NFS share exports: set it in the Release to one beginning with /" $id $o.nfs_path) }}
+      {{- end }}
+      {{- $volumeMount = dict "path" $parsed.path "read_only" (optional $parsed "read_only" false) "nfs_server" $o.nfs_server "nfs_path" $o.nfs_path }}
+      {{- end }}
+      {{- $requestTimeout := "" }}
+      {{- if hasKey (default dict .locals) "request_timeout_seconds" }}
+      {{- if not $public }}
+      {{- fail (printf "the Recipe importing %s declares the local request_timeout_seconds, and the component %q runs as a Cloud Run %s, which takes no requests for a timeout to bound: leave the local out of a Recipe realizing a %s" $entry $id $resource $resource) }}
+      {{- end }}
+      {{- $requestTimeout = toString (index .locals "request_timeout_seconds") }}
+      {{- if not (and (regexMatch `^[1-9][0-9]{0,3}$` $requestTimeout) (le (atoi $requestTimeout) 3600)) }}
+      {{- fail (printf "the Recipe importing %s declares the local request_timeout_seconds as %q, and this entry reads it as how long Cloud Run lets a request run before answering it with an error, a whole number of seconds from 1 to 3600: declare it so, or leave it out for the 300 seconds Cloud Run applies by default" $entry $requestTimeout) }}
+      {{- end }}
+      {{- end }}
       {{- if and $scheduled (hasKey $o "time_zone") }}
       {{- $v := index $o "time_zone" }}
       {{- if not (and (typeIs "string" $v) $v) }}
@@ -1723,6 +1978,15 @@ spec:
         {{- end }}
         {{- if $port }}
         port: {{ $port }}
+        {{- end }}
+        {{- with $transport }}
+        ingress_transport: {{ toJson . }}
+        {{- end }}
+        {{- with $volumeMount }}
+        volume_mount: {{ toJson . }}
+        {{- end }}
+        {{- with $requestTimeout }}
+        request_timeout_seconds: {{ . }}
         {{- end }}
         cpu: "{{ index $size 0 }}"
         memory: "{{ index $size 1 }}Mi"

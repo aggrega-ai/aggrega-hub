@@ -8,14 +8,13 @@ metadata:
   version: 1.2.0
   description: >
     The Terraform bodies every Cloud Run Recipe runs its container in, held
-    once: Service, a Cloud Run service running a fixed instance count, or
-    scaled automatically, to zero instances where its floor is 0, for a
-    component whose infra.min_replicas has a value; WorkerPool, a Cloud Run
-    worker pool; and Job, a Cloud Run job with, when a schedule is given,
-    the Cloud Scheduler job that starts it. A Recipe imports one beside its
-    fixed pass-through module, `artifacts: { service: { $import:
-    CloudRunModule#/artifacts/Service } }`, and renders the body's one input,
-    config, with the matching CloudRunArguments entry.
+    once: Service, a Cloud Run service running a fixed instance count, or scaled
+    automatically, to zero instances where its floor is 0, for a component whose
+    infra.min_replicas has a value; WorkerPool, a worker pool; and Job, a job
+    with, when a schedule is given, the Cloud Scheduler job that starts it. A
+    Recipe imports one beside its fixed pass-through module, `artifacts: {
+    service: { $import: CloudRunModule#/artifacts/Service } }`, and renders the
+    body's one input, config, with the matching CloudRunArguments entry.
 
     Each body declares its resource, for each file the component is handed a
     Secret Manager secret holding the file, mounted into the container, and,
@@ -30,12 +29,11 @@ metadata:
     reads from Secret Manager, and a core/public-ingress attachment on a
     service opens its ingress to an external Application Load Balancer.
 
-    Each body also mounts or sets the artifacts a Recipe names in
-    artifact_files or artifact_env, read with templatefile against uses,
-    several files of one directory from one secret, the connection secrets
-    socket_secret_env names and the arguments container_args gives; a
-    Recipe declaring none of these locals renders as with CloudRunModule
-    1.1.0.
+    Each body also mounts or sets the artifacts a Recipe names in artifact_files
+    or artifact_env, read with templatefile against uses, several files of one
+    directory from one secret, the connection secrets socket_secret_env names,
+    the arguments container_args gives and the HTTP/2 port ingress_transport
+    asks of a service; a Recipe declaring none of these gets none of this.
 spec:
   artifacts:
     # The bundles. Each is one file, main.tf, which lands in the importing
@@ -183,6 +181,28 @@ spec:
     # none gets the bytes it gets without the local, and the container runs
     # the image's default command.
     #
+    # HTTP/2. Where the importing Recipe declares the local ingress_transport,
+    # which CloudRunArguments reads and admits as http2 alone, the Service body
+    # declares config's ingress_transport and names the container's port h2c
+    # when it is http2, so Cloud Run sends every request to the container over
+    # HTTP/2 cleartext, as Google's "Using HTTP/2" page sets out for a port
+    # named h2c; native streaming gRPC needs it. The container must serve HTTP/2
+    # without TLS on that port. A Recipe declaring none keeps the unnamed port,
+    # and Cloud Run sends HTTP/1.1.
+    #
+    # Mounted file system. Where the importing Recipe declares the local
+    # volume_mount, which CloudRunArguments reads and checks, the Service body
+    # declares config's volume_mount and mounts an NFS share, the address and
+    # exported path it carries, at the directory it names, read-only where
+    # read_only is true. The share is the operator's, and a file share that is
+    # not NFS is not mounted by this form. A Recipe declaring none gets the
+    # bytes it gets without the local.
+    #
+    # Request timeout. Where the importing Recipe declares the local
+    # request_timeout_seconds, the Service body declares config's
+    # request_timeout_seconds and sets the revision's timeout to that many
+    # seconds; Cloud Run's 300 seconds stand where it is not declared.
+    #
     # GPU. Where config carries gpu, the container's limits take one
     # nvidia.com/gpu and the resource's node selector the accelerator gpu
     # names, and a service keeps CPU allocated outside requests, which Cloud
@@ -200,12 +220,15 @@ spec:
     # Application Load Balancer for a component carrying core/public-ingress,
     # running a fixed instance count, or, for a component whose
     # infra.min_replicas has a value, scaled automatically between
-    # min_instance_count and max_instance_count. Its outputs are name and uri, the service's main
-    # URI.
+    # min_instance_count and max_instance_count. Its outputs are name and uri,
+    # the service's main URI.
     Service:
       main.tf: |
         {{- $routes := or (toString (optional .locals "artifact_files" "")) (toString (optional .locals "artifact_env" "")) -}}
         {{- $args := toString (optional .locals "container_args" "") -}}
+        {{- $transport := toString (optional .locals "ingress_transport" "") -}}
+        {{- $mount := toString (optional .locals "volume_mount" "") -}}
+        {{- $requestTimeout := toString (optional .locals "request_timeout_seconds" "") -}}
         {{- $shared := false -}}
         {{- with toString (optional .locals "artifact_files" "") -}}
         {{- $artifactFiles := fromJson . -}}
@@ -277,6 +300,12 @@ spec:
             args                  = list(string)
         {{- end }}
             port                  = number
+        {{- if $transport }}
+            ingress_transport     = string
+        {{- end }}
+        {{- if $requestTimeout }}
+            request_timeout_seconds = number
+        {{- end }}
             cpu                   = string
             memory                = string
         {{- if $automatic }}
@@ -296,6 +325,14 @@ spec:
             artifact_files        = optional(map(string), {})
             artifact_env          = optional(map(string), {})
             uses                  = optional(map(map(string)), {})
+        {{- end }}
+        {{- if $mount }}
+            volume_mount = object({
+              path       = string
+              read_only  = bool
+              nfs_server = string
+              nfs_path   = string
+            })
         {{- end }}
             probe_path            = optional(string)
             gpu = optional(object({
@@ -460,6 +497,9 @@ spec:
           template {
             service_account       = var.config.service_account
             execution_environment = "EXECUTION_ENVIRONMENT_GEN2"
+        {{- if $requestTimeout }}
+            timeout               = "${var.config.request_timeout_seconds}s"
+        {{- end }}
         {{- if $automatic }}
 
             scaling {
@@ -502,6 +542,9 @@ spec:
         {{- end }}
 
               ports {
+        {{- if $transport }}
+                name           = var.config.ingress_transport == "http2" ? "h2c" : null
+        {{- end }}
                 container_port = var.config.port
               }
 
@@ -563,6 +606,13 @@ spec:
                 }
               }
         {{- end }}
+        {{- if $mount }}
+
+              volume_mounts {
+                name       = "mounted-share"
+                mount_path = var.config.volume_mount.path
+              }
+        {{- end }}
 
               dynamic "startup_probe" {
                 for_each = var.config.probe_path == null ? [] : [var.config.probe_path]
@@ -582,6 +632,17 @@ spec:
                 }
               }
             }
+        {{- if $mount }}
+
+            volumes {
+              name = "mounted-share"
+              nfs {
+                server    = var.config.volume_mount.nfs_server
+                path      = var.config.volume_mount.nfs_path
+                read_only = var.config.volume_mount.read_only
+              }
+            }
+        {{- end }}
 
             dynamic "volumes" {
               for_each = local.files
