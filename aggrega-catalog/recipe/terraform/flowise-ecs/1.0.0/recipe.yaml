@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: flowise-ecs
+  version: 1.0.0
+  description: >
+    The Flowise visual agent-builder as one Amazon ECS service on Fargate
+    keeping one task of the image the Release names in infra.image running,
+    serving the editor and its API on infra.port, at the smallest Fargate size
+    meeting infra.compute, on the catalog's shared Amazon ECS body, with the
+    platform's home directory on an Amazon EFS file system, which holds its
+    chatflow database and encryption key. Reach for it in an AWS account with
+    an ECS cluster, a VPC and an EFS file system whose mount targets the task's
+    subnets reach: the cluster, subnets, security groups, execution role and
+    file system are the operator's, each required under infra.overrides.
+
+    The task mounts the file system at /home/node, through the access point
+    access_point_id names where the Release sets one, and Amazon ECS stops the running
+    task before it starts the next. The model connection delivers
+    OPENAI_BASE_URL and the credential attached to it OPENAI_API_KEY, which
+    Amazon ECS reads from AWS Secrets Manager. A tools or vector_store
+    connection, and values.flow_definition, are refused by name.
+
+    It publishes metrics_endpoint from infra.overrides.host, the name the
+    operator points at an address answering on infra.port, while
+    values.metrics_enabled is true; unset, it is empty. The editor is reached
+    through a load balancer forwarding to the target group target_group_arn names.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-agent/flowise:1.2.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   cluster             - string (config.cluster), required
+  #   subnet_ids          - []string (config.subnet_ids), required
+  #   vpc_security_groups - []string (config.security_groups), required
+  #   execution_role_arn  - string (config.execution_role_arn), required
+  #   file_system_id      - string (config.efs.file_system_id), required
+  #   access_point_id     - string (config.efs.access_point_id)
+  #   task_role_arn       - string (config.task_role_arn)
+  #   assign_public_ip    - bool (config.assign_public_ip; default false)
+  #   target_group_arn    - string (config.target_group_arn)
+  #   awslogs_group       - string (config.awslogs_group)
+  #   host                - string (published as provides.host; not passed to the body)
+  #
+  # Each key but host is passed on as the body input or property
+  # EcsFargateArguments documents, and each is read as terraform/nats-ecs and
+  # cloudformation/nats-ecs read theirs, under the same name, host as the other
+  # Recipes publishing an address read it: the cluster, the network, the roles,
+  # the file system and the load balancer are provisioned outside this Release,
+  # and this Recipe never chooses one for the operator. The execution role is
+  # what Amazon ECS pulls the image with, writes the container's logs with, and
+  # reads the secrets with, so the operator allows it
+  # secretsmanager:GetSecretValue on them, and kms:Decrypt on a customer
+  # managed key encrypting them; no IAM policy is emitted. target_group_arn registers each
+  # task's port with a target group of the operator's load balancer, whose
+  # listener and health check are the operator's. Any other infra.overrides
+  # key halts the build, by the assertion overrides_known below, since EcsFargateArguments
+  # refuses no key it does not read.
+  #
+  # The file system. The local volume_mount names /home/node, the platform's home directory, where helm/flowise mounts its volume, and
+  # EcsFargateArguments mounts the Amazon EFS file system file_system_id names there, with transit
+  # encryption on, through the access point access_point_id names where it is set. The
+  # file system and its mount targets are the operator's, as the cluster is.
+  # The operator creates the access point with the POSIX user the directory
+  # belongs to: the platform runs as uid 1000 and gid 1000, and helm/flowise gives its volume to group 1000. infra.storage is not read: the operator's file system
+  # sizes itself, and infra.storage.type names a Kubernetes storage class.
+  #
+  # One writer. A service replaced on Amazon ECS starts the new task beside the
+  # old one unless it is told not to, and two instances on one SQLite database and one encryption key corrupt them. EcsFargateArguments therefore
+  # sets the service's minimum healthy percent to 0 and its
+  # maximum percent to 100, so Amazon ECS stops the old task before it starts
+  # the new one, and a change of the task definition takes the platform down for as
+  # long as the new task takes to start. infra.replicas and infra.min_replicas
+  # are halted by name where a Component declares them, and this Component
+  # declares neither, so aggrega pull refuses them first.
+  #
+  # The address. The Amazon ECS body outputs no address, so the name the
+  # platform is reached at is the operator's deterministic pointer:
+  # infra.overrides.host, a DNS name or an IP literal alone, which the operator
+  # points outside the Release at an address answering on infra.port. It is
+  # published only inside metrics_endpoint, http://<host>:<port>/api/v1/metrics,
+  # while values.metrics_enabled is true, with metrics_credential_required as
+  # helm/flowise publishes it. The compiler pipes the name as text and looks
+  # nothing up, and this Recipe emits no DNS record for it. While the Release
+  # sets no host, metrics_endpoint is empty.
+  #
+  # The fixed variables. helm/flowise sets DATABASE_PATH and SECRETKEY_PATH to
+  # /home/node/.flowise, PORT to infra.port where that is not 3000, and
+  # ENABLE_METRICS and METRICS_PROVIDER while metrics are on, none of which an
+  # own value or a connection carries as written, so each travels through
+  # artifact_env from an artifact this Recipe renders. Here PORT is always set
+  # to infra.port, and ENABLE_METRICS is true or false and METRICS_PROVIDER
+  # prometheus whatever values.metrics_enabled says, the platform's own
+  # defaults where it is false. An inject block delivering any of them as well
+  # halts the build, naming both.
+  #
+  # The model socket. A model connection delivers OPENAI_BASE_URL from the
+  # endpoint its target publishes, and the credential attached on it
+  # OPENAI_API_KEY, read by Amazon ECS from the AWS Secrets Manager secret it
+  # names. A connection writing an inject block takes the place of these
+  # defaults, and a credential it carries halts the build.
+  #
+  # The tools and vector_store sockets. helm/flowise names each connection's
+  # variables after its alias, AGGREGA_TOOL_<ALIAS>_URL and
+  # AGGREGA_VECTOR_STORE_<ALIAS>_URL among them, with a credential, an endpoint
+  # secret and a store's parts beside them. The locals EcsFargateArguments reads name a
+  # socket's variables once for every connection on it, so no tool or store
+  # would reach the platform under a name a chatflow reads: a connection on
+  # either socket halts the build, by the assertions below.
+  #
+  # The chatflow seed. helm/flowise seeds values.flow_definition with a
+  # one-shot Job running the platform's own image once it answers. The Service
+  # body runs one container and no task starts once the platform is ready, so a
+  # definition would reach nothing: it halts the build, by the assertion
+  # below. Author or import the chatflow through the editor instead.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — infra.image, the image the Release names; infra.port as the
+  #     container's port and PORT; values.metrics_enabled as ENABLE_METRICS and
+  #     in metrics_endpoint; infra.compute.cpu and infra.compute.memory as the
+  #     Fargate size the EcsFargateArguments entry chooses; the overrides above; the model
+  #     connection as above; env entries of the component's own inject block,
+  #     each a variable; and a core/referenced-secret attachment on the
+  #     component, one more variable.
+  #   refused — values.flow_definition, a tools connection and a vector_store
+  #     connection, an infra.overrides key this Recipe does not read and a host
+  #     that is no bare DNS name or IP literal, by the assertions below;
+  #     infra.replicas and infra.min_replicas, which the Component does not
+  #     declare, so aggrega pull refuses them by name; and, by EcsFargateArguments,
+  #     infra.published_port, a Docker Compose setting, a size no Fargate task
+  #     size meets, a component name Amazon ECS does not take, a file, arg or
+  #     custom-mechanism inject entry, a variable another source delivers, a
+  #     volume path Amazon ECS does not take, a missing file system and a
+  #     referenced secret naming no Secrets Manager secret's ARN.
+  #   not read — infra.storage, as above; infra.owner_email and the
+  #     owner_password slot, which only the chatflow seed reads; and
+  #     values.chatflow_id and values.override_config, which no cloud
+  #     realization of a chatflow reads.
+  #
+  # The probes. helm/flowise asks /api/v1/ping. EcsFargateArguments refuses a probe path on
+  # Amazon ECS, which runs a container health check as a command inside the
+  # container, so none is declared; the health check of the target group the
+  # task registers with is the operator's.
+  locals:
+    # The locals EcsFargateArguments reads. DELIBERATE NEAR-DUPLICATE: the same facts
+    # are written in this product's Recipe on each other container service,
+    # because a Recipe's locals take no import; helm/flowise is their source,
+    # the variables it delivers and the directory its volume is mounted at, and
+    # a change to one is made to each. The Release names the image, so there is
+    # no default_image; the port is infra.port; no probe and no GPU, which
+    # EcsFargateArguments refuses on Amazon ECS.
+    container_port: '{{ .infra.port }}'
+    socket_env: '{"model": {"OPENAI_BASE_URL": "endpoint"}}'
+    socket_secret_env: '{"model": {"OPENAI_API_KEY": "credential"}}'
+    artifact_env: '{"DATABASE_PATH": "database-path", "SECRETKEY_PATH": "secretkey-path", "PORT": "port", "ENABLE_METRICS": "enable-metrics", "METRICS_PROVIDER": "metrics-provider"}'
+    volume_mount: '{"path": "/home/node"}'
+    # The name the Release gives the platform under infra.overrides.host, or
+    # empty while it gives none. Only a string is read here; any other value
+    # is refused by the assertion below rather than published.
+    operator_host: '{{ $h := optional (optional .infra "overrides" dict) "host" "" }}{{ if typeIs "string" $h }}{{ $h }}{{ end }}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "cluster" "subnet_ids" "vpc_security_groups" "execution_role_arn" "file_system_id" "access_point_id" "task_role_arn" "assign_public_ip" "target_group_arn" "awslogs_group" "host" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads cluster, subnet_ids, vpc_security_groups, execution_role_arn, file_system_id, access_point_id, task_role_arn, assign_public_ip, target_group_arn, awslogs_group and host from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    tools_not_delivered: >-
+      {{- range $alias, $connection := (optional .uses "tools" dict) -}}
+      {{- fail (printf "the tools connection %s of %q reaches %q, and this realization delivers no tools connection: a tool reaches the platform under variables named after its connection's alias, AGGREGA_TOOL_<ALIAS>_URL among them, and the Amazon ECS arguments name a socket's variables once for every connection on it, so the tool would reach the platform under no name a chatflow reads. Remove the connection from %q for this target" $alias $.metadata.instance_id $connection.target $.metadata.instance_id) -}}
+      {{- end -}}
+    vector_store_not_delivered: >-
+      {{- range $alias, $connection := (optional .uses "vector_store" dict) -}}
+      {{- fail (printf "the vector_store connection %s of %q reaches %q, and this realization delivers no vector_store connection: a store reaches the platform under variables named after its connection's alias, AGGREGA_VECTOR_STORE_<ALIAS>_URL among them, and the Amazon ECS arguments name a socket's variables once for every connection on it, so the store would reach the platform under no name a chatflow reads. Remove the connection from %q for this target" $alias $.metadata.instance_id $connection.target $.metadata.instance_id) -}}
+      {{- end -}}
+    flow_definition_not_seeded: >-
+      {{- if optional .values "flow_definition" "" -}}
+      {{- fail (printf "the Flowise platform %q is given values.flow_definition, and the platform imports a chatflow only through a step that signs in to it once it answers, which helm/flowise runs as a Job and which this realization has no place for: the Service body runs the platform's one container, so the definition would reach nothing. Remove flow_definition for this target, and author or import the chatflow through the editor" .metadata.instance_id) -}}
+      {{- end -}}
+    operator_host_is_bare: >-
+      {{- $h := optional (optional .infra "overrides" dict) "host" "" -}}
+      {{- if not (kindIs "invalid" $h) -}}
+      {{- $bare := typeIs "string" $h -}}
+      {{- if $bare }}{{ $bare = not (or (regexMatch `[/@\s]` $h) (eq (len (splitList ":" $h)) 2) (contains "]:" $h)) }}{{ end -}}
+      {{- if not $bare -}}
+      {{- fail (printf `infra.overrides.host is the address a client of this server reaches it at, given as a DNS name or an IP literal alone, and "%v" is not one: set it in the Release to the bare name, with no scheme, path, user or port — the port is infra.port` $h) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the task definition with its volume on the file system, its container's variables, the secrets Amazon ECS reads from AWS Secrets Manager among them, and the service, which stops the running task before it starts the next.
+    service:
+      $import: EcsFargateModule:1.2.0#/artifacts/Service
+    # The values of the variables artifact_env names, each the text of the
+    # setting helm/flowise writes as a variable of that name.
+    database-path: /home/node/.flowise
+    secretkey-path: /home/node/.flowise
+    port: '{{ .infra.port }}'
+    enable-metrics: '{{ if .values.metrics_enabled }}true{{ else }}false{{ end }}'
+    metrics-provider: prometheus
+
+  # The platform's metrics address, as "The address" above sets out: empty while
+  # values.metrics_enabled is false or the Release sets no host.
+  provides:
+    metrics_endpoint: '{{ if and .values.metrics_enabled .locals.operator_host }}http://{{ if and (contains ":" .locals.operator_host) (not (hasPrefix "[" .locals.operator_host)) }}[{{ .locals.operator_host }}]{{ else }}{{ .locals.operator_host }}{{ end }}:{{ .infra.port }}/api/v1/metrics{{ end }}'
+    metrics_credential_required: "{{ if .values.metrics_enabled }}true{{ else }}false{{ end }}"
+
+  valuesMapping:
+    $import: EcsFargateArguments:1.2.0#/mappings/ServiceArguments
