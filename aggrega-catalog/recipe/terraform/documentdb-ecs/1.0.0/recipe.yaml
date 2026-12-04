@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: documentdb-ecs
+  version: 1.0.0
+  # The packaged image's PostgreSQL and DocumentDB extension are MIT-licensed.
+  license: MIT
+  description: >
+    PostgreSQL 17 with the DocumentDB extension as one Amazon ECS service on
+    Fargate keeping one task of the ghcr.io/ferretdb/postgres-documentdb image
+    running, at the smallest Fargate size meeting infra.compute, on the
+    catalog's shared Amazon ECS body, with its data directory on an Amazon EFS
+    file system. Clients speak PostgreSQL's wire protocol over TCP on 5432.
+    Reach for it in an AWS account with an ECS cluster, a VPC and an EFS file
+    system whose mount targets the task's subnets reach: the cluster, subnets,
+    security groups, execution role and file system are the operator's, each
+    required under infra.overrides.
+
+    The task mounts the file system at /var/lib/postgresql/data, through the
+    access point access_point_id names where the Release sets one, and Amazon ECS stops
+    the running task before it starts the next, so two postmasters never hold
+    the data directory together. POSTGRES_PASSWORD is read by Amazon ECS from
+    the AWS Secrets Manager secret attached to the password slot, and a
+    component with nothing attached is refused by name.
+
+    It publishes host from infra.overrides.host, the name the operator points
+    at an address answering on 5432, such as a Network Load Balancer with a
+    TCP listener forwarding to the target group target_group_arn names; unset,
+    host is empty.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/datastore/documentdb:1.0.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   cluster             - string (config.cluster), required
+  #   subnet_ids          - []string (config.subnet_ids), required
+  #   vpc_security_groups - []string (config.security_groups), required
+  #   execution_role_arn  - string (config.execution_role_arn), required
+  #   file_system_id      - string (config.efs.file_system_id), required
+  #   access_point_id     - string (config.efs.access_point_id)
+  #   task_role_arn       - string (config.task_role_arn)
+  #   assign_public_ip    - bool (config.assign_public_ip; default false)
+  #   target_group_arn    - string (config.target_group_arn)
+  #   awslogs_group       - string (config.awslogs_group)
+  #   host                - string (published as provides.host; not passed to the body)
+  #
+  # Each key but host is passed on as the body input or property
+  # EcsFargateArguments documents, and each is read as terraform/nats-ecs and
+  # cloudformation/nats-ecs read theirs, under the same name, host as the other
+  # Recipes publishing an address read it: the cluster, the network, the roles,
+  # the file system and the load balancer are provisioned outside this Release,
+  # and this Recipe never chooses one for the operator. The execution role is
+  # what Amazon ECS pulls the image with, writes the container's logs with, and
+  # reads the secrets with, so the operator allows it
+  # secretsmanager:GetSecretValue on them, and kms:Decrypt on a customer
+  # managed key encrypting them; no IAM policy is emitted. target_group_arn registers each
+  # task's port with a target group of the operator's load balancer, whose
+  # listener and health check are the operator's. Any other infra.overrides
+  # key halts the build, by the assertion overrides_known below, since EcsFargateArguments
+  # refuses no key it does not read.
+  #
+  # The file system. The local volume_mount names /var/lib/postgresql/data, the directory helm/documentdb mounts its volume at, and
+  # EcsFargateArguments mounts the Amazon EFS file system file_system_id names there, with transit
+  # encryption on, through the access point access_point_id names where it is set. The
+  # file system and its mount targets are the operator's, as the cluster is.
+  # The operator creates the access point with the POSIX user the directory
+  # belongs to: PostgreSQL's data directory belongs to uid 999, the user the image runs the server as, which helm/documentdb's volume is given to. infra.storage is not read: the operator's file system
+  # sizes itself, and infra.storage.type names a Kubernetes storage class.
+  #
+  # One writer. A service replaced on Amazon ECS starts the new task beside the
+  # old one unless it is told not to, and two postmasters on one data directory corrupt it. EcsFargateArguments therefore
+  # sets the service's minimum healthy percent to 0 and its
+  # maximum percent to 100, so Amazon ECS stops the old task before it starts
+  # the new one, and a change of the task definition takes the database down for as
+  # long as the new task takes to start. infra.replicas and infra.min_replicas
+  # are halted by name where a Component declares them, and this Component
+  # declares neither, so aggrega pull refuses them first.
+  #
+  # The address. The Amazon ECS body outputs no address, so the address a
+  # client reaches the server at is the operator's deterministic pointer:
+  # infra.overrides.host, a DNS name or an IP literal alone, which the operator
+  # points outside the Release at an address answering on 5432. host publishes
+  # that name with port 5432, user values.user, database values.database and
+  # protocol postgres, as helm/documentdb publishes its Service. The compiler
+  # pipes the name as text and looks nothing up, and this Recipe emits no DNS
+  # record for it. While the Release sets no host, host is empty.
+  #
+  # The port. The image's server listens on 5432, PostgreSQL's default, and
+  # nothing here passes it another: an infra.port other than 5432, which would
+  # map and publish a port nothing answers on, halts the build by the
+  # assertion port_is_5432 below.
+  #
+  # The password. helm/documentdb sets POSTGRES_PASSWORD to the development
+  # literal apppass while the password slot is unattached, a literal this
+  # realization cannot write conditionally and would not publish. Here the slot
+  # must hold a core/referenced-secret naming values.key POSTGRES_PASSWORD,
+  # which Amazon ECS reads from that key of its AWS Secrets Manager secret when
+  # it starts a task, so the value is written into no configuration or state;
+  # the assertion password_reaches_postgres_password refuses a slot holding
+  # nothing, another Feature or another key, naming the slot.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.user as POSTGRES_USER; values.database as
+  #     POSTGRES_DB; infra.engine_version as the image's tag, which infra.image
+  #     replaces where the Release sets it; infra.port, 5432, as the
+  #     container's port and the port published; infra.compute.cpu and
+  #     infra.compute.memory as the Fargate size the EcsFargateArguments entry chooses; the
+  #     overrides above; the password slot as above; env entries of the
+  #     component's own inject block, each a variable; and a
+  #     core/referenced-secret attachment on the component, one more variable.
+  #   refused — a password slot not holding a core/referenced-secret naming
+  #     values.key POSTGRES_PASSWORD, an infra.port other than 5432, an
+  #     infra.overrides key this Recipe does not read, and a host that is no
+  #     bare DNS name or IP literal, by the assertions below; infra.replicas
+  #     and infra.min_replicas, which the Component does not declare, so
+  #     aggrega pull refuses them by name; and, by EcsFargateArguments, infra.published_port,
+  #     a Docker Compose setting, a size no Fargate task size meets, a
+  #     component name Amazon ECS does not take, a file, arg or
+  #     custom-mechanism inject entry, a variable another source delivers, a
+  #     volume path Amazon ECS does not take, a missing file system and a
+  #     referenced secret naming no Secrets Manager secret's ARN.
+  #   not read — infra.storage, as above.
+  #
+  # The probes. helm/documentdb runs pg_isready inside the container. EcsFargateArguments
+  # refuses a probe on Amazon ECS, which runs a container health check as a
+  # command inside the container, so none is declared; the health check of the
+  # target group the task registers with is the operator's.
+  locals:
+    # The locals EcsFargateArguments reads. DELIBERATE NEAR-DUPLICATE: the same facts
+    # are written in this product's Recipe on each other container service,
+    # because a Recipe's locals take no import; helm/documentdb is their
+    # source, the image, the variables each own value is delivered as and the
+    # directory its volume is mounted at, and a change to one is made to each.
+    # The port is infra.port; no connection is delivered by default, and no
+    # probe and no GPU, which EcsFargateArguments refuses on Amazon ECS.
+    default_image: 'ghcr.io/ferretdb/postgres-documentdb:{{ .infra.engine_version }}'
+    value_env: '{"values.user": "POSTGRES_USER", "values.database": "POSTGRES_DB"}'
+    volume_mount: '{"path": "/var/lib/postgresql/data"}'
+    # The name the Release gives the server under infra.overrides.host, or
+    # empty while it gives none. Only a string is read here; any other value
+    # is refused by the assertion below rather than published.
+    operator_host: '{{ $h := optional (optional .infra "overrides" dict) "host" "" }}{{ if typeIs "string" $h }}{{ $h }}{{ end }}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "cluster" "subnet_ids" "vpc_security_groups" "execution_role_arn" "file_system_id" "access_point_id" "task_role_arn" "assign_public_ip" "target_group_arn" "awslogs_group" "host" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads cluster, subnet_ids, vpc_security_groups, execution_role_arn, file_system_id, access_point_id, task_role_arn, assign_public_ip, target_group_arn, awslogs_group and host from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    port_is_5432: >-
+      {{- if ne (toString .infra.port) "5432" -}}
+      {{- fail (printf "infra.port of %q is %v, and the image's PostgreSQL server listens on 5432 and nothing in this realization passes it another port, so nothing would answer on %v: remove infra.port from the Release, or set it to 5432" .metadata.instance_id .infra.port .infra.port) -}}
+      {{- end -}}
+    password_reaches_postgres_password: >-
+      {{- $slot := optional (default dict .features) "password" dict -}}
+      {{- $type := first (splitList ":" (toString (optional $slot "type" ""))) -}}
+      {{- $key := toString (optional (optional $slot "values" dict) "key" "") -}}
+      {{- if not (and (eq $type "core/referenced-secret") (eq $key "POSTGRES_PASSWORD")) -}}
+      {{- fail (printf "the password slot of %q holds %s, and the server reads its password from POSTGRES_PASSWORD, which this realization delivers only from a core/referenced-secret naming values.key POSTGRES_PASSWORD, read by Amazon ECS from the key POSTGRES_PASSWORD of the AWS Secrets Manager secret it names, since it writes no development password into the task definition: attach core/referenced-secret at password with values.key POSTGRES_PASSWORD" .metadata.instance_id (ternary (printf "a %s attachment naming values.key %q" $type $key) "nothing" (hasKey (default dict .features) "password"))) -}}
+      {{- end -}}
+    operator_host_is_bare: >-
+      {{- $h := optional (optional .infra "overrides" dict) "host" "" -}}
+      {{- if not (kindIs "invalid" $h) -}}
+      {{- $bare := typeIs "string" $h -}}
+      {{- if $bare }}{{ $bare = not (or (regexMatch `[/@\s]` $h) (eq (len (splitList ":" $h)) 2) (contains "]:" $h)) }}{{ end -}}
+      {{- if not $bare -}}
+      {{- fail (printf `infra.overrides.host is the address a client of this server reaches it at, given as a DNS name or an IP literal alone, and "%v" is not one: set it in the Release to the bare name, with no scheme, path, user or port — the port is infra.port` $h) -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the task definition with its volume on the file system, its container's variables, the secret password Amazon ECS reads from AWS Secrets Manager among them, and the service, which stops the running task before it starts the next.
+    service:
+      $import: EcsFargateModule:1.2.0#/artifacts/Service
+
+  # The address the operator gives under infra.overrides.host, as "The
+  # address" above sets out: an empty host while it gives none.
+  provides:
+    host: "{{ .locals.operator_host }}"
+    port: "{{ .infra.port }}"
+    user: "{{ .values.user }}"
+    database: "{{ .values.database }}"
+    protocol: "postgres"
+
+  valuesMapping:
+    $import: EcsFargateArguments:1.2.0#/mappings/ServiceArguments
