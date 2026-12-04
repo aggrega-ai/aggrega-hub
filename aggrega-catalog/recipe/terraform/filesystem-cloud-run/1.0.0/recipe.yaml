@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: filesystem-cloud-run
+  version: 1.0.0
+  description: >
+    The file-tree tool as one Cloud Run service running the image the Release
+    names in infra.image on infra.port, as one instance sized from
+    infra.compute, on the catalog's shared Cloud Run body, with the tool's file
+    tree on an NFS file share mounted at infra.mount_path. Reach for it in a
+    Google Cloud project with a VPC network and an NFS file share the service
+    reaches through it, such as a Filestore instance: the project, region,
+    network, service account and share are the operator's, each required under
+    infra.overrides.
+
+    The service mounts the share read-only while values.access_mode is
+    read_only. Cloud Run mounts an NFS share without locking, and the share's
+    permissions must allow the container's user. The image is the Release's,
+    because the tool packages no upstream product, and making it work on a
+    share mounted this way is the Release's. Its ingress is internal, so a
+    caller in the project's VPC networks with the Cloud Run Invoker role
+    reaches it. It publishes the service's URL as endpoint, with its host,
+    port 443 and protocol https. The access mode, declared effect, timeout,
+    description override, mount directory and port reach the tool as
+    FILESYSTEM_TOOL_* variables, and the env entries of an inject block as the
+    variables they name. One instance runs. A file entry of an inject block is
+    mounted from a secret volume at its path, outside the mount directory. An
+    infra.overrides key this Recipe does not read, and a values.timeout_seconds
+    above 300, the seconds Cloud Run allows a request, are refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-tool/filesystem:1.1.0
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   nfs_server          - string (config.volume_mount.nfs_server), required: the share's address
+  #   nfs_path            - string (config.volume_mount.nfs_path), required: the path the share exports
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's Service body documents, and each is read as
+  # terraform/server-cloud-run reads it, under the same name: the project, the
+  # network, the share and the identity the service runs as are provisioned
+  # outside this Release, and this Recipe never chooses one for the operator.
+  # private_network is the network's resource link,
+  # projects/<project>/global/networks/<name>; egress to the share's private
+  # address goes through it by Direct VPC egress. service_account is the email
+  # of the account the application runs as. Any other infra.overrides key
+  # halts the build, by the assertion below, since CloudRunArguments refuses
+  # no key it does not read.
+  #
+  # The file tree. The directory is infra.mount_path, which follows the image
+  # the Release names, as on helm/filesystem. CloudRunArguments mounts the
+  # operator's NFS share there, read-only while values.access_mode is
+  # read_only, so a tree declared read-only is mounted read-only even under an
+  # image that would write it. Cloud Run mounts an NFS share without locking
+  # and gives the share's permissions no translation (Google's "Mount an NFS
+  # file share" page: "Cloud Run does not support NFS locking." "Set the
+  # permissions on your remote NFS file share to allow access for the
+  # container's user."), so an image relying on file locks or on a user the
+  # share does not admit is the Release's to correct. One instance runs, as
+  # helm/filesystem runs one replica: infra.replicas, which the Component does
+  # not declare, is refused by aggrega pull, and CloudRunArguments halts a
+  # replica count above 1 beside a mounted share by name.
+  #
+  # Who reaches the tool. The service's ingress is internal, fixed in the body,
+  # and Cloud Run checks every request for the Cloud Run Invoker role, which
+  # this Recipe grants to nobody: the operator grants it outside the Release.
+  # The component is a stateful server, so no core/public-ingress attachment
+  # applies to it.
+  #
+  # The request limit. Cloud Run stops a request still running after the
+  # service's request timeout, 300 seconds while the service sets none (Google's
+  # "Set request timeout" page: 5 minutes by default; not re-read for this
+  # Recipe), and CloudRunModule's Service body sets none. The tool allows a call
+  # values.timeout_seconds before giving up itself, so a value above 300 would
+  # have Cloud Run stop calls the tool is still serving, and the assertion
+  # timeout_within_the_request_limit halts the build naming the component and
+  # both limits.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.access_mode, values.side_effects,
+  #     values.timeout_seconds and, while it is set,
+  #     values.llm_description_override, delivered as the locals below say;
+  #     values.access_mode also as the mount's read_only; infra.image
+  #     (required: the catalog names no image for the tool, which packages no
+  #     upstream product); infra.port as the container's port, which Cloud Run
+  #     hands the container as PORT and the tool receives as
+  #     FILESYSTEM_TOOL_PORT; infra.mount_path as the mount directory and
+  #     FILESYSTEM_TOOL_ROOT; infra.compute.cpu and infra.compute.memory as the
+  #     size CloudRunArguments#/mappings/ServiceArguments chooses; the
+  #     overrides above; env and file entries of an inject block, each a
+  #     variable or a file mounted from a secret volume; a
+  #     core/referenced-secret attachment on the component, one more variable
+  #     read from the Secret Manager secret version it names.
+  #   refused — an infra.overrides key this Recipe does not read and a
+  #     values.timeout_seconds above 300, by the assertions below;
+  #     infra.replicas and infra.min_replicas, by name; and, by
+  #     CloudRunArguments, a size no Cloud Run size meets, a component name
+  #     Cloud Run does not take, a variable Cloud Run reserves, PORT among
+  #     them, a variable two sources deliver, a file path it cannot mount or
+  #     one inside the mount directory, an arg or custom-mechanism inject
+  #     entry, a mount directory it does not take, a missing share address or
+  #     path, and a core/referenced-secret-set attachment on the component.
+  #   not read — infra.storage, since the operator's share sizes itself and
+  #     infra.storage.size names a Kubernetes volume, and values.display_name
+  #     and values.description, which describe the tool to its readers.
+  #
+  # Connections. The component declares no socket, so no connection delivers
+  # anything by default: an edge from the tool, on a socket the author names,
+  # delivers exactly the env entries its inject block dictates, each under the
+  # name it gives, as on helm/filesystem, and an edge writing none delivers
+  # nothing. A file entry of such a block, which helm/filesystem mounts from a
+  # ConfigMap, is mounted by Cloud Run from a secret volume at its path.
+  #
+  # The probes. helm/filesystem's readiness probe opens a TCP connection to the
+  # port, since the image is the Release's and documents no health endpoint.
+  # No probe_path is declared, so the service keeps Cloud Run's default startup
+  # probe, a TCP connection to infra.port allowed 240 seconds.
+
+  # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same facts
+  # are written in this tool's Recipe on each other container service, because
+  # a Recipe's locals take no import; helm/filesystem is their source, the
+  # names it delivers each value and the port and directory under, and a change
+  # to one is made to each. No default image, since the Release names the
+  # tool's; the port is infra.port; no connection key delivered by default, as
+  # the Component declares no socket; no probe and no GPU.
+  locals:
+    value_env: '{"values.access_mode": "FILESYSTEM_TOOL_ACCESS_MODE", "values.side_effects": "FILESYSTEM_TOOL_SIDE_EFFECTS", "values.timeout_seconds": "FILESYSTEM_TOOL_TIMEOUT_SECONDS", "values.llm_description_override": "FILESYSTEM_TOOL_DESCRIPTION"}'
+    # FILESYSTEM_TOOL_ROOT and FILESYSTEM_TOOL_PORT, which helm/filesystem sets
+    # to infra.mount_path and infra.port: Cloud Run hands the container neither, so
+    # each travels as the artifact named below, which the Service body reads as
+    # that variable's value. An inject block delivering either as well halts
+    # the build, naming both. While the route renders, the body's config also
+    # carries uses, each key every connection's target publishes, so a
+    # connection to a target publishing a key it declares sensitive halts the
+    # build (E0291), as the terraform provider refuses to write such a value
+    # into a module input.
+    artifact_env: '{"FILESYSTEM_TOOL_ROOT": "root", "FILESYSTEM_TOOL_PORT": "port"}'
+    # The directory the tree is mounted at, read-only while values.access_mode is read_only, as helm/filesystem mounts it:
+    # the Release's infra.mount_path, read-only while values.access_mode is read_only.
+    volume_mount: '{"path": {{ toJson .infra.mount_path }}, "read_only": {{ eq .values.access_mode "read_only" }}}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "nfs_server" "nfs_path" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, nfs_server, nfs_path, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    timeout_within_the_request_limit: >-
+      {{- $want := optional .values "timeout_seconds" 0 -}}
+      {{- if and (or (kindIs "int" $want) (kindIs "int64" $want) (kindIs "float64" $want)) (gt (int64 $want) 300) -}}
+      {{- fail (printf "values.timeout_seconds of the component %q is %d, the time the tool allows a call, and Cloud Run stops a request after 300 seconds, the request timeout of a service that sets none, which CloudRunModule's Service body does not set: set values.timeout_seconds in the Aggregate to at most 300" .metadata.instance_id (int64 $want)) -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the service, the NFS volume, the secrets holding its files and the variables Cloud Run reads from Secret Manager.
+    service:
+      $import: CloudRunModule:1.2.0#/artifacts/Service
+    # The values of the variables artifact_env names, each the text of the
+    # setting helm/filesystem writes as a variable of that name.
+    root: '{{ .infra.mount_path }}'
+    port: '{{ .infra.port }}'
+
+  # The service's run.app URL, read off the body's uri output, and its parts:
+  # the host is the URL's third /-separated field, the separator read from the
+  # URL itself so the expression holds no quoted text, and Cloud Run serves the
+  # URL over HTTPS on 443 whatever port the container listens on.
+  provides:
+    host: "${split(substr(module.{{ .context.instance_id }}.service.uri, 6, 1), module.{{ .context.instance_id }}.service.uri)[2]}"
+    port: "443"
+    endpoint: "${module.{{ .context.instance_id }}.service.uri}"
+    protocol: "https"
+
+  valuesMapping:
+    $import: CloudRunArguments:1.2.0#/mappings/ServiceArguments
