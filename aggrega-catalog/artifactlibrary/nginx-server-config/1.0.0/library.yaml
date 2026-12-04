@@ -25,7 +25,9 @@ metadata:
     file alone, for a Terraform module that reads it with templatefile. That
     delivery writes the upstream's address from the keys the connection
     publishes, and its scheme from the protocol it publishes, https with the
-    server name sent in the handshake, http otherwise.
+    server name sent in the handshake, http otherwise; with a
+    core/prompt-injection-shield attachment it writes the guard's address
+    instead, from the keys the guard's connection publishes.
 spec:
   artifacts:
     # The bundle. The server configuration the official nginx image reads from
@@ -42,7 +44,8 @@ spec:
     # under the two variables the importing Recipe names in its locals
     # upstream_host_variable and upstream_port_variable, which the upstream
     # edge's inject block names, and which a core/prompt-injection-shield
-    # attachment's realization writes with the address of the guard. An edge
+    # attachment's realization writes with the address of the guard on a
+    # delivery other than terraform_template. An edge
     # wired on any socket but guard is where they come from, so an edge there
     # delivering only one of the two, or neither, stops the build naming the
     # edge and its socket, unless an attachment's realization has written
@@ -94,9 +97,14 @@ spec:
     # templatefile reads it as written; one it delivers from its own provides
     # is a reference into its own module and stops the build, and so does a
     # variable no inject block names, which an attachment wrote. While a
-    # core/prompt-injection-shield attachment is on the component the build
-    # stops, naming it: its realization writes the guard's address over the
-    # upstream's, and this delivery reads the address from the edge. The
+    # core/prompt-injection-shield attachment is on the component, the
+    # location forwards to the guard instead: both variables are written from
+    # the one edge wired to the guard socket, as ${uses["<alias>"].host} and
+    # ${uses["<alias>"].port}, the keys the guard publishes, and the scheme is
+    # that edge's protocol; the upstream edge's inject block and the pipe are
+    # not read, and two edges on the guard socket stop the build. The address
+    # is the one the guard's Recipe publishes, and it has to answer from the
+    # gateway's network; the build does not check it. The
     # scheme is the protocol the host's connection publishes, read when
     # Terraform plans: https where it publishes https, as a Cloud Run or
     # Container Apps service does on port 443, http otherwise, and the
@@ -141,12 +149,15 @@ spec:
           attachment-name order, each found by its type with any version set aside. */}}
         {{- $mirrors := list }}
         {{- $caps := list }}
+        {{- $shields := list }}
         {{- range $name, $f := (default dict .features) }}
         {{- $type := first (splitList ":" (toString $f.type)) }}
         {{- if eq $type "core/traffic-shadowing" }}
         {{- $mirrors = append $mirrors (dict "name" $name "group" (printf "mirror_%s" $name) "location" (printf "/__mirror_%s" $name) "server" (printf "%s:%v" $f.infra.service_name $f.infra.service_port)) }}
         {{- else if eq $type "core/concurrency-limit" }}
         {{- $caps = append $caps (dict "zone" (printf "concurrency_%s" $name) "max" (int64 $f.infra.max_in_flight)) }}
+        {{- else if eq $type "core/prompt-injection-shield" }}
+        {{- $shields = append $shields $name }}
         {{- end }}
         {{- end }}
         {{- /* The forwarding target: the host and port under the two variables the locals name, read off the inject
@@ -156,6 +167,10 @@ spec:
         {{- $portVar := .locals.upstream_port_variable }}
         {{- $missing := list }}
         {{- range (list $hostVar $portVar) }}{{ if not (hasKey $env .) }}{{ $missing = append $missing . }}{{ end }}{{ end }}
+        {{- /* With terraform_template, a core/prompt-injection-shield attachment makes the guard the forwarding
+          target, read from its edge below, so what the pipe lacks no longer matters. */}}
+        {{- $shielded := and $tf $shields }}
+        {{- if $shielded }}{{ $missing = list }}{{ end }}
         {{- $edges := list }}
         {{- range $alias, $edge := .context.uses }}{{ if ne $edge.socket "guard" }}{{ $edges = append $edges (printf "the edge %q on its %s socket" $alias $edge.socket) }}{{ end }}{{ end }}
         {{- if and $missing $edges }}
@@ -179,14 +194,19 @@ spec:
         {{- if not $tf }}
         {{- $target = printf "http://%s:%s" (index $env $hostVar) (index $env $portVar) }}
         {{- else }}
-        {{- range $name, $f := (default dict .features) }}
-        {{- if eq (first (splitList ":" (toString $f.type))) "core/prompt-injection-shield" }}
-        {{- fail (printf "core/prompt-injection-shield attachment %q on %q points the gateway at its guard by writing the guard's address under %s and %s, and the Recipe rendering %q declares config_delivery terraform_template, under which NGINX's server configuration reads the upstream's address from the edge whose inject block names those variables, never from what an attachment writes; this realization does not carry the shield: remove the attachment" $name $.context.instance_id $hostVar $portVar $.context.instance_id) }}
-        {{- end }}
-        {{- end }}
-        {{- $own := optional (default dict .context.self_inject) "env" dict }}
         {{- $refs := dict }}
         {{- $hostAlias := "" }}
+        {{- if $shielded }}
+        {{- $guards := list }}
+        {{- range $alias, $edge := $.context.uses }}{{ if eq $edge.socket "guard" }}{{ $guards = append $guards $alias }}{{ end }}{{ end }}
+        {{- if ne (len $guards) 1 }}
+        {{- fail (printf "core/prompt-injection-shield attachment %q on %q sends the gateway's requests to the one guard wired to its guard socket, but %d components are wired there; wire a single guard to the guard socket of %q" (first $shields) $.context.instance_id (len $guards) $.context.instance_id) }}
+        {{- end }}
+        {{- $hostAlias = first $guards }}
+        {{- $_ := set $refs $hostVar (printf "${uses[%q].host}" $hostAlias) }}
+        {{- $_ := set $refs $portVar (printf "${uses[%q].port}" $hostAlias) }}
+        {{- else }}
+        {{- $own := optional (default dict .context.self_inject) "env" dict }}
         {{- range $var := list $hostVar $portVar }}
         {{- $claims := list }}
         {{- range $alias, $edge := $.context.uses }}
@@ -206,6 +226,7 @@ spec:
         {{- $_ := set $refs $var (index $env $var | replace "${" "$${" | replace "%{" "%%{") }}
         {{- else }}
         {{- fail (printf "core/gateway/nginx %q finds %s on its inject pipe, delivered by neither an edge's inject block nor its own, so an attachment wrote it, and the Recipe rendering it declares config_delivery terraform_template, under which NGINX's server configuration reads the upstream's address from the edge whose inject block names %s and %s; deliver both from the upstream's edge, or remove the attachment delivering %s" $.context.instance_id $var $hostVar $portVar $var) }}
+        {{- end }}
         {{- end }}
         {{- end }}
         {{- $scheme := "http" }}
