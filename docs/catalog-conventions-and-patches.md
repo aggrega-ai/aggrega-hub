@@ -2876,10 +2876,11 @@ does not declare reads as empty rather than stopping the build:
 A local holds a string, so `value_env`, `socket_env`, `socket_secret_env`, `gpu`,
 `artifact_files`, `artifact_env`, `container_args`, `additional_ports` and
 `volume_mount` are written as JSON text. A target that cannot
-realize a local refuses it by name where it is declared: the Amazon ECS entries
-refuse `probe_path`, `gpu` and `artifact_files`, and `ContainerAppParameters` refuses `gpu`. A
-refusal is the build halting with an error naming what to remove, never a silent
-drop.
+realize a local refuses it by name where it is declared: `EcsFargateArguments`
+refuses `probe_path`, `gpu` and `artifact_files`, `EcsFargateFragment` refuses
+`probe_path` and `gpu` and reads no `artifact_files`, and `ContainerAppParameters`
+refuses `gpu`. A refusal is the build halting with an error naming what to remove,
+never a silent drop.
 
 **The fixed pass-through.** A Terraform container Recipe's `module/main.tf` is
 `scripts/container-pass-through/main.tf`, byte for byte: it takes `config` as a
@@ -2984,13 +2985,14 @@ therefore connected only to targets publishing no such key, and a credential it
 needs from such a target reaches the container from a secret store instead: a
 `core/referenced-secret` on the component, or one a connection carries at a slot
 `socket_secret_env` names, each read as a variable from the secret store, never
-through `uses`. Amazon ECS takes `artifact_env` alone and refuses `artifact_files`
-by name; CloudFormation and Azure Resource Manager carry no route, so a product
-whose configuration needs one has no Recipe on those targets; `EcsFargateFragment`
-and `ContainerAppParameters` neither read nor refuse `artifact_files` and
-`artifact_env`, so a Recipe declaring either there gets neither the route nor a
-refusal. The vendor gate holds each route artifact to its module directory and to
-what OpenTofu reads ("The routes" under "Proving a cloud Recipe").
+through `uses`. Amazon ECS through Terraform takes `artifact_env` alone, and
+`EcsFargateArguments` refuses `artifact_files` by name; CloudFormation and Azure
+Resource Manager carry no route, so a product whose configuration needs one has no
+Recipe on those targets; `EcsFargateFragment` and `ContainerAppParameters` neither
+read nor refuse `artifact_files` and `artifact_env`, so a Recipe declaring either
+there gets neither the route nor a refusal. The vendor gate holds each route artifact
+to its module directory and to what OpenTofu reads ("The routes" under "Proving a
+cloud Recipe").
 
 **A connection's referenced secret.** A credential a product presents to what a
 connection reaches, such as a model's key, is a `core/referenced-secret` attachment
@@ -3211,8 +3213,9 @@ absence of a Recipe is a convention of the catalog.
 - **A product whose configuration only a file can carry has no Recipe on Amazon ECS
   or Azure Resource Manager, by convention.** An environment variable can carry it
   through `artifact_env` on Terraform; "Files on each container service" gives the
-  paths each service takes. What is new here is the local `artifact_files`, which
-  `EcsFargateArguments` alone refuses.
+  paths each service takes. `EcsFargateArguments` refuses the local `artifact_files`
+  by name; `EcsFargateFragment` and `ContainerAppParameters` read and refuse neither
+  it nor `artifact_env`.
 - **A stateful product runs on a network file system the operator provides, with
   one replica.** The Recipe declares the local `volume_mount`, the directory its
   helm Recipe mounts the volume at, and the entry mounts the share the operator's
@@ -3252,15 +3255,15 @@ connection that reaches it.
 
 **Gateway Features render nothing, as on compose.** A Feature a gateway honours
 inside its own configuration, such as `core/concurrency-limit`,
-`core/prompt-injection-shield` or `core/upstream-key-pinning`, has a FeatureRecipe that renders nothing: the
-gateway's Recipe, or the configuration bundle it imports, reads the attachment, as
-the compose Recipe does. The FeatureRecipe is named as its compose one is, on the
-`terraform` capability, where one FeatureRecipe serves the three clouds, and its
-assertion refuses a gateway other than the one it names, since the Feature's
-selector admits several (for the cap, `carrier_writes_the_cap`; for the shield,
-`component_forwards_through_the_guard`). A gateway with no Recipe on a target has
-no FeatureRecipe there: no self-hosted gateway runs on CloudFormation or Azure
-Resource Manager, so those targets hold none.
+`core/prompt-injection-shield` or `core/upstream-key-pinning`, has a FeatureRecipe
+that renders nothing: the gateway's Recipe, or the configuration bundle it imports,
+reads the attachment, as the compose Recipe does. The FeatureRecipe is named as its
+compose one is, on the `terraform` capability, where one FeatureRecipe serves the
+three clouds, and its assertion refuses a gateway other than the one it names,
+since the Feature's selector admits several (for the cap,
+`carrier_writes_the_cap`; for the shield, `component_forwards_through_the_guard`).
+A gateway with no Recipe on a target has no FeatureRecipe there: no self-hosted
+gateway runs on CloudFormation or Azure Resource Manager, so those targets hold none.
 
 ### Optional credential slots for self-managed datastores
 
@@ -6385,15 +6388,16 @@ attachment, the Feature and the capability. The reasons, by family:
   catalog holds no realization of it.
 - **Gateway Features without a counterpart to mirror.** `context-propagation`,
   `data-masking`, `response-validation` and `target-selection` have no Compose
-  realization to follow. `concurrency-limit`, `prompt-injection-shield`,
-  `traffic-shadowing` and `upstream-key-pinning` are realized on the self-hosted gateways that run on a
+  realization to follow. `concurrency-limit`, `traffic-shadowing` and
+  `upstream-key-pinning` are realized on the self-hosted gateways that run on a
   cloud service, as a `terraform` FeatureRecipe rendering nothing that the
   gateway's Recipe reads ("Container products on the cloud container services").
   `fallback-chain` and `prompt-deny-patterns` are realized on the self-hosted
   gateways of Kubernetes and Compose alone, the configuration bundles that read
-  them running on no cloud service. `period-budget`, `prompt-injection-shield`,
-  `retry-policy` and `semantic-caching` are realized on Azure API Management, and
-  `period-budget` and `retry-policy` also on the Cloudflare AI Gateway;
+  them running on no cloud service. `prompt-injection-shield` is realized on NGINX,
+  in that form, and on Azure API Management, where `period-budget`, `retry-policy`
+  and `semantic-caching` are realized too; `period-budget` and `retry-policy` are
+  also realized on the Cloudflare AI Gateway;
   `cloudformation` has no managed gateway that realizes them. On Azure API
   Management `audit-logging` binds, on `arm` and `terraform`, to a FeatureRecipe that
   halts naming why: the request log is a diagnostic setting on the instance, which
