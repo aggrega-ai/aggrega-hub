@@ -17,21 +17,22 @@ metadata:
   # rather than asserted here.
   description: >
     The agent workspace's scheduler on Kubernetes via the helm provider's
-    Workload synthesis: a single-replica stateless Deployment and no Service,
-    running Agenta v0.132.0 or later, whose scheduled jobs call the
-    control-plane API at the address its api connection carries.
+    Workload synthesis, which halts the build by name: the scheduler's jobs
+    call the control-plane API at the fixed address http://api:8000, and no
+    Service in a Release answers that name.
 
-    The scheduler is a resident process carrying its own schedule table, which
-    is how the platform's own published manifests run it, so this Recipe renders
-    it as a Deployment rather than as a scheduled workload: it wakes on its own
-    clock and has the API act on schedules a user authored in the platform. One
-    replica, because two schedulers would each enqueue the same due item; no
-    Service, because nothing connects to this tier.
+    The control-plane API's Recipe publishes its Service under the name its
+    chart derives, suffixed -default, and this Recipe declares no socket to the
+    API, so the jobs would reach nothing whatever the Release supplies. The
+    platform's image reads that address from a variable only from v0.132.0
+    onward. core/ai-agent/agenta-cron 1.1.0 declares that socket, api, and
+    helm/agenta-cron 1.2.0 delivers the address it carries to a Release at
+    v0.132.0 or later; core/agenta 2.0.0 wires it.
 
-    The API's endpoint arrives on .context.inject.env and is delivered as
-    AGENTA_API_INTERNAL_URL. An earlier release, whose jobs call a fixed address
-    no Service answers, halts the build by name, as does an api connection
-    delivering an empty address.
+    The rest of the Recipe is the single-replica stateless Deployment and no
+    Service the scheduler would render as: a resident process carrying its own
+    schedule table, one replica because two schedulers reading one table would
+    each enqueue the same due item.
 
     Each backing system's identity arrives on .context.inject.env and is
     composed here into the single connection string its client reads, under the
@@ -47,7 +48,7 @@ metadata:
       email: m.ferrero@cognitio.it
 spec:
   capability: helm
-  implements: core/ai-agent/agenta-cron:1.1.0
+  implements: core/ai-agent/agenta-cron:1.0.0
   # This Recipe reads no infra.overrides keys.
   #
   # Target-expected names: the scheduler is given POSTGRES_URI_CORE and
@@ -55,58 +56,33 @@ spec:
   # REDIS_URI_VOLATILE for the cache, and REDIS_URI_DURABLE for the queue,
   # under the names the platform's image reads. It reads no variable naming its
   # own schedule: the schedule table it fires from is inside the image, and the
-  # per-agent schedules come from the relational backend, which the API reads.
-  #
-  # What the jobs read. At v0.132.0 every job the image's schedule table runs
-  # is a call to the control-plane API over HTTP (api/oss/src/crons/ and
-  # api/ee/src/crons/ in github.com/Agenta-AI/agenta at that tag): it reads
-  # AGENTA_AUTH_KEY, presented as its credential, and AGENTA_API_INTERNAL_URL,
-  # the API's address, and posts to <AGENTA_API_INTERNAL_URL>/admin/... . The
-  # connection strings and AGENTA_CRYPT_KEY are delivered as the platform's
-  # other tiers take them and are read by no job of that release. Beside the
-  # open core's jobs, the table runs the billing and retention jobs of the
-  # platform's separately licensed part, whose endpoints the API's image
-  # serves too; what they do in an open-core installation is not verified.
-  #
-  # The api connection. The name the api edge delivers on is read here as
-  # API_ENDPOINT, the endpoint the control-plane API publishes, and it is
-  # delivered as AGENTA_API_INTERNAL_URL. A job reading that variable empty
-  # calls the fixed address http://api:8000 instead, which no Service of a
-  # Release answers, so an api connection delivering an empty API_ENDPOINT
-  # halts the build. A release before v0.132.0 reads no such variable and calls
-  # that fixed address always, so the assertion below refuses it, the
-  # Component's default v0.114.1 included: a Release names the engine version,
-  # and moves the platform's other components to the same release.
+  # per-agent schedules come from the relational backend. At the release the
+  # Component pins, the jobs that table runs ask the control-plane API over
+  # HTTP to do the work, and none opens a Redis connection of its own.
   #
   # The three Redis URLs are composed as the control-plane API's Recipe
   # composes them, over TLS included: the rediss scheme for a store publishing
   # valkey-tls or redis-tls, and an ssl_ca_certs query argument naming the mounted
   # server_ca.
   #
-  # The names the edges deliver on are read here as API_ENDPOINT, BACKEND_HOST,
-  # BACKEND_PORT, BACKEND_USER, CACHE_HOST, CACHE_PORT, QUEUE_HOST and
-  # QUEUE_PORT. Those are the `in:` keys each uses-edge must be set to, and the
-  # component's socket comments state the same contract on the authoring side.
+  # The names the edges deliver on are read here as BACKEND_HOST, BACKEND_PORT,
+  # BACKEND_USER, CACHE_HOST, CACHE_PORT, QUEUE_HOST and QUEUE_PORT. Those are
+  # the `in:` keys each uses-edge must be set to, and the component's socket
+  # comments state the same contract on the authoring side.
   #
   # POSTGRES_PASSWORD is named inside both relational URLs in the
   # $(POSTGRES_PASSWORD) form, which the platform's own container runtime
   # expands from the variable of that name delivered beside it.
-  #
-  # Rollout. The platform's own chart replaces its scheduler with the Recreate
-  # strategy, so that two never run at once (hosting/kubernetes/helm in
-  # github.com/Agenta-AI/agenta at v0.132.0). The Workload kind carries no
-  # rollout strategy, and the helm provider renders this Deployment with none,
-  # so Kubernetes replaces it by its defaults, a rolling update whose surge of
-  # 25% rounds up to one pod and whose unavailability of 25% rounds down to
-  # none: the new pod starts before the old one stops, and a job due in those
-  # seconds runs in both. Whether the API treats the second call for one due
-  # time as a repeat is not verified.
+  # The jobs the image's schedule table runs call the control-plane API at the
+  # fixed address http://api:8000 (queries.sh and triggers.sh, at v0.114.1,
+  # v0.121.0 and v0.131.3), and the image reads AGENTA_API_INTERNAL_URL in its
+  # place only from v0.132.0 on. The control-plane API's Recipe publishes the
+  # Service <name>-default, so no Service of a Release answers `api`, and the
+  # component declares no socket to the API to deliver another address. The
+  # refusal is structural: no input makes these jobs reach the API.
   assertions:
-    engine_version_reads_the_api_address: >-
-      {{- $v := toString .infra.engine_version -}}
-      {{- if not (and (regexMatch `^v[0-9]+\.[0-9]+\.[0-9]+$` $v) (semverCompare ">=0.132.0" (trimPrefix "v" $v))) -}}
-      {{- fail (printf "infra.engine_version is %q, and this realization runs Agenta v0.132.0 or later, the first release whose scheduled jobs read the control-plane API's address from AGENTA_API_INTERNAL_URL, which this Recipe sets from the api connection; an earlier release calls the fixed address http://api:8000, which no Service of a Release answers, so its jobs would reach nothing. Set infra.engine_version in the Release to a release tag of the form vX.Y.Z at or after v0.132.0, and the platform's other components to the same release" $v) -}}
-      {{- end -}}
+    scheduler_reaches_api: >-
+      {{- fail "core/ai-agent/agenta-cron cannot work on Kubernetes: its scheduled jobs call the control-plane API at the fixed address http://api:8000, and no Service in this Release answers that name (the control-plane API's Service is named <name>-default). core/ai-agent/agenta-cron 1.1.0 declares a socket to the API, api, and helm/agenta-cron 1.2.0 delivers the address it carries as AGENTA_API_INTERNAL_URL, which Agenta reads from v0.132.0: map the scheduler to that Component version and Recipe, wire its api socket to the control-plane API, and set infra.engine_version to v0.132.0 or later on every Agenta component, as core/agenta 2.0.0 does" -}}
   provides: {}
   workload: |
     {{- /*
@@ -129,8 +105,8 @@ spec:
       whether or not anything is wired to it, so leaving it empty halts too.
     */ -}}
     {{- $env := optional (default dict .context.inject) "env" dict -}}
-    {{- $reads := dict "api" (dict "API_ENDPOINT" "endpoint") "backend" (dict "BACKEND_HOST" "host" "BACKEND_PORT" "port" "BACKEND_USER" "user") "cache" (dict "CACHE_HOST" "host" "CACHE_PORT" "port") "queue" (dict "QUEUE_HOST" "host" "QUEUE_PORT" "port") -}}
-    {{- $required := list "api" -}}
+    {{- $reads := dict "backend" (dict "BACKEND_HOST" "host" "BACKEND_PORT" "port" "BACKEND_USER" "user") "cache" (dict "CACHE_HOST" "host" "CACHE_PORT" "port") "queue" (dict "QUEUE_HOST" "host" "QUEUE_PORT" "port") -}}
+    {{- $required := list -}}
     {{- $gaps := list }}{{ $wired := list -}}
     {{- range $alias, $edge := .context.uses }}{{ with get $reads $edge.socket -}}
     {{- $wired = append $wired $edge.socket }}{{ $missing := list }}{{ $shape := list -}}
@@ -142,13 +118,6 @@ spec:
     {{- $gaps = append $gaps (printf "nothing is wired to its %s socket to deliver %s, so wire one and give its edge an inject block naming each from its target's provides — inject: { env: [ %s ] }" $socket (join " and " $vars) (join ", " $shape)) -}}
     {{- end }}{{ end -}}
     {{- if $gaps }}{{ fail (printf "core/ai-agent/agenta-cron %q composes its connection settings from variables its edges deliver on its inject pipe, but %s" .context.instance_id (join "; and " $gaps)) }}{{ end -}}
-    {{- /*
-      A job reading AGENTA_API_INTERNAL_URL empty calls the fixed address
-      http://api:8000 in its place, which no Service of a Release answers.
-    */ -}}
-    {{- if not (toString (get $env "API_ENDPOINT")) -}}
-    {{- fail (printf "core/ai-agent/agenta-cron %q is handed an empty API_ENDPOINT by its api connection, so its scheduled jobs would call the fixed address http://api:8000, which no Service of this Release answers: wire the api socket to a control-plane API that publishes its endpoint, and name it in the edge's inject block — inject: { env: [ { in: API_ENDPOINT, from: endpoint } ] }" .context.instance_id) -}}
-    {{- end -}}
     {{- /*
       The cache and queue connections over TLS, each on its own. A store
       publishing valkey-tls or redis-tls accepts TLS connections alone, so its URL takes the
@@ -204,16 +173,6 @@ spec:
         variables:
           AGENTA_LICENSE: oss
           AGENTA_LOG_LEVEL: "{{ .infra.log_level }}"
-          # The address every scheduled job calls, taken straight from the api
-          # edge.
-          AGENTA_API_INTERNAL_URL: "{{ $env.API_ENDPOINT }}"
-          # The development password comes before the connection strings that
-          # name it as $(POSTGRES_PASSWORD): Kubernetes expands such a reference
-          # only from a variable listed earlier in the container's environment.
-          # An attached credential is delivered ahead of every variable below.
-    {{- if not $backendCredential }}
-          POSTGRES_PASSWORD: apppass
-    {{- end }}
     {{- range $alias, $edge := .context.uses }}
     {{- if eq $edge.socket "backend" }}
           POSTGRES_URI_CORE: "postgresql+asyncpg://{{ $env.BACKEND_USER }}:$(POSTGRES_PASSWORD)@{{ $env.BACKEND_HOST }}:{{ $env.BACKEND_PORT }}/{{ $edge.values.core_database }}"
@@ -226,6 +185,9 @@ spec:
     {{- if eq $edge.socket "queue" }}
           REDIS_URI_DURABLE: "{{ if hasKey $redisTLS "queue" }}rediss{{ else }}redis{{ end }}://{{ $env.QUEUE_HOST }}:{{ $env.QUEUE_PORT }}/{{ $edge.values.db_index }}{{ if hasKey $redisCA "queue" }}?ssl_ca_certs=/etc/agenta/queue-server-ca/ca.crt{{ end }}"
     {{- end }}
+    {{- end }}
+    {{- if not $backendCredential }}
+          POSTGRES_PASSWORD: apppass
     {{- end }}
     {{- $attached := or $backendCredential $redisCA }}
     {{- range $slot := list "auth_key" "crypt_key" }}
