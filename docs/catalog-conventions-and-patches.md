@@ -2908,7 +2908,7 @@ records the version each library resolved to. A Recipe imports a library by its 
 name, which reads the highest version the catalog holds when a Release is pulled, or
 with a `:<version>` floor before the `#`, written when the Recipe relies on an entry
 or behaviour the library first carries at that version, as the cloud container
-Recipes floor the 1.2.0 container libraries; "A reference to a library entry carries
+Recipes floor the 2.1.0 container libraries; "A reference to a library entry carries
 whitespace" in the language reference's fatal-halts page defines the reference. A
 Recipe's `entity.lock` pins its own source alone, not the libraries it imports: a
 later library version reaches every published Recipe that imports it, at the next
@@ -2947,7 +2947,7 @@ library:
 An `arg` entry and any custom mechanism are refused on every target.
 
 **The routes.** A product's own text reaches its container on the three Terraform
-services through two locals the arguments read from version 1.2.0, with the bodies
+services through two locals the arguments read from version 2.1.0, with the bodies
 of the same version: a configuration file the Recipe renders whole, and a variable
 whose value is composed from a connection's keys, fixed, or read from `infra`, which
 no inject block or default delivers. `artifact_files` maps each path a file is
@@ -3014,8 +3014,8 @@ declaration or an assertion of the Recipe consuming it. A variable another sourc
 delivers as well halts, naming both. A referenced secret a connection carries at any
 other slot halts, naming the connection, as it does wherever no Recipe names one.
 `socket_secret_env` is read from `CloudRunArguments`, `EcsFargateArguments`,
-`ContainerAppArguments` and `ContainerAppParameters` 1.2.0 and `EcsFargateFragment`
-1.2.0, the Terraform bodies of 1.2.0 rendering what the arguments admit.
+`ContainerAppArguments` and `ContainerAppParameters` 2.1.0 and `EcsFargateFragment`
+2.1.0, the Terraform bodies of 2.1.0 rendering what the arguments admit.
 
 **Behaviours of the Container Apps entries.**
 
@@ -3024,7 +3024,7 @@ other slot halts, naming the connection, as it does wherever no Recipe names one
   reports `Consumption` for an app or job on its default profile, so a workload-profiles environment
   needs the key set to `Consumption` for a re-apply to plan no change; a Consumption-only environment
   takes no profile, and the key stays unset there. `ContainerAppArguments` and `ContainerAppModule`
-  read it from 1.1.0.
+  read it from 2.0.0.
 - On Azure Resource Manager a value declared sensitive halts the build, naming
   the parameters, when an inject block, the component's own or a connection's,
   delivers it into a variable. A connection whose target publishes such a `provides`
@@ -3061,8 +3061,8 @@ Terraform reads as a literal `${`, since the terraform provider escapes a `%{` i
 leaves `${` as written for the references neighbours publish; and
 `ContainerAppParameters` writes a value opening with `[` and closing with `]` opening
 with `[[`, which Azure Resource Manager reads as a literal `[`. From
-`CloudRunArguments`, `EcsFargateArguments` and `ContainerAppArguments` 1.1.1 and
-`ContainerAppParameters` 1.2.0, an environment variable an entry of the component's
+`CloudRunArguments`, `EcsFargateArguments` and `ContainerAppArguments` 2.0.1 and
+`ContainerAppParameters` 2.1.0, an environment variable an entry of the component's
 own inject block writes is escaped the same way, while one it reads from the
 component's `provides`, like a value a connection or an attachment delivers, is written
 whole; a file the component's own inject block delivers is written as it stands. Each copy
@@ -3119,11 +3119,11 @@ proven against:
       {{- end -}}
   artifacts:
     service:
-      $import: CloudRunModule:1.2.0#/artifacts/Service
+      $import: CloudRunModule:2.1.0#/artifacts/Service
     config:
       $import: NginxServerConfig:1.0.0#/artifacts/Config
   valuesMapping:
-    $import: CloudRunArguments:1.2.0#/mappings/ServiceArguments
+    $import: CloudRunArguments:2.1.0#/mappings/ServiceArguments
 ```
 
 The assertion is the Recipe's own: the arguments entries refuse no key they do not
@@ -6514,8 +6514,12 @@ decides whether it warns or refuses. A checkout with the project's commit hook
 installed runs it on every commit; its `--help` says what it reads and what it
 does not reach.
 
-Which new version a change takes is a convention, and nothing checks the choice.
-Three rules decide it:
+Which new version a change takes is the class `aggrega lint --pre-publish` gives
+it. Run on a new version of an entity the registry holds, it classifies the change
+against the highest version published below it, and halts with E0286 when the
+version offered is a smaller bump than that class. The catalog publish workflow
+does not run it, so it is run on every new version of a published entity before a
+release. The three rules below describe the classes:
 
 - **Patch** — a fix that changes no parameter, no provided value, no default
   name, and nothing else a working Release depends on: a bug fix, a corrected
@@ -6577,26 +6581,25 @@ version, and it is also a default that changes what every Release leaving that
 value unset renders. `aggrega lint --pre-publish`, run on an entity, compares a
 proposed version with the previously published one by its own classification and
 halts on a smaller bump than that classification requires; where its answer and
-these rules differ, the case is unclear too.
+these rules differ, its answer is the version taken.
 
 One such case is settled. The linter compares a Recipe's authored fields, so it
 reads each of these as a removal and asks for a major version: a `valuesMapping` moved from an
 inline template to a `{$import: <Library>#/mappings/<Entry>}` reference, an
 `artifacts` list moved to a map of `$import` entries, and a `source` moved
 between fetch forms (a git clone to the same module's OCI registry) at the same
-module version, because each changes the field's type or drops its keys. The
-catalog numbers a re-version that keeps its predecessor's contract (the same
-parameters, the same resources at the same addresses or logical IDs, and a
-`moved` block where an address changes) as a minor version all the same, and says
-in the release notes that the linter reads it as major and why. The ECS,
-Container Apps and Cloud Run compute Recipes that import the shared
-container-service libraries are numbered this way.
+module version, because each changes the field's type or drops its keys. Such a
+re-version takes the major version the linter asks for, even where it keeps its
+predecessor's contract (the same parameters, the same resources at the same
+addresses or logical IDs, and a `moved` block where an address changes), and the
+release notes say that the contract is unchanged. `function-lambda` 2.0.0 on
+CloudFormation and Terraform is numbered this way.
 
 The same holds for a library version that keeps its predecessor's entries and
-output and acts only on an attachment it newly reads: it takes a minor version, and
-the release notes say that the linter reads it as major and why. A host adopting it
-imports at the floor, `<Library>:1.1.0#/…`: a bare import binds silently to the
-older library wherever a catalog holds only that one.
+output and acts only on an attachment it newly reads: it takes the major version
+the linter asks for, and the release notes say that the contract is unchanged. A
+host adopting it imports at the floor, `<Library>:2.0.0#/…`: a bare import binds
+silently to the older library wherever a catalog holds only that one.
 
 A Plugin entity takes no part in this choice: its version is the compiler build
 that produced it (see "Registry repository segments" below).
