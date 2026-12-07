@@ -174,6 +174,7 @@ USAGE
   scripts/vendor-validate.sh --all
   scripts/vendor-validate.sh --prime
   scripts/vendor-validate.sh --self-test
+  scripts/vendor-validate.sh --boundary TREE BOUNDARY...
   scripts/vendor-validate.sh -h | --help
 
   --staged     judge the commit being made, as the index holds it, by THE
@@ -208,6 +209,16 @@ USAGE
                route names that its module directory does not hold, and one
                tofu cannot read, and pass one it reads. Needs the primed
                cache.
+  --boundary   run the pinned tofu, offline, over each BOUNDARY, a directory a
+               build rendered that holds terraform/aggrega.modules.tf, and
+               print every finding with the boundary it came from, attributed
+               through the catalog TREE holds (the directory holding
+               aggrega-catalog/). It is how a worked example's rendered
+               Terraform is held to the same engine the fixtures are. It
+               exits 1 when any boundary has a finding, 2 when TREE or a
+               BOUNDARY is not a directory or a BOUNDARY holds no terraform
+               root, since a boundary that holds none is judged by nothing,
+               and 3 as every other form does. Needs the primed cache.
 
   It judges the repository it belongs to, wherever it is run from. AGGREGA_BIN
   names the aggrega binary that builds the fixtures (default: aggrega on
@@ -638,11 +649,17 @@ BUILD_CEILING=12
 BUILD_MIB=1536
 
 ME="vendor-validate"
-FORMS="--staged, --all, --prime or --self-test"
+FORMS="--staged, --all, --prime, --self-test or --boundary"
 MODE=""
+BOUNDARY_ARGS=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h | --help) usage; exit 0 ;;
+    --boundary)
+      [ -z "$MODE" ] || { echo "$ME: name one of $FORMS (see --help)" >&2; exit 2; }
+      MODE=boundary; shift
+      [ "$#" -ge 2 ] || { echo "$ME: --boundary takes TREE and at least one BOUNDARY (see --help)" >&2; exit 2; }
+      BOUNDARY_ARGS=("$@"); break ;;
     --staged | --all | --prime | --self-test)
       [ -z "$MODE" ] || { echo "$ME: name one of $FORMS (see --help)" >&2; exit 2; }
       MODE="${1#--}"; shift ;;
@@ -3291,6 +3308,8 @@ ST_CASES=(
   st_tofu_provider_not_mirrored
   st_tofu_warning_printed
   st_tofu_id_stable
+  st_boundary_form_undeclared_module
+  st_boundary_form_clean
   st_route_artifact_missing
   st_route_template_unreadable
   st_route_read
@@ -4910,6 +4929,31 @@ st_tofu_id_stable() {
     "featurerecipe/terraform/probe-password@1.0.0"
 }
 
+# st_boundary_form BOUNDARY — runs this script's --boundary form, as the check
+# over the worked examples runs it, on BOUNDARY in ST_TREE.
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+st_boundary_form() {
+  ST_RC=0
+  ST_OUT="$(bash "$HERE/vendor-validate.sh" --boundary "$ST_TREE" "$1" 2>&1)" || ST_RC=$?
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_boundary_form_undeclared_module() {
+  { st_tree && st_boundary && st_tf_root "$ST_BOUNDARY" &&
+    printf '\noutput "planted" {\n  value = module.nosuch.value\n}\n' >>"$ST_BOUNDARY/terraform/aggrega.modules.tf"; } ||
+    { st_broken "write a terraform root"; return; }
+  st_boundary_form "$ST_BOUNDARY"
+  st_caught "the --boundary form: a root referencing an undeclared module" 1 \
+    "$ST_BOUNDARY" "Reference to undeclared module"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_boundary_form_clean() {
+  { st_tree && st_boundary && st_tf_root "$ST_BOUNDARY"; } || { st_broken "write a terraform root"; return; }
+  st_boundary_form "$ST_BOUNDARY"
+  st_passed "the --boundary form: a clean root"
+}
+
 # st_route_root BOUNDARY — a terraform root whose module routed names two
 # artifacts in its config's routes, a file and a variable, both in its
 # directory and both read with templatefile against the uses config carries,
@@ -5351,6 +5395,46 @@ st_service_output_declared() {
   st_passed "a container Recipe reading an output its body declares"
 }
 
+# boundary_mode TREE BOUNDARY... — the --boundary form: tofu_findings over each
+# BOUNDARY, every finding printed with the boundary it came from; exits 1 when
+# any boundary has one. A boundary holding no terraform root is a usage error
+# (exit 2), since tofu_findings gives no verdict on it and the form must not pass
+# having judged nothing.
+boundary_mode() {
+  local tree="$1" boundary out rc found=0 usage=0 line
+  shift
+  [ -d "$tree" ] || { echo "$ME: TREE '$tree' is not a directory" >&2; exit 2; }
+  # Only the cached tofu judges a boundary; the aggrega binary builds nothing here.
+  CAUSES=()
+  settle_cache
+  load_pins
+  cache_causes
+  [ "${#CAUSES[@]}" -eq 0 ] || no_verdict "${CAUSES[@]}"
+  tofu_config
+  for boundary in "$@"; do
+    if [ ! -d "$boundary" ]; then
+      echo "$ME: BOUNDARY '$boundary' is not a directory" >&2
+      usage=1
+      continue
+    fi
+    rc=0
+    out="$(tofu_findings "$tree" "$boundary")" || rc=$?
+    case "$rc" in
+      0) printf '✓ %s\n' "$boundary" ;;
+      1)
+        found=1
+        while IFS= read -r line; do printf '✗ %s: %s\n' "$boundary" "${line//$'\t'/ | }"; done <<<"$out" ;;
+      2)
+        echo "$ME: BOUNDARY '$boundary' holds no terraform root (no terraform/aggrega.modules.tf)" >&2
+        usage=1 ;;
+      *) exit "$rc" ;;
+    esac
+  done
+  [ "$usage" -eq 0 ] || exit 2
+  [ "$found" -eq 0 ] || exit 1
+  echo "$ME: passed — tofu validated every boundary"
+}
+
 # --- the run ---------------------------------------------------------------------
 case "$MODE" in
   staged | all)
@@ -5411,6 +5495,9 @@ case "$MODE" in
     ;;
   prime)
     prime
+    ;;
+  boundary)
+    boundary_mode "${BOUNDARY_ARGS[@]}"
     ;;
 esac
 exit 0
