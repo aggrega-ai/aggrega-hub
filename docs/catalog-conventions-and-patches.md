@@ -6267,6 +6267,53 @@ State the behaviour on both the Feature's `infra` key and the FeatureRecipe's
 `metadata.description`: an operator reading either needs to know that supplying the
 key pins the name and omitting it derives one.
 
+### Reading the scope's namespace in a helm FeatureRecipe
+
+On the `helm` target a FeatureRecipe that needs the namespace a component lands
+in — to place a resource its local chart emits beside that component, to qualify
+a host a connection delivers, or to compose a storage path per namespace — reads
+it from the `aggrega.ai/namespace` annotation with one guarded expression. At
+component scope:
+
+```yaml
+{{- $ns := "" }}
+{{- if .context.annotations }}
+  {{- $raw := optional (optional (default dict .context.annotations) "release" dict) "aggrega.ai/namespace" (optional (optional (default dict .context.annotations) "aggregate" dict) "aggrega.ai/namespace" "") }}
+  {{- if $raw }}{{- $ns = $raw }}{{- end }}
+{{- end }}
+namespace: "{{ $ns }}"
+```
+
+The Release's setting wins over the Aggregate's, and an absent bucket or key
+leaves the namespace empty. Where it is empty, a chart that places a resource
+omits the field, matching a synthesized workload; the release namespace the helm
+provider supplies cannot express that, because it is never empty (see
+[the helm provider's reference](https://github.com/aggrega-ai/aggrega-docs/blob/main/language-reference/providers/helm.md)).
+Two other forms read the same annotation from a different root:
+
+- on the target of one of the component's connections, the same expression over
+  that connection's `annotations` in `.context.uses`, with `default` as its
+  fallback, as `helm/k8s-dns-resolver` reads it to qualify the host it delivers;
+- at boundary scope, `optional .boundary.annotations "aggrega.ai/namespace" ""`,
+  since a boundary's annotations are one map rather than per-author buckets, as
+  `helm/shared-config` reads it.
+
+**Each FeatureRecipe that reads the namespace repeats the expression.** A
+MappingLibrary entry is imported as a whole `valuesMapping`: the import replaces
+the field and cannot place a fragment inside a template the FeatureRecipe writes
+around it. An `artifacts` entry imports a whole ArtifactLibrary bundle on the same
+terms, and an `injectMapping` takes no import. So no library entry can hold the
+expression for several FeatureRecipes, and this section is its one statement. The
+helm Recipes that read the namespace in their own templates repeat it for the
+same reason.
+
+The repetition stands until an import can place a library entry inside an
+authored template; the number of copies is no reason to factor it before then. A
+FeatureRecipe that adds the read copies the form for its root as written above,
+with a comment naming this section, and a change to the read is made to every
+copy, each in a new version of its FeatureRecipe. Nothing compares the copies:
+keeping them identical is a convention authors uphold.
+
 ### Pinning upstream keys is all-or-nothing on a gateway that stops verifying chains
 
 A gateway may stop verifying certificate chains for every upstream once any
