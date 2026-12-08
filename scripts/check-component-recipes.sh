@@ -45,12 +45,18 @@ check-component-recipes.sh — refuse a Component version that no Recipe realize
 while the version below it has Recipes.
 
 USAGE
-  scripts/check-component-recipes.sh [--catalog DIR]
+  scripts/check-component-recipes.sh [--catalog DIR | --staged]
   scripts/check-component-recipes.sh -h | --help
 
   --catalog DIR  the catalog tree to judge (default: aggrega-catalog at the top
                  of the repository this script belongs to, wherever it is run
                  from).
+  --staged       judge aggrega-catalog as the index holds it, the content a
+                 commit would record, not the working tree: the index's files
+                 are written to a scratch directory (no working-tree file and no
+                 index entry is touched), so a deletion the commit stages is
+                 judged too. It excludes --catalog. If git cannot write the tree
+                 out, the run exits 2 with no verdict.
 
 WHAT IT READS
   Under DIR, every component/**/component.yaml — its kind, metadata.name,
@@ -109,7 +115,10 @@ export LC_ALL=C
 WHO="check-component-recipes.sh"
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || exit 2
-CATALOG="$(cd -- "$HERE/.." && pwd)/aggrega-catalog" || exit 2
+ROOT="$(cd -- "$HERE/.." && pwd)" || exit 2
+CATALOG="$ROOT/aggrega-catalog"
+STAGED=0
+CATALOG_GIVEN=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -120,14 +129,39 @@ while [ "$#" -gt 0 ]; do
         exit 2
       fi
       CATALOG="$2"
+      CATALOG_GIVEN=1
       shift 2
       ;;
+    --staged) STAGED=1; shift ;;
     *)
       echo "$WHO: unknown argument: $1 (see --help)" >&2
       exit 2
       ;;
   esac
 done
+
+if [ "$STAGED" -eq 1 ] && [ "$CATALOG_GIVEN" -eq 1 ]; then
+  echo "$WHO: --staged and --catalog exclude each other" >&2
+  exit 2
+fi
+
+WORK="$(mktemp -d)" || exit 2
+trap 'rm -rf -- "$WORK"' EXIT
+
+if [ "$STAGED" -eq 1 ]; then
+  # Writes every path of aggrega-catalog the index holds into a scratch directory
+  # (git checkout-index with a prefix touches no working-tree file and no index
+  # entry), so a deletion the commit stages is judged as the index stands.
+  mkdir "$WORK/staged" || exit 2
+  if ! (cd "$ROOT" && git ls-files -z --cached -- aggrega-catalog |
+        git checkout-index -z --stdin --prefix="$WORK/staged/"); then
+    echo "$WHO: nothing judged: git cannot write the staged catalog out" >&2
+    exit 2
+  fi
+  CATALOG="$WORK/staged/aggrega-catalog"
+  # Every path in a message names the repository path, not the scratch copy.
+  exec > >(sed "s|$WORK/staged/||g") 2> >(sed "s|$WORK/staged/||g" >&2)
+fi
 
 if [ ! -d "$CATALOG" ]; then
   echo "$WHO: nothing judged: the catalog directory $CATALOG does not exist" >&2
@@ -139,9 +173,6 @@ for sub in component recipe; do
     exit 2
   fi
 done
-
-WORK="$(mktemp -d)" || exit 2
-trap 'rm -rf -- "$WORK"' EXIT
 
 if ! find "$CATALOG/component" -type f -name component.yaml > "$WORK/components.unsorted"; then
   echo "$WHO: nothing judged: cannot list the component.yaml files under $CATALOG/component" >&2
