@@ -4929,12 +4929,15 @@ st_tofu_id_stable() {
     "featurerecipe/terraform/probe-password@1.0.0"
 }
 
-# st_boundary_form BOUNDARY — runs this script's --boundary form, as the check
-# over the worked examples runs it, on BOUNDARY in ST_TREE.
+# st_boundary_form BOUNDARY — runs this script's --boundary form (boundary_mode),
+# as the check over the worked examples runs it, on BOUNDARY in ST_TREE. It runs
+# in a subshell of this process, not a new one, so that PRIMING reaches it: while
+# --prime runs the self-test the cache holds no primed mark yet, and a new process
+# would refuse it for that.
 # shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
 st_boundary_form() {
   ST_RC=0
-  ST_OUT="$(bash "$HERE/vendor-validate.sh" --boundary "$ST_TREE" "$1" 2>&1)" || ST_RC=$?
+  ST_OUT="$(boundary_mode "$ST_TREE" "$1" 2>&1)" || ST_RC=$?
 }
 
 # shellcheck disable=SC2329 # a case, run by name from ST_CASES
