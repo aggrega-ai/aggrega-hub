@@ -1431,6 +1431,14 @@ about what the string means.
   gateway reading from it names each separately, and merging the pair merges two
   workloads. The same word may also name the socket on the edge into a node —
   that is the edge's local alias, not a second spelling of the node.
+- **Two sockets admitting the same kind of store can be two roles.** A socket
+  is named for what its consumer keeps in the target, in the wrapped product's
+  own word, while its selector says which kind of store fills it. LangGraph's
+  `checkpointer_db`, Dynamiq's `state_store` and phidata's `storage` all select
+  a datastore, for a graph's checkpoints, a workflow's state and an agent's
+  session history; phidata's `knowledge_base` and Griptape's `task_memory` both
+  select a vector, semantic-memory or search store, for the reference material
+  an agent retrieves and for tool output kept off the prompt.
 
 Before renaming a key for consistency, establish what the two spellings denote.
 Where they denote the same thing, converge them; where they denote different
