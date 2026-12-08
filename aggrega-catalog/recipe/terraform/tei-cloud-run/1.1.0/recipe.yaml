@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: tei-cloud-run
+  version: 1.1.0
+  license: Apache-2.0
+  description: >
+    Text Embeddings Inference as one Cloud Run service running
+    ghcr.io/huggingface/text-embeddings-inference at infra.engine_version on
+    infra.port, which Cloud Run hands it as PORT, on the catalog's shared
+    Cloud Run body. The server downloads the model values.model names when
+    it starts, into the instance's memory. It runs on CPU at a cpu- tag, the
+    Component's default, or, with infra.gpu.count 1, on one NVIDIA L4 at the
+    release's 89- tag. Reach for it in a Google Cloud project with a VPC
+    network: the project, region, network and service account are the
+    operator's, each required under infra.overrides. It publishes the
+    service's URL with /v1 as endpoint, with its host, port 443, protocol
+    https and the model's name.
+
+    Its ingress is internal; core/public-ingress, bound to
+    terraform/public-ingress-cloud-run, publishes it through a load balancer.
+    A core/referenced-secret at api_key, values.key API_KEY, is the key the
+    server then requires of every caller, and one at model_pull_token,
+    values.key HF_TOKEN, the token gated weights are downloaded with; Cloud
+    Run reads each from the Secret Manager secret version it names. More
+    than one GPU, a runtime class, an engine_version the hardware does not
+    run and an infra.overrides key this Recipe does not read are refused by
+    name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-model/tei:1.0.1
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's Service body documents, and each is read as
+  # terraform/server-cloud-run reads it, under the same name: the project,
+  # the network and the identity the service runs as are provisioned outside
+  # this Release, and this Recipe never chooses one for the operator.
+  # private_network is the network's resource link,
+  # projects/<project>/global/networks/<name>; egress to a private address
+  # goes through it by Direct VPC egress, and the server reaches the Hugging
+  # Face Hub, where it downloads the model, through the egress the operator
+  # gives the project. service_account is the email of the account the
+  # server runs as, and it reads each secret delivered below, so the
+  # operator grants it the Secret Manager Secret Accessor role on them; no
+  # IAM binding is emitted. Any other infra.overrides key halts the build,
+  # by the assertion below, since CloudRunArguments refuses no key it does
+  # not read.
+  #
+  # What a FeatureRecipe attached to the server reads beneath its own locals:
+  # the locals native_ingress, project_id and region, each written as
+  # terraform/server-cloud-run writes it.
+  #
+  # Who reaches the server. The service's ingress is internal, fixed in the
+  # body, and Cloud Run checks every request for the Cloud Run Invoker role,
+  # which this Recipe grants to nobody: the operator grants it outside the
+  # Release to the identities that may call. A core/public-ingress
+  # attachment, bound to terraform/public-ingress-cloud-run, publishes the
+  # server at the attachment's host name through an external Application
+  # Load Balancer that FeatureRecipe renders from the locals project_id and
+  # region; the Service body opens the service's ingress to the load
+  # balancer and grants allUsers the Cloud Run Invoker role, since the load
+  # balancer forwards each request without an identity token, and the server
+  # then answers any caller unless an api_key secret is attached.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.model as MODEL_ID and values.pooling as POOLING,
+  #     the variables the server reads its --model-id and --pooling from;
+  #     infra.engine_version as the image's tag; infra.port as the
+  #     container's port, which Cloud Run hands the container as PORT, the
+  #     variable the server listens on; infra.compute.cpu and
+  #     infra.compute.memory as the size
+  #     CloudRunArguments#/mappings/ServiceArguments chooses, at least 4
+  #     vCPU with 16 GiB beside the GPU; infra.replicas as the service's
+  #     instance count, or, where the Release sets infra.min_replicas, the
+  #     service scaled automatically from infra.min_replicas to
+  #     infra.max_replicas, infra.replicas then unread; infra.gpu.count 1,
+  #     as below; the overrides above; env and file entries of an inject
+  #     block, each a variable or a file mounted from a secret volume; the
+  #     api_key and model_pull_token slots, and any other
+  #     core/referenced-secret attachment on the component, one more
+  #     variable read from the Secret Manager secret version it names; and a
+  #     core/public-ingress attachment, as above.
+  #   refused — an infra.overrides key this Recipe does not read, an
+  #     infra.gpu.count above 1 or an infra.gpu.runtime_class, an
+  #     infra.engine_version that is not a build of the hardware the server
+  #     runs on, and an attachment at api_key or model_pull_token that is no
+  #     core/referenced-secret naming the variable the server reads, by the
+  #     assertions below; and, by CloudRunArguments, a size no Cloud Run size
+  #     meets, a component name Cloud Run does not take, a variable Cloud
+  #     Run reserves, PORT among them, a file path it cannot mount, an arg or
+  #     custom-mechanism inject entry, a core/referenced-secret attachment
+  #     naming no Secret Manager secret version, and a
+  #     core/referenced-secret-set attachment.
+  #   not read — infra.model_cache.size and infra.model_cache.class: a Cloud
+  #     Run instance mounts no disk of its own, and the server downloads the
+  #     weights into its file system, which Cloud Run holds in the instance's
+  #     memory, so infra.compute.memory holds the weights beside the server;
+  #     infra.model_artifact, a pointer the Component declares ahead of any
+  #     realization reading it, the weights coming from values.model, as on
+  #     helm/tei; infra.max_replicas without infra.min_replicas, which
+  #     CloudRunArguments reads only as the bound of an automatically scaled
+  #     service, as helm/tei reads neither; values.context_window, for which
+  #     the server takes no setting, using the model's own maximum input
+  #     length, as on helm/tei; and values.display_name and
+  #     values.description, which describe the model to its readers.
+  #
+  # The GPU. Cloud Run gives an instance one GPU, and no runtime class, so
+  # infra.gpu.count 1 is one NVIDIA L4, the local gpu below, which
+  # CloudRunArguments sizes to at least 4 vCPU with 16 GiB, the L4's floor;
+  # the NVIDIA RTX PRO 6000, the other GPU Cloud Run offers, needs 20 vCPU
+  # with 80 GiB, beyond every size CloudRunArguments chooses, so it is never
+  # named here. Each Text Embeddings Inference release publishes one build for
+  # each GPU architecture and one for x86-64 CPUs, so the image's tag
+  # follows the hardware: an L4 is an Ada Lovelace GPU, served by the 89-
+  # build, such as 89-1.5, and Cloud Run's CPUs, x86-64 alone, by the cpu-
+  # build, such as cpu-1.5, the Component's default; a tag of another build
+  # halts the build by the assertion below, where the server would leave the
+  # GPU unused or fail to start. The project's GPU quota in the region
+  # bounds the instances Cloud Run can start, and a service scaled
+  # automatically keeps infra.max_replicas within it. Cloud Run gives a
+  # service with a GPU zonal redundancy unless it is turned off, which this
+  # Recipe does not do, so the quota it draws on is the zonally redundant
+  # one.
+  #
+  # The weights. helm/tei downloads the model in a step of its own before the
+  # server starts; here the server downloads it itself when it starts, from
+  # the Hugging Face Hub into the image's own cache, /data, as it does
+  # wherever its cache holds no copy. With the model_pull_token slot
+  # attached, the token reaches the server as HF_TOKEN, the variable it
+  # downloads with, where helm/tei hands it to the download step. Cloud Run
+  # holds the container's file system in the instance's memory, so the
+  # weights count against infra.compute.memory, and each instance downloads
+  # them again when it starts.
+  #
+  # The key. With the api_key slot attached the server reads API_KEY at
+  # start and answers only a request carrying it as a bearer token, its
+  # health and metrics routes included, at the release the default tag runs.
+  #
+  # The probes. The server opens its port only once the model is downloaded,
+  # loaded and warmed up, and documents no start-up time, so no probe path
+  # is declared: the service keeps Cloud Run's default startup probe, a TCP
+  # connection to the port, which allows 240 seconds, and a model that takes
+  # longer to download and load fails the revision's start. No local the
+  # shared Cloud Run arguments read sets a probe's timing.
+  #
+  # The metrics. The server serves its Prometheus metrics at /metrics on the
+  # port it serves the API on. While one instance runs, metrics_endpoint is
+  # that address on the service's URL, reached as any other request is, with
+  # the Cloud Run Invoker role and, while api_key is attached, the key; while
+  # more can run, it is empty, since the URL reaches one instance a scrape,
+  # and metrics_service, metrics_service_port and metrics_path, which name a
+  # Kubernetes Service, are empty on Cloud Run.
+  locals:
+    # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+    # facts are written in this product's Recipe on each other container
+    # service, because a Recipe's locals take no import; helm/tei is their
+    # source, the image and the values it hands the server, here under the
+    # variables the server reads each from, and a change to one is made to
+    # each. The port is infra.port; no connection, since the Component
+    # declares no socket; no probe path, as above.
+    default_image: 'ghcr.io/huggingface/text-embeddings-inference:{{ .infra.engine_version }}'
+    value_env: '{"values.model": "MODEL_ID", "values.pooling": "POOLING"}'
+    # One NVIDIA L4 while infra.gpu.count is set, as "The GPU" above sets
+    # out; empty, and so no GPU, while it is not. The assertion
+    # gpu_fits_the_service refuses a count above 1.
+    gpu: '{{ if optional (optional .infra "gpu" dict) "count" 0 }}{"count": 1, "type": "nvidia-l4"}{{ end }}'
+    # What this Recipe configures from a core/public-ingress attachment: the
+    # service's ingress and its invoker binding, written by CloudRunModule's
+    # Service body. terraform/public-ingress-cloud-run reads it and halts
+    # when it is empty, and when it is not exactly this value; the value is
+    # the contract between the two, and a change to one is made to the
+    # other.
+    native_ingress: Cloud Run ingress and invoker
+    # The project and the region the service runs in,
+    # infra.overrides.project_id and infra.overrides.region as the Release
+    # writes them, each empty while the Release writes none or writes other
+    # than a string; CloudRunArguments requires both, and halts on either
+    # missing. A FeatureRecipe attached to the server reads them to place
+    # what it renders beside the service, and halts when either is empty.
+    # Each is named after the infra.overrides key it reads.
+    project_id: '{{ $v := optional (optional .infra "overrides" dict) "project_id" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+    region: '{{ $v := optional (optional .infra "overrides" dict) "region" "" }}{{ if typeIs "string" $v }}{{ $v }}{{ end }}'
+
+  # An attachment is found by its Feature's type, with any version it was
+  # authored with set aside.
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    gpu_fits_the_service: >-
+      {{- with optional .infra "gpu" dict -}}
+      {{- if hasKey . "runtime_class" -}}
+      {{- fail (printf "infra.gpu.runtime_class of %q is %q, and Cloud Run runs an instance with a GPU under a container runtime of its own choosing, taking no runtime class: remove infra.gpu.runtime_class from the Release" $.metadata.instance_id (toString .runtime_class)) -}}
+      {{- end -}}
+      {{- if gt (int (optional . "count" 0)) 1 -}}
+      {{- fail (printf "infra.gpu.count of %q is %d, and Cloud Run gives an instance one GPU: set infra.gpu.count in the Release to 1, or map the component to a realization that gives it more" $.metadata.instance_id (int (optional . "count" 0))) -}}
+      {{- end -}}
+      {{- end -}}
+    engine_version_fits_the_hardware: >-
+      {{- $tag := toString .infra.engine_version -}}
+      {{- if optional (optional .infra "gpu" dict) "count" 0 -}}
+      {{- if not (hasPrefix "89-" $tag) -}}
+      {{- fail (printf "infra.engine_version of %q is %q, and with infra.gpu this realization runs Text Embeddings Inference on an NVIDIA L4, an Ada Lovelace GPU, which the release's 89- build serves, such as 89-1.5: set infra.engine_version in the Release to that build's tag, or remove infra.gpu to run on CPU" .metadata.instance_id $tag) -}}
+      {{- end -}}
+      {{- else if not (and (hasPrefix "cpu-" $tag) (not (hasPrefix "cpu-arm64-" $tag))) -}}
+      {{- fail (printf "infra.engine_version of %q is %q, and without infra.gpu this realization runs Text Embeddings Inference on Cloud Run's x86-64 CPUs, which the release's cpu- build serves, such as cpu-1.5, the Component's default: set infra.engine_version in the Release to that build's tag, or set infra.gpu.count to 1 to run it on an NVIDIA L4 at the 89- tag" .metadata.instance_id $tag) -}}
+      {{- end -}}
+    secret_slots_reach_their_variables: >-
+      {{- range $slot, $variable := dict "api_key" "API_KEY" "model_pull_token" "HF_TOKEN" -}}
+      {{- with optional (default dict $.features) $slot dict -}}
+      {{- $type := first (splitList ":" (toString (optional . "type" ""))) -}}
+      {{- $key := toString (optional (optional . "values" dict) "key" "") -}}
+      {{- if not (and (eq $type "core/referenced-secret") (eq $key $variable)) -}}
+      {{- fail (printf "the %s slot of %q holds a %s attachment naming values.key %q, and Text Embeddings Inference reads that secret from %s alone, which this realization delivers only from a core/referenced-secret naming values.key %s, read by Cloud Run from the Secret Manager secret version it names; any other attachment would reach the server under no name it reads. Attach core/referenced-secret at %s with values.key %s, or remove the attachment" $slot $.metadata.instance_id $type $key $variable $variable $slot $variable) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body: the service, the secrets holding its files, the
+    # variables Cloud Run reads from Secret Manager and, with
+    # core/public-ingress, the public invoker binding.
+    service:
+      $import: CloudRunModule:2.1.0#/artifacts/Service
+
+  # The service's run.app URL, read off the body's uri output, and its parts:
+  # the host is the URL's third /-separated field, the separator read from
+  # the URL itself so the expression holds no quoted text, and Cloud Run
+  # serves the URL over HTTPS on 443 whatever port the container listens on.
+  # The OpenAI-compatible embeddings route answers under /v1, as on helm/tei.
+  provides:
+    host: "${split(substr(module.{{ .context.instance_id }}.service.uri, 6, 1), module.{{ .context.instance_id }}.service.uri)[2]}"
+    port: "443"
+    endpoint: "${module.{{ .context.instance_id }}.service.uri}/v1"
+    model: "{{ .values.model }}"
+    protocol: "https"
+    metrics_endpoint: "{{ if and (le (int .infra.replicas) 1) (not (hasKey .infra \"min_replicas\")) }}${module.{{ .context.instance_id }}.service.uri}/metrics{{ end }}"
+    metrics_service: ""
+    metrics_service_port: ""
+    metrics_path: ""
+
+  valuesMapping:
+    $import: CloudRunArguments:2.1.0#/mappings/ServiceArguments

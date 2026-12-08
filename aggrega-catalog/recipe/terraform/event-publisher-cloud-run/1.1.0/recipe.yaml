@@ -1,0 +1,191 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: event-publisher-cloud-run
+  version: 1.1.0
+  description: >
+    The event-publisher tool, which publishes an event an agent composes to a
+    broker, as one Cloud Run service running the image the Release names in
+    infra.image, which Cloud Run scales from infra.min_replicas, to no instance
+    at all while idle at the Component's floor of 0, up to infra.max_replicas,
+    on the catalog's shared Cloud Run body. Reach for it in a Google Cloud
+    project with a VPC network: the project, region, network and service account
+    are the operator's, each required under infra.overrides.
+
+    Its ingress is internal and no invoker binding is emitted: a caller
+    presenting no Google identity token, as an agent calling the tool over plain
+    HTTP presents none, is let in once the operator grants the Cloud Run Invoker
+    role on the service outside the Release, to allUsers where the callers
+    present no identity, the internal ingress still limiting where requests may
+    come from. core/public-ingress applies to servers alone. It publishes the
+    service's URL as endpoint, with its host, port 443 and protocol https. The
+    tool's own values reach it as EVENT_TOOL_* variables, under the names its
+    Kubernetes realization gives them. A target_messaging connection writing no
+    inject block delivers the broker's host and port as EVENT_TOOL_BROKER_HOST
+    and EVENT_TOOL_BROKER_PORT, a target publishing neither halting the build,
+    naming the key; its server_ca slot is refused. An infra.overrides key this
+    Recipe does not read, and a values.timeout_seconds above 300, the seconds
+    Cloud Run allows a request, are refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: terraform
+  implements: core/ai-tool/event-publisher:1.0.1
+
+  # The module beside this Recipe is the fixed pass-through every container
+  # Recipe of this catalog carries byte for byte: its one input, config, goes
+  # to the service module the artifacts below import, and that module comes
+  # back out as its service output. entity.lock pins it.
+  source: ./module
+
+  # This Recipe reads from infra.overrides:
+  #   project_id          - string (config.project_id), required
+  #   region              - string (config.location), required
+  #   private_network     - string (config.network), required
+  #   service_account     - string (config.service_account), required
+  #   subnetwork          - string (config.subnetwork)
+  #   network_tags        - []string (config.tags)
+  #   deletion_protection - bool (config.deletion_protection; default true)
+  #
+  # Each is passed to the key of the body's config named in brackets, which
+  # CloudRunModule's Service body documents, and each is read as
+  # terraform/function-cloud-run reads it, under the same name and meaning, so
+  # an operator writes one set of overrides across the catalog's Cloud Run
+  # Recipes: the project, the network and the identity the service runs as are
+  # provisioned outside this Release, and this Recipe never chooses one for the
+  # operator. private_network is the network's resource link,
+  # projects/<project>/global/networks/<name>; egress to a private address goes
+  # through it by Direct VPC egress, so a broker in that network is reached
+  # there. service_account is the email of the account the tool runs as, and it
+  # reads each secret delivered below, so the operator grants it the Secret
+  # Manager Secret Accessor role on them; no IAM binding is emitted. Any other
+  # infra.overrides key halts the build, by the assertion below, since
+  # CloudRunArguments refuses no key it does not read.
+  #
+  # The instance counts. Cloud Run scales the service automatically, which the
+  # Service body leaves in place for a Component declaring infra.min_replicas:
+  # infra.min_replicas is the revision's minimum instance count and
+  # infra.max_replicas its maximum. At the Component's floor of 0 an idle tool
+  # holds no instance and Cloud Run starts one when a request arrives, so the
+  # first request after an idle spell waits for the container to start; a floor
+  # above 0 keeps that many instances running. A floor above the ceiling is
+  # refused by name in CloudRunArguments, as Cloud Run refuses it.
+  #
+  # Who calls the tool. The service's ingress is internal, fixed in the body,
+  # and Cloud Run checks every request for the Cloud Run Invoker role, which
+  # this Recipe grants to nobody. A caller that presents a Google identity token
+  # of an identity holding the role is let in; an agent calling the tool over
+  # plain HTTP presents none, so the operator grants the role, outside the
+  # Release, to allUsers on this service, which the internal ingress still
+  # limits to requests from the project's VPC networks and the other sources
+  # Cloud Run documents for it. core/public-ingress, which would write that
+  # binding, applies to a server and not to this Component, a function, and a
+  # Release attaching it halts at aggrega pull.
+  #
+  # The request limit. Cloud Run stops a request still running after the
+  # service's request timeout, 300 seconds while the service sets none (Google's
+  # "Set request timeout" page: 5 minutes by default, 60 at most), and
+  # CloudRunModule's Service body sets none. The tool allows a call
+  # values.timeout_seconds before giving up itself, so a value above 300 would
+  # have Cloud Run stop calls the tool is still serving, and the assertion
+  # timeout_within_the_request_limit halts the build naming the component and
+  # both limits. A value that is not a whole number is left to the Component's
+  # schema.
+  #
+  # Every Component value and infra key is honoured, refused by name, or not
+  # read:
+  #   honoured — values.target_topic, values.payload_schema_ref,
+  #     values.side_effects, values.timeout_seconds and
+  #     values.llm_description_override, delivered as the locals below say;
+  #     infra.image (required: the catalog names no image for the tool, which
+  #     packages no upstream product); infra.port as the container's port, which
+  #     Cloud Run hands the container as PORT; infra.compute.cpu and
+  #     infra.compute.memory as the size
+  #     CloudRunArguments#/mappings/ServiceArguments chooses; infra.min_replicas
+  #     and infra.max_replicas as above; the overrides above; the
+  #     target_messaging connection, as below; env and file entries of an inject
+  #     block, each a variable or a file mounted from a secret volume; and a
+  #     core/referenced-secret attachment on the component, one more variable
+  #     read from the Secret Manager secret version it names.
+  #   refused — an infra.overrides key this Recipe does not read and a
+  #     values.timeout_seconds above 300, by the assertions below; and, by
+  #     CloudRunArguments, a size no Cloud Run size meets, a floor above the
+  #     ceiling, a component name Cloud Run does not take, a variable Cloud Run
+  #     reserves, PORT among them, a variable two sources deliver, a file path
+  #     it cannot mount, an arg or custom-mechanism inject entry, a server_ca
+  #     attachment on the connection, a referenced secret at a slot no local
+  #     names halting, naming it, a core/referenced-secret-set attachment on the
+  #     component; and, at aggrega pull, a core/public-ingress attachment, by
+  #     that Feature's selector on component.aggrega.ai/type=server, which this
+  #     Component, a function, does not meet.
+  #   not read — values.display_name and values.description, which describe the
+  #     tool to its readers, as helm/event-publisher-knative reads neither;
+  #     infra.control_plane_present, as Cloud Run needs no control plane of the
+  #     operator's; and, on the target_messaging connection, nothing beyond the
+  #     keys the table maps.
+  #
+  # The target_messaging connection. While it writes no inject block, the
+  # connection delivers EVENT_TOOL_BROKER_HOST and EVENT_TOOL_BROKER_PORT from
+  # the host and port its target publishes, and a target publishing no such
+  # key halts the build in CloudRunArguments, naming it. A connection writing an
+  # inject block receives exactly the names it dictates instead. What does not
+  # travel: helm/event-publisher-knative also delivers
+  # EVENT_TOOL_BROKER_PROTOCOL where the target publishes one, and
+  # EVENT_TOOL_BROKER_SERVER_CA_FILE from a server_ca attachment mounted as a
+  # file; the local socket_env names keys every target on the socket must
+  # publish, so a connection whose tool reads the protocol writes an inject
+  # block dictating every variable it reads, and a server_ca on the connection
+  # is refused by CloudRunArguments, which delivers a referenced secret as a
+  # variable and no other kind. A key socket_env names that the target declares
+  # sensitive halts the build: the terraform provider refuses the values mapping
+  # with E0291, whether the key's value is text or a reference.
+  #
+  # The locals CloudRunArguments reads. DELIBERATE NEAR-DUPLICATE: the same
+  # facts are written in this tool's Recipe on each other container service,
+  # because a Recipe's locals take no import; helm/event-publisher-knative is
+  # their source, the names it delivers each value and connection key under, and
+  # a change to one is made to each. No default image, since the Release names
+  # the tool's; the port is infra.port; no probe, so Cloud Run's default startup
+  # probe applies, and no GPU.
+  locals:
+    value_env: '{"values.target_topic": "EVENT_TOOL_TARGET_TOPIC", "values.payload_schema_ref": "EVENT_TOOL_PAYLOAD_SCHEMA_REF", "values.side_effects": "EVENT_TOOL_SIDE_EFFECTS", "values.timeout_seconds": "EVENT_TOOL_TIMEOUT_SECONDS", "values.llm_description_override": "EVENT_TOOL_DESCRIPTION"}'
+    socket_env: '{"target_messaging": {"EVENT_TOOL_BROKER_HOST": "host", "EVENT_TOOL_BROKER_PORT": "port"}}'
+
+  assertions:
+    overrides_known: >-
+      {{- $known := list "project_id" "region" "private_network" "service_account" "subnetwork" "network_tags" "deletion_protection" -}}
+      {{- range $k, $_ := (optional .infra "overrides" dict) -}}
+      {{- if not (has $k $known) -}}
+      {{- fail (printf "infra.overrides.%s is set, and this Recipe reads project_id, region, private_network, service_account, subnetwork, network_tags and deletion_protection from infra.overrides and no other key: correct its spelling, or remove infra.overrides.%s from the Release" $k $k) -}}
+      {{- end -}}
+      {{- end -}}
+    timeout_within_the_request_limit: >-
+      {{- $want := optional .values "timeout_seconds" 0 -}}
+      {{- if and (or (kindIs "int" $want) (kindIs "int64" $want) (kindIs "float64" $want)) (gt (int64 $want) 300) -}}
+      {{- fail (printf "values.timeout_seconds of the component %q is %d, the time the tool allows a call, and Cloud Run stops a request after 300 seconds, the request timeout of a service that sets none, which CloudRunModule's Service body does not set: set values.timeout_seconds in the Aggregate to at most 300" .metadata.instance_id (int64 $want)) -}}
+      {{- end -}}
+
+  artifacts:
+    # The Service body, scaling automatically for this Component: the service,
+    # the secrets holding its files and the variables Cloud Run reads from
+    # Secret Manager.
+    service:
+      $import: CloudRunModule:2.1.0#/artifacts/Service
+
+  # The service's run.app URL, read off the body's uri output, and its parts:
+  # the host is the URL's third /-separated field, the separator read from the
+  # URL itself so the expression holds no quoted text, and Cloud Run serves the
+  # URL over HTTPS on 443 whatever port the container listens on. A caller
+  # inside the project's VPC networks reaches it there.
+  provides:
+    host: "${split(substr(module.{{ .context.instance_id }}.service.uri, 6, 1), module.{{ .context.instance_id }}.service.uri)[2]}"
+    port: "443"
+    endpoint: "${module.{{ .context.instance_id }}.service.uri}"
+    protocol: "https"
+
+  valuesMapping:
+    $import: CloudRunArguments:2.1.0#/mappings/ServiceArguments
