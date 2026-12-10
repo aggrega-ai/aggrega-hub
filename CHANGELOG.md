@@ -4,6 +4,13 @@ This file lists the releases of the Aggrega catalog, each named by the date of i
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2026.12.10] - 2026-12-10
+
+### Fixed
+
+- The Dify server keeps encryption keys and uploads on a volume, admitting 1000 connections; upgrading on Kubernetes, copy `/app/api/storage` over, then delete the old Deployment.
+- On Kubernetes, `kubectl apply -R` now creates the ConfigMap of the Dify egress proxy, nginx, Fluent Bit and Fluentd, which a `.conf` file name hid.
+
 ## [2026.12.09] - 2026-12-09
 
 ### Added
