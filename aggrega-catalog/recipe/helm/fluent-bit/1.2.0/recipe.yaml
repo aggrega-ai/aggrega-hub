@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: fluent-bit
+  version: 1.2.0
+  license: Apache-2.0
+  description: >
+    Fluent Bit log forwarder on Kubernetes via the helm provider's Workload
+    synthesis, running the official upstream fluent/fluent-bit image directly
+    (no external Helm chart). Its configuration comes from the FluentBitConfig
+    bundle every Recipe of the Component imports, as a ConfigMap mounted at
+    /fluent-bit/etc/fluent-bit.conf, the file the image's own command starts
+    Fluent Bit with: a `forward` output to the sink host and port resolved
+    from the `forward_target` uses-edge, which arrive on .context.inject.env,
+    and the monitoring endpoint on the infra port, which also serves its
+    metrics in the Prometheus format at /api/v2/metrics/prometheus,
+    published as provides.metrics_endpoint. Fluent Bit holds no persistent
+    state, so it renders as a stateless Deployment. provides.host is the
+    bare, self-contained in-cluster service name of the synthesized ClusterIP
+    Service — it carries no namespace, so the recipe is independent of where
+    it is deployed; a consumer in another namespace qualifies the host with
+    the target namespace on its own side (caller-side routing). Reach for this
+    realization where the build must complete with nothing fetched, or where a
+    single forwarding pod with its own declared input is what is wanted; reach
+    for `fluent-bit-chart`, which renders the official Fluent chart, where a
+    chart repository is reachable and records are to be collected from the
+    cluster's own nodes — that realization carries the per-node collector shape
+    and the cluster read grants this one does not carry. The Fluent Bit
+    server is Apache-2.0.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: helm
+  implements: core/observability/fluent-bit:1.0.0
+  # This Recipe reads no infra.overrides keys.
+  #
+  # provides.host is the bare Service name "<rendered_name>-default" — the helm
+  # provider names the synthesized ClusterIP Service "<rendered_name>-<service-key>"
+  # (here "<rendered_name>-default"), with no namespace segment. A same-namespace
+  # consumer reaches it under this name directly; a cross-namespace consumer
+  # qualifies it with the target namespace caller-side. protocol is "http" — the
+  # Fluent Bit monitoring endpoint speaks HTTP.
+  #
+  # metrics_endpoint is the address Fluent Bit serves its own metrics at, in the
+  # Prometheus format: /api/v2/metrics/prometheus on the monitoring endpoint,
+  # which the HTTP_Server line of the configuration switches on, asking no
+  # credential. It is spelled out in full on purpose: a provides entry cannot
+  # read another. One pod stands behind it, so the one address reaches all of
+  # it, and the service-discovery facts — the Service, its port name and the
+  # path — are published empty.
+  provides:
+    host: "{{ .context.rendered_name }}-default"
+    port: "{{ .infra.port }}"
+    protocol: "http"
+    metrics_endpoint: "http://{{ .context.rendered_name }}-default:{{ .infra.port }}/api/v2/metrics/prometheus"
+    metrics_service: ""
+    metrics_service_port: ""
+    metrics_path: ""
+
+  # The forward output speaks the Fluentd forward protocol to whatever is
+  # wired on forward_target, a socket whose selector admits any server. The
+  # check that each wired sink publishes forward lives in the TargetProtocol
+  # library's Check bundle, imported under artifacts by every Recipe of this
+  # Component. The check_ locals are what it reads — the socket, the protocol,
+  # why Fluent Bit needs it and a component publishing it — and it stops the
+  # build, naming the connection, on a sink publishing another protocol or
+  # none. It writes no file. config_delivery tells the FluentBitConfig bundle
+  # to deliver the configuration as a ConfigMap.
+  locals:
+    check_socket: forward_target
+    check_protocol: forward
+    check_reason: "Fluent Bit ships its records through a forward output, which speaks the Fluentd forward protocol a sink publishes as the protocol forward"
+    check_example: core/observability/fluentd
+    config_delivery: config_map
+  # The configuration, from the FluentBitConfig bundle every Recipe of
+  # core/observability/fluent-bit imports, so the configuration has one text
+  # on every target: with config_delivery set to config_map, one ConfigMap
+  # named after the rendered name followed by -config, holding the file under
+  # the key fluent-bit.conf, which the workload below mounts. The bundle reads
+  # the sink's host and port as FLUENT_FORWARD_HOST and FLUENT_FORWARD_PORT
+  # off the inject pipe, which the forward_target edge's inject block names,
+  # and halts the build, naming the edge and the inject block to write, when
+  # either is missing or nothing is wired there.
+  artifacts:
+    target-protocol:
+      $import: TargetProtocol#/artifacts/Check
+    config:
+      $import: FluentBitConfig:2.0.0#/artifacts/Config
+
+  workload: |
+    apiVersion: aggrega.ai/v1beta1
+    kind: Workload
+    # Fluent Bit holds no durable state, so the default stateless form (a
+    # Deployment on the helm provider) is correct — no persistent volume.
+    replicas: 1
+    containers:
+      main:
+        image: "fluent/fluent-bit:{{ .infra.engine_version }}"
+        # The image's own command starts Fluent Bit with -c
+        # /fluent-bit/etc/fluent-bit.conf; the configuration is mounted there
+        # from the ConfigMap the bundle emits, by subPath, so the directory's
+        # other files stay as the image holds them.
+        ports:
+          http: {{ .infra.port }}
+        # Fluent Bit serves its health check at /api/v1/health on the monitoring
+        # port once Health_Check is on in the configuration's [SERVICE] section:
+        # it answers an error while the outputs' failed flushes and retries
+        # exceed their limits. The root path answers whenever the monitoring
+        # server runs. As in the product's own chart, readiness asks the health
+        # check and liveness asks the root path.
+        health:
+          ready:
+            http: /api/v1/health
+          live:
+            http: /
+        resources:
+          requests:
+            cpu: "{{ .infra.compute.cpu }}"
+            memory: "{{ .infra.compute.memory }}"
+          limits:
+            cpu: "{{ .infra.compute.cpu }}"
+            memory: "{{ .infra.compute.memory }}"
+        volumeMounts:
+          - name: config
+            path: /fluent-bit/etc/fluent-bit.conf
+            subPath: fluent-bit.conf
+    volumes:
+      config:
+        configmap:
+          source: "{{ .context.rendered_name }}-config"
+    services:
+      default:
+        type: ClusterIP
+        ports:
+          http: {{ .infra.port }}

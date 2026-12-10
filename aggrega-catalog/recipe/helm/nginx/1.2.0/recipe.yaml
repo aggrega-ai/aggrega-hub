@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: nginx
+  version: 1.2.0
+  license: BSD-2-Clause
+  description: >
+    NGINX reverse-proxy gateway on Kubernetes via the helm provider's Workload
+    synthesis, running the official upstream nginx image (no external Helm
+    chart). NGINX holds no persistent state, so it renders a stateless
+    Deployment plus a ClusterIP Service and declares no storage.
+
+    The server configuration comes from the NginxServerConfig bundle every
+    Recipe of the Component imports, as a ConfigMap mounted at
+    /etc/nginx/conf.d/default.conf, the file the image's own start reads: a
+    location at values.upstream_path forwarding to the host and port the
+    `upstream` edge's inject block names under the two variables the locals
+    name, or answering 503 with nothing to forward to. With an edge wired on
+    any socket but guard and either variable missing from the pipe, the build
+    halts naming the edge and its socket. A core/prompt-injection-shield
+    attachment's realization (prompt-injection-shield-nginx) writes the two
+    variables with the address of the guard wired to the guard socket.
+
+    Each core/traffic-shadowing attachment adds a mirror of every forwarded
+    request to the Service its infra names, whose response NGINX discards;
+    traffic-shadowing-nginx halts on a share below 100, and the build halts on
+    an attachment to a gateway that forwards nothing. Each
+    core/concurrency-limit attachment adds a cap, one total across NGINX's
+    worker processes, and a request past it is answered 503;
+    concurrency-limit-nginx refuses scope model.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: helm
+  implements: core/gateway/nginx:1.0.0
+  # This Recipe reads no infra.overrides keys.
+  #
+  # provides.host is the bare Service name "<rendered_name>-default" — the helm
+  # provider names the synthesized ClusterIP Service "<rendered_name>-<service-key>"
+  # (here "<rendered_name>-default"), with no namespace segment, so the Recipe
+  # renders the same whatever namespace it is deployed into. A same-namespace
+  # consumer reaches it under this name directly; a cross-namespace consumer
+  # qualifies it with the target namespace caller-side.
+  #
+  # The two inject-pipe variables the server configuration reads its proxy_pass
+  # target from: the Aggregate names them on the upstream edge's inject block,
+  # and a core/prompt-injection-shield attachment's realization writes them,
+  # pointing the target at the guard wired to the guard socket. Each is read
+  # from here by the NginxServerConfig bundle below and by that realization,
+  # so the two cannot name different variables. config_delivery tells the
+  # bundle to deliver the configuration as a ConfigMap.
+  locals:
+    upstream_host_variable: NGINX_UPSTREAM_HOST
+    upstream_port_variable: NGINX_UPSTREAM_PORT
+    config_delivery: config_map
+  provides:
+    host: "{{ .context.rendered_name }}-default"
+    port: "{{ .infra.port }}"
+    protocol: "http"
+  # The server configuration, from the NginxServerConfig bundle every Recipe
+  # of core/gateway/nginx imports, so the configuration has one text on every
+  # target: with config_delivery set to config_map, one ConfigMap named after
+  # the rendered name followed by -config, holding the file under the key
+  # default.conf, which the workload below mounts. The bundle reads the
+  # upstream's host and port off the inject pipe, the mirrors and the caps off
+  # the attachments, and halts where the comment above the locals says.
+  artifacts:
+    config:
+      $import: NginxServerConfig:2.0.0#/artifacts/Config
+  workload: |
+    apiVersion: aggrega.ai/v1beta1
+    kind: Workload
+    # A reverse proxy holds no durable state, so the default stateless form (a
+    # Deployment on the helm provider) is correct — no form: stateful, no
+    # persistentTemplate volume, no PVC.
+    replicas: 1
+    containers:
+      main:
+        image: "nginx:{{ .infra.engine_version }}"
+        # The image's own start runs nginx in the foreground on its
+        # configuration, which includes every file in /etc/nginx/conf.d; the
+        # server configuration is mounted there as default.conf, the one file
+        # that directory holds in the image, from the ConfigMap the bundle
+        # emits, mounted by subPath, so the directory's other contents stay as
+        # the image holds them. Kubernetes mounts a ConfigMap read-only, and
+        # the image's start-up scripts leave a file they cannot write as it is.
+        ports:
+          http: {{ .infra.port }}
+        # NGINX documents no health endpoint, and the one location this server
+        # configures forwards to the upstream, or answers 503 with none to
+        # forward to, so an HTTP check would report the upstream's health, or a
+        # refusal, rather than the proxy's. Both probes open a TCP connection to
+        # the port the server listens on and the Service targets.
+        # No start-up time is documented; the liveness probe waits 10 s before
+        # its first check.
+        health:
+          ready:
+            tcp: {{ .infra.port }}
+          live:
+            tcp: {{ .infra.port }}
+            initialDelaySeconds: 10
+        resources:
+          requests:
+            cpu: "{{ .infra.compute.cpu }}"
+            memory: "{{ .infra.compute.memory }}"
+          limits:
+            cpu: "{{ .infra.compute.cpu }}"
+            memory: "{{ .infra.compute.memory }}"
+        volumeMounts:
+          - name: config
+            path: /etc/nginx/conf.d/default.conf
+            subPath: default.conf
+    volumes:
+      config:
+        configmap:
+          source: "{{ .context.rendered_name }}-config"
+    services:
+      default:
+        type: ClusterIP
+        ports:
+          http: {{ .infra.port }}
