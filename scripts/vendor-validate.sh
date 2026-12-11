@@ -152,6 +152,11 @@
 #                             --python-version <x.y> requirements.in
 #                         writes, requirements.in pinning cfn-lint, jsonschema
 #                         and referencing with ==
+#   helm                  the version and, per architecture, the SHA-256 in
+#                         get.helm.sh's helm-v<version>-linux-<arch>.tar.gz.sha256sum
+#   compose_spec          a commit of compose-spec/compose-spec and the SHA-256
+#                         of codeload.github.com's tar.gz of it; the schema read
+#                         is schema/compose-spec.json in it
 #   arm_schemas           a commit of Azure/azure-resource-manager-schemas and
 #                         the SHA-256 of codeload.github.com's tar.gz of it
 #   providers             one entry per version that a version constraint in the
@@ -201,7 +206,8 @@ USAGE
                each cached validator answers its pinned version, that the
                Azure Resource Manager check refuses each fault it exists
                for, by its finding id, and passes a clean template, and that
-               tofu, cfn-lint and that check, run over a rendered boundary,
+               tofu, cfn-lint, helm, that check and the Compose Specification
+               check, run over a rendered boundary,
                each name a fault planted there by its finding id and the
                entity version it belongs to, the id holding across runs and
                line moves, cfn-lint's even where the template tells cfn-lint
@@ -226,8 +232,8 @@ USAGE
   (default: the remote the checked-out branch tracks, else origin).
 
 THE GATE'S OWN FILES (--staged; runs first)
-  This script, scripts/vendor-validate-arm.py and the libraries in
-  scripts/lib/ it sources are the gate. --staged refuses, naming each, a file
+  This script, scripts/vendor-validate-arm.py, scripts/vendor-validate-compose.py
+  and the libraries in scripts/lib/ it sources are the gate. --staged refuses, naming each, a file
   of the gate whose working tree differs from the index, before any other
   rule runs: bash runs this script and its libraries as the checkout holds
   them, so a change not staged would judge the commit by rules the commit
@@ -412,9 +418,10 @@ THE ROUTES (--staged, --all, over each boundary a build renders)
 
 THE VALIDATORS
   scripts/vendor-validators.json pins each validator: OpenTofu by version and
-  the SHA-256 of its release archive per architecture; cfn-lint, jsonschema
-  and referencing with every dependency, hash-locked; the Azure Resource
-  Manager schemas by commit and archive SHA-256; and every Terraform provider
+  the SHA-256 of its release archive per architecture; Helm the same;
+  cfn-lint, jsonschema and referencing with every dependency, hash-locked;
+  the Azure Resource Manager schemas and the Compose Specification schema, each
+  by commit and archive SHA-256; and every Terraform provider
   version a constraint in the catalog, or in a module a Recipe sources,
   selects, each by the checksum registry.opentofu.org gives for its archive
   (zh) per architecture. aggrega_min_version is the oldest aggrega release
@@ -432,6 +439,11 @@ THE VALIDATORS
   needs curl, sha256sum, tar, unzip and python3 with its venv module. Each pin
   file's cache is a directory of its own; one no pin file names any more can
   be removed by hand.
+
+  The Compose Specification check, scripts/vendor-validate-compose.py, runs with
+  the cache's Python, whose jsonschema (draft 2020-12) holds the Compose
+  Specification's own schema, compose-spec.json, to each file: no aggrega code
+  reads the file the check judges. Its header holds its finding ids.
 
   The Azure Resource Manager check, scripts/vendor-validate-arm.py, runs with
   the cache's Python over the cached schemas: the template syntax Microsoft
@@ -461,12 +473,23 @@ THE VALIDATORS
               of the template with every such key set aside, each named on
               standard error, so that configuration takes no effect.
     arm       <boundary>/arm/arm-template.json, by the check above.
+    compose   <boundary>/compose/docker-compose.yaml, by the Compose
+              Specification check above; every violation of the schema is a
+              finding.
+    helm      the manifests <boundary>/helm/*.yaml. The helm provider renders
+              Kubernetes manifests, not a chart, so they are set as the
+              templates of a chart of their own, and helm lint --strict runs
+              over it with the cached helm: it renders every template and
+              reads what it renders as YAML. An error is a finding, and so is
+              a warning, which --strict makes an error; its recommendations
+              (an icon) are not. A manifest holding a literal {{ is read by
+              helm as a template, and is a finding when helm cannot render it.
     route     the root configuration <boundary>/terraform/aggrega.modules.tf
               and the artifacts its routes name, by THE ROUTES above, with
               the cached tofu.
 
   A form that requires the validators requires, before it runs any: the cache
-  primed for this pin file; the cached tofu and cfn-lint answering their
+  primed for this pin file; the cached tofu, cfn-lint and helm answering their
   pinned versions; and an aggrega binary at aggrega_min_version or later, its
   version read from aggrega version -o json. Only the binary's leading X.Y.Z
   counts: a build between releases, 0.10.0-41-g697285c71-dirty, counts as
@@ -493,6 +516,13 @@ FINDINGS
                 route|Unreadable template|terraform/modules/app/app.conf
     arm       the check's keyword; <template path>/<symbolic name>/
               <property path>, as its header gives.
+    compose   the JSON Schema keyword that refused the value; <file path>/
+              <path to the value>, a property a keyword names added:
+                compose|unevaluatedProperties|compose/docker-compose.yaml/
+                  services/app/imagee
+    helm      the level, error or warning; the template, relative to the
+              chart, and helm's message with its line numbers left out:
+                helm|error|templates/app-deployment.yaml/unable to parse YAML
   Each finding is attributed to the catalog entity version that rendered
   it, <kind>/<capability>/<name>@<version> (recipe/terraform/server-ecs@1.1.0),
   through the provenance the build stamps, which names <name>:<version>:
@@ -503,6 +533,10 @@ FINDINGS
                     of the root configuration, and a route's, takes the
                     provenance of the directory the block's source names
     cloudformation  the resource's Metadata, aggrega.ai/provenance
+    compose         the label aggrega.ai/recipe-uri of the service the
+                    finding lies in, services/<name>/
+    helm            the annotation aggrega.ai/recipe-uri of the manifest the
+                    finding names, templates/<file>
     arm             the metadata, aggrega.ai/provenance, of the template's
                     resource the address names first, a nested deployment
                     carrying it for everything inside it
@@ -514,9 +548,10 @@ FINDINGS
 
 THE FIXTURES (--staged, --all)
   A fixture is a workspace of its own at proofs/<target>/<group>/, its
-  target one of arm, cloudformation, terraform-aws, terraform-azurerm,
-  terraform-google and terraform-cloudflare, its group naming what it
-  proves: baseline holds one instance of the newest version of each cloud
+  target one of arm, cloudformation, compose, helm, terraform-aws,
+  terraform-azurerm, terraform-google and terraform-cloudflare, its group
+  naming what it
+  proves: baseline holds one instance of a version of each cloud
   Recipe for its target, with a FeatureRecipe attached where a Recipe's
   slot asks for one. It holds:
     .aggrega-config.yaml   workspace.catalog_dirs naming ./catalog first
@@ -585,7 +620,8 @@ WHAT A COMMIT SELECTS (--staged)
       it;
     - a path in a fixture selects that fixture;
     - scripts/vendor-validators.json, and the files this script runs
-      (itself, scripts/vendor-validate-arm.py and the libraries in
+      (itself, scripts/vendor-validate-arm.py,
+      scripts/vendor-validate-compose.py and the libraries in
       scripts/lib/ it sources), select every fixture and run --self-test
       as the index holds them;
     - .cfnlintrc.yaml selects every cloudformation fixture, and runs THE
@@ -593,7 +629,9 @@ WHAT A COMMIT SELECTS (--staged)
     - scripts/vendor-validators-known-findings.json selects each fixture
       reaching the entity version an entry it adds or removes names.
   A Recipe or FeatureRecipe version directory for arm, cloudformation or
-  terraform that the commit changes and no fixture builds — recorded by no
+  terraform (not compose or helm: their fixtures prove what they build, and no
+  Recipe of either target is required to have one) that the commit changes and
+  no fixture builds — recorded by no
   lock but a negative Release's, which halts before any validator runs — is
   refused, naming it, since no validator would judge it: build it in a
   fixture. A commit selecting nothing passes once the rules above hold,
@@ -703,18 +741,19 @@ KNOWN_FINDINGS="scripts/vendor-validators-known-findings.json"
 PROOFS="proofs"
 # The targets a fixture directory is named for, and the capabilities whose
 # Recipes and FeatureRecipes a fixture must reach when a commit changes them.
-FIXTURE_TARGETS=" arm cloudformation terraform-aws terraform-azurerm terraform-google terraform-cloudflare "
+FIXTURE_TARGETS=" arm cloudformation compose helm terraform-aws terraform-azurerm terraform-google terraform-cloudflare "
 CLOUD_CAPABILITIES=" arm cloudformation terraform "
 # The files this script runs: itself, the Azure Resource Manager check and the
 # libraries it sources. A commit changing one runs the staged copy's --self-test
 # and every fixture.
-GATE_SCRIPTS=" scripts/vendor-validate.sh scripts/vendor-validate-arm.py scripts/lib/catalog-entities.sh scripts/lib/published-branch.sh scripts/lib/bounded-jobs.sh "
+GATE_SCRIPTS=" scripts/vendor-validate.sh scripts/vendor-validate-arm.py scripts/vendor-validate-compose.py scripts/lib/catalog-entities.sh scripts/lib/published-branch.sh scripts/lib/bounded-jobs.sh "
 # What the gate copies out of the index to build in.
 MATERIALIZED=("$CATALOG_ROOT" "$PROOFS" scripts "$CFNLINTRC")
 PRIME_CMD="$HERE/vendor-validate.sh --prime"
 # The Azure Resource Manager check: this checkout's, until materialize names the
 # copy the index holds.
 ARM_CHECK="$HERE/vendor-validate-arm.py"
+COMPOSE_CHECK="$HERE/vendor-validate-compose.py"
 TMP="$(mktemp -d)" || exit 3
 # stop_builds — stops every build still running beside the run and waits for each
 # to end, so that none outlives the run or writes into its temporary directory
@@ -1636,10 +1675,15 @@ for line in lines:
     m = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s\\;]+)", line)
     if m:
         pinned[m.group(1).lower()] = m.group(2)
-for name in ("cfn-lint", "jsonschema", "referencing"):
+for name in ("cfn-lint", "jsonschema", "referencing", "pyyaml"):
     if name not in pinned:
         fail(f"python_requirements pins no {name}")
     rows.append(("python", name, pinned[name]))
+helm = [hexdigits(f"helm.sha256.{a}", get(pins, "helm", "sha256", a), 64) for a in ARCHES]
+rows.append(("helm", version("helm.version", get(pins, "helm", "version")), pick(helm)))
+rows.append(("compose_spec",
+             hexdigits("compose_spec.commit", get(pins, "compose_spec", "commit"), 40),
+             hexdigits("compose_spec.archive_sha256", get(pins, "compose_spec", "archive_sha256"), 64)))
 rows.append(("arm_schemas",
              hexdigits("arm_schemas.commit", get(pins, "arm_schemas", "commit"), 40),
              hexdigits("arm_schemas.archive_sha256", get(pins, "arm_schemas", "archive_sha256"), 64)))
@@ -1673,6 +1717,8 @@ load_pins() {
       opentofu) PIN_TOFU_VERSION="$a"; PIN_TOFU_SHA256="$b" ;;
       python) PIN_PYTHON[$a]="$b" ;;
       arm_schemas) PIN_ARM_COMMIT="$a"; PIN_ARM_SHA256="$b" ;;
+      helm) PIN_HELM_VERSION="$a"; PIN_HELM_SHA256="$b" ;;
+      compose_spec) PIN_COMPOSE_COMMIT="$a"; PIN_COMPOSE_SHA256="$b" ;;
       provider) PIN_PROVIDERS+=("$a $b $c") ;;
     esac
   done <<<"$out"
@@ -1683,6 +1729,12 @@ tofu_version() {
   [ -x "$1" ] || return 0
   "$1" version -json 2>/dev/null |
     python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("terraform_version", ""))' 2>/dev/null
+}
+
+# helm_version HELM — the version HELM answers, or nothing.
+helm_version() {
+  [ -x "$1" ] || return 0
+  "$1" version --template '{{.Version}}' 2>/dev/null | awk 'NR == 1 { sub(/^v/, ""); print }'
 }
 
 # cfn_lint_version CFN_LINT — the version CFN_LINT answers, or nothing.
@@ -1714,8 +1766,19 @@ arm_check() {
   (cd -- "$dir" && "$CACHE_DIR/venv/bin/python" -I "$ARM_CHECK" "$CACHE_DIR/arm-schemas/schemas" "$@")
 }
 
+# compose_check DIR FILE... — runs the Compose Specification check (COMPOSE_CHECK)
+# with the cache's Python over the cached schema on each FILE, a path relative to
+# DIR: the path every finding's id carries. Exits as the check does: 0 no
+# finding, 1 findings, 2 a usage error, 3 no verdict.
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+compose_check() {
+  local dir="$1"
+  shift
+  (cd -- "$dir" && "$CACHE_DIR/venv/bin/python" -I "$COMPOSE_CHECK" "$CACHE_DIR/compose-spec/compose-spec.json" "$@")
+}
+
 # cache_causes — adds to CAUSES what the cache lacks: a mark that it is primed for
-# this pin file, and a tofu and a cfn-lint answering their pinned versions.
+# this pin file, and a tofu, a cfn-lint and a helm answering their pinned versions.
 cache_causes() {
   local mark got
   local -a others=()
@@ -1739,6 +1802,9 @@ cache_causes() {
   got="$(cfn_lint_version "$CACHE_DIR/venv/bin/cfn-lint")"
   [ "$got" = "${PIN_PYTHON[cfn-lint]}" ] ||
     CAUSES+=("the cached cfn-lint ($CACHE_DIR/venv/bin/cfn-lint) answers ${got:-no version}, not the pinned ${PIN_PYTHON[cfn-lint]}. Prime again: $PRIME_CMD")
+  got="$(helm_version "$CACHE_DIR/helm/helm")"
+  [ "$got" = "$PIN_HELM_VERSION" ] ||
+    CAUSES+=("the cached helm ($CACHE_DIR/helm/helm) answers ${got:-no version}, not the pinned $PIN_HELM_VERSION. Prime again: $PRIME_CMD")
 }
 
 # Reads aggrega version -o json on standard input and prints ok, low or
@@ -2045,6 +2111,73 @@ def arm():
         findings.add((ident, prov or "-", one_line(f"arm: {message}")))
     return findings
 
+# compose: the check's lines are <id> TAB <provenance> TAB <message>, then the
+# count of them; the provenance is the check's, read off the service's label.
+def compose():
+    template, output, status = sys.argv[3], sys.argv[4], sys.argv[5]
+    try:
+        with open(output, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        no_verdict(f"the Compose Specification check's output cannot be read ({e})")
+    m = re.fullmatch(r"([0-9]+) finding\(s\)", lines[-1]) if lines else None
+    if not m or int(m.group(1)) != len(lines) - 1 or status != ("1" if lines[:-1] else "0"):
+        no_verdict(f"the Compose Specification check on {template} (exit {status}) gave no reading ending in its count of findings")
+    findings = set()
+    for line in lines[:-1]:
+        parts = line.split("\t", 2)
+        if len(parts) != 3 or not parts[0].startswith("compose|") or parts[0].count("|") < 2:
+            no_verdict(f"the Compose Specification check wrote a line that is no finding: {one_line(line)}")
+        findings.add((parts[0], uri(parts[1]) or "-", one_line(f"compose: {parts[2]}")))
+    return findings
+
+# helm: helm lint's lines. An ERROR line, and a WARNING line, which --strict makes
+# an error, is a finding; an INFO line is a recommendation. A line names the
+# template it lies in as templates/<file>, and the manifest that file holds
+# carries the Recipe's provenance in its annotations.
+HELM_LINE = re.compile(r"\[(ERROR|WARNING|INFO)\]\s*(.*)")
+HELM_PROVENANCE = re.compile(r"^\s*aggrega\.ai/recipe-uri:\s*(\S+)\s*$")
+
+def helm():
+    work, status = sys.argv[3], sys.argv[4]
+    out = os.path.join(work, "helm.out")
+    try:
+        with open(out, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError as e:
+        no_verdict(f"helm lint's output cannot be read ({e})")
+    findings, levels = set(), 0
+    for line in text.splitlines():
+        m = HELM_LINE.match(line)
+        if not m or m.group(1) == "INFO":
+            continue
+        level, detail = m.group(1), m.group(2)
+        levels += 1
+        named = re.search(r"templates/[^\s:\"']+\.ya?ml", detail)
+        rel = named.group(0) if named else ""
+        prov = None
+        if rel.endswith((".yaml", ".yml")):
+            try:
+                with open(os.path.join(work, "chart", rel), encoding="utf-8") as f:
+                    for row in f:
+                        pm = HELM_PROVENANCE.match(row)
+                        if pm:
+                            prov = uri(pm.group(1).strip("\"'"))
+                            break
+            except (OSError, UnicodeDecodeError):
+                prov = None
+        # No id carries a line number or a path of this machine.
+        rest = one_line(detail[len(rel):] if detail.startswith(rel) else detail).replace(work, "")
+        rest = re.sub(r"\bline [0-9]+\b", "line", rest)
+        rest = re.sub(r":[0-9]+(:[0-9]+)?\b", "", rest).strip(" :")
+        ident = f"helm|{level.lower()}|{rel or 'chart'}/{rest}"
+        message = one_line(f"helm lint: {detail}").replace(work + os.sep, "")
+        findings.add((ident, prov or "-", message))
+    if (status != "0") != (levels > 0):
+        tail_lines = " ".join(text.splitlines()[-3:])
+        no_verdict(f"helm lint exited {status}, which its {levels} error(s) and warning(s) do not account for: {one_line(tail_lines)}")
+    return findings
+
 # route: each module block of the root, its directory and its config, read off
 # its config line as JSON. A config line naming a route that is not JSON gives
 # no verdict, rather than leaving the route unread.
@@ -2151,7 +2284,7 @@ def route():
                               one_line(f"{said}, and tofu cannot read it with templatefile against the uses config carries: {detail}")))
     return findings
 
-findings = {"tofu": tofu, "cfn-lint": cfn_lint, "arm": arm, "route": route}[mode]()
+findings = {"tofu": tofu, "cfn-lint": cfn_lint, "arm": arm, "compose": compose, "helm": helm, "route": route}[mode]()
 for finding in sorted(findings):
     print("\t".join(finding))
 END_OF_PYTHON
@@ -2394,6 +2527,48 @@ arm_findings() {
       no_verdict "the Azure Resource Manager check gives no verdict on $boundary/$template (exit $rc): $why" ;;
   esac
   read_findings "$tree" arm arm "$boundary" "$template" "$work/arm.out" "$rc"
+}
+
+# compose_findings TREE BOUNDARY — the Compose Specification check on the Compose
+# file BOUNDARY holds; prints its findings attributed through TREE's catalog.
+# shellcheck disable=SC2329 # called by name, as a fixture's check calls it
+compose_findings() {
+  local tree="$1" boundary="$2" file="compose/docker-compose.yaml" work why rc=0
+  [ -d "$boundary/compose" ] || return 2
+  [ -f "$boundary/$file" ] ||
+    no_verdict "$boundary/compose holds no docker-compose.yaml, the file the compose provider renders, so the Compose Specification check has no file to read"
+  work="$(mktemp -d "$TMP/compose.XXXXXX")" || no_verdict "cannot make a directory in $TMP"
+  compose_check "$boundary" "$file" >"$work/compose.out" 2>"$work/compose.err" || rc=$?
+  case "$rc" in
+    0 | 1) ;;
+    *)
+      why="$(tail -n 3 "$work/compose.err" | tr '\n' ' ')"
+      [ -z "${TREE:-}" ] || why="${why//"$TREE/scripts/vendor-validate.sh"/"$HERE/vendor-validate.sh"}"
+      no_verdict "the Compose Specification check gives no verdict on $boundary/$file (exit $rc): $why" ;;
+  esac
+  read_findings "$tree" compose compose "$boundary" "$file" "$work/compose.out" "$rc"
+}
+
+# helm_findings TREE BOUNDARY — helm lint --strict on the manifests BOUNDARY
+# holds, set as the templates of a chart of its own, since the helm provider
+# renders Kubernetes manifests and no chart; helm renders every one, and a
+# manifest it cannot render or read as YAML is a finding. Prints its findings
+# attributed through TREE's catalog.
+# shellcheck disable=SC2329 # called by name, as a fixture's check calls it
+helm_findings() {
+  local tree="$1" boundary="$2" work rc=0 manifests
+  [ -d "$boundary/helm" ] || return 2
+  manifests="$(find "$boundary/helm" -maxdepth 1 -type f \( -name '*.yaml' -o -name '*.yml' \) | wc -l)"
+  [ "$manifests" -gt 0 ] ||
+    no_verdict "$boundary/helm holds no manifest, the files the helm provider renders, so helm has nothing to lint"
+  work="$(mktemp -d "$TMP/helm.XXXXXX")" || no_verdict "cannot make a directory in $TMP"
+  mkdir -p "$work/chart/templates" || no_verdict "cannot make a directory in $work"
+  printf 'apiVersion: v2\nname: boundary\nversion: 0.0.0\n' >"$work/chart/Chart.yaml" || no_verdict "cannot write $work/chart/Chart.yaml"
+  cp -- "$boundary"/helm/*.y*ml "$work/chart/templates/" || no_verdict "cannot copy $boundary/helm to $work"
+  (cd -- "$work" && env -i PATH="$PATH" HOME="$work" LANG=C.UTF-8 \
+    HELM_CACHE_HOME="$work/cache" HELM_CONFIG_HOME="$work/config" HELM_DATA_HOME="$work/data" \
+    "$CACHE_DIR/helm/helm" lint --strict chart) </dev/null >"$work/helm.out" 2>"$work/helm.err" || rc=$?
+  read_findings "$tree" helm helm "$boundary" "$work" "$rc"
 }
 
 # --- the fixtures ----------------------------------------------------------------
@@ -2695,9 +2870,9 @@ PY_KNOWN="$(cat <<'END_OF_PYTHON'
 import json, re, sys
 
 path = sys.argv[1]
-ENTITY = re.compile(r"(recipe|featurerecipe)/(arm|cloudformation|terraform)/[A-Za-z0-9][A-Za-z0-9._-]*")
+ENTITY = re.compile(r"(recipe|featurerecipe)/(arm|cloudformation|compose|helm|terraform)/[A-Za-z0-9][A-Za-z0-9._-]*")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?")
-IDENT = re.compile(r"(tofu|cfn-lint|arm)\|[^|\t\r\n]+\|[^\t\r\n]+")
+IDENT = re.compile(r"(tofu|cfn-lint|arm|helm|compose)\|[^|\t\r\n]+\|[^\t\r\n]+")
 KEYS = ("entity", "version", "id", "reason")
 
 def bad(why):
@@ -2825,6 +3000,7 @@ materialize() {
   printf '{}\n' >"$TMP/aggrega-config.yaml" || no_verdict "cannot write $TMP/aggrega-config.yaml"
   PIN_FILE="$TREE/$PIN_REL"
   ARM_CHECK="$TREE/scripts/vendor-validate-arm.py"
+  COMPOSE_CHECK="$TREE/scripts/vendor-validate-compose.py"
 }
 
 # staged_self_test — runs --self-test as the index holds this script and its pin
@@ -2910,7 +3086,7 @@ boundary_findings() {
   for b in "$tree/$fx/dist"/*/; do
     [ -d "$b" ] || continue
     b="${b%/}"
-    for runner in tofu_findings route_findings cfn_lint_findings arm_findings; do
+    for runner in tofu_findings route_findings cfn_lint_findings arm_findings compose_findings helm_findings; do
       rc=0
       out="$("$runner" "$tree" "$b")" || rc=$?
       case "$rc" in
@@ -3167,7 +3343,7 @@ prime() {
 
   rm -rf -- "$CACHE_DIR"
   downloads="$CACHE_DIR/downloads"
-  mkdir -p "$downloads" "$CACHE_DIR/opentofu" "$CACHE_DIR/arm-schemas" || prime_fail "cannot make $CACHE_DIR"
+  mkdir -p "$downloads" "$CACHE_DIR/opentofu" "$CACHE_DIR/helm" "$CACHE_DIR/compose-spec" "$CACHE_DIR/arm-schemas" || prime_fail "cannot make $CACHE_DIR"
 
   echo "$ME: OpenTofu $PIN_TOFU_VERSION (linux_$arch)"
   fetch_verified "OpenTofu $PIN_TOFU_VERSION (linux_$arch)" \
@@ -3176,6 +3352,23 @@ prime() {
   { tar -xzf "$downloads/opentofu.tar.gz" -C "$CACHE_DIR/opentofu" tofu && [ -x "$CACHE_DIR/opentofu/tofu" ]; } ||
     prime_fail "OpenTofu $PIN_TOFU_VERSION: its archive holds no tofu to unpack"
   rm -f -- "$downloads/opentofu.tar.gz"
+
+  echo "$ME: Helm $PIN_HELM_VERSION (linux_$arch)"
+  fetch_verified "Helm $PIN_HELM_VERSION (linux_$arch)" \
+    "https://get.helm.sh/helm-v$PIN_HELM_VERSION-linux-$arch.tar.gz" \
+    "$PIN_HELM_SHA256" "$downloads/helm.tar.gz"
+  { tar -xzf "$downloads/helm.tar.gz" -C "$CACHE_DIR/helm" --strip-components=1 "linux-$arch/helm" && [ -x "$CACHE_DIR/helm/helm" ]; } ||
+    prime_fail "Helm $PIN_HELM_VERSION: its archive holds no helm to unpack"
+  rm -f -- "$downloads/helm.tar.gz"
+
+  echo "$ME: the Compose Specification schema at $PIN_COMPOSE_COMMIT"
+  fetch_verified "the Compose Specification schema at $PIN_COMPOSE_COMMIT" \
+    "https://codeload.github.com/compose-spec/compose-spec/tar.gz/$PIN_COMPOSE_COMMIT" \
+    "$PIN_COMPOSE_SHA256" "$downloads/compose-spec.tar.gz"
+  { tar -xzf "$downloads/compose-spec.tar.gz" -C "$CACHE_DIR/compose-spec" --strip-components=2 \
+    "compose-spec-$PIN_COMPOSE_COMMIT/schema/compose-spec.json" && [ -f "$CACHE_DIR/compose-spec/compose-spec.json" ]; } ||
+    prime_fail "the Compose Specification schema at $PIN_COMPOSE_COMMIT: the archive holds no schema/compose-spec.json to unpack"
+  rm -f -- "$downloads/compose-spec.tar.gz"
 
   echo "$ME: the Azure Resource Manager schemas at $PIN_ARM_COMMIT"
   fetch_verified "the Azure Resource Manager schemas at $PIN_ARM_COMMIT" \
@@ -3275,6 +3468,7 @@ ST_CASES=(
   st_primed_for_another_pin_file
   st_cached_tofu_other_version
   st_cached_cfn_lint_other_version
+  st_cached_helm_other_version
   st_tofu_on_path_unused
   st_binary_missing
   st_binary_below_minimum
@@ -3320,6 +3514,17 @@ ST_CASES=(
   st_cfn_lint_resource_ignore
   st_cfn_lint_template_ignore
   st_arm_boundary_attributed
+  st_compose_clean
+  st_compose_unknown_key
+  st_compose_wrong_type
+  st_compose_not_yaml
+  st_compose_schema_missing
+  st_compose_file_absolute
+  st_helm_clean
+  st_helm_selector_missing
+  st_helm_not_yaml
+  st_helm_id_stable
+  st_helm_no_manifest
 )
 # The container Recipe every scratch repository carries.
 ST_RECIPE="$TF_RECIPES/probe-service/1.0.0"
@@ -3520,6 +3725,11 @@ END_OF_STUB
 )"
   printf '%s\n' "${text//@VERSION@/$2}" >"$1" && chmod +x "$1"
 }
+# st_stub_helm FILE VERSION — a helm answering VERSION, as v<VERSION>, to version.
+# shellcheck disable=SC2329 # called from st_cache, which the cases call
+st_stub_helm() {
+  printf '#!/bin/sh\nprintf %s\n' "'v$2\\n'" >"$1" && chmod +x "$1"
+}
 # st_stub_python FILE — a Python that is the python3 on PATH.
 # shellcheck disable=SC2329 # called from st_cache, which the cases call
 st_stub_python() {
@@ -3597,8 +3807,9 @@ st_untimed() {
 # shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
 st_cache() {
   local dir="$1/.cache/aggrega/vendor-validators/${4:-$PIN_DIGEST}"
-  mkdir -p "$dir/opentofu" "$dir/venv/bin" &&
+  mkdir -p "$dir/opentofu" "$dir/helm" "$dir/venv/bin" &&
     st_stub_tofu "$dir/opentofu/tofu" "$2" &&
+    st_stub_helm "$dir/helm/helm" "${5:-$PIN_HELM_VERSION}" &&
     st_stub_cfn_lint "$dir/venv/bin/cfn-lint" "$3" &&
     st_stub_python "$dir/venv/bin/python" &&
     printf '%s\n' "${4:-$PIN_DIGEST}" >"$dir/primed"
@@ -4026,6 +4237,15 @@ st_cached_cfn_lint_other_version() {
 }
 
 # shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_cached_helm_other_version() {
+  local home="$ST_ROOT/home-$((ST_N + 1))"
+  { st_repo && st_cache "$home" "$PIN_TOFU_VERSION" "${PIN_PYTHON[cfn-lint]}" "" 0.0.0; } || { st_broken "make a cache"; return; }
+  st_run --all HOME="$home" AGGREGA_BIN="$ST_ROOT/bin/aggrega-at-minimum"
+  st_caught "a cached helm at another version" 3 \
+    "cached helm" "answers 0.0.0" "$ST_REPO/scripts/vendor-validate.sh --prime"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
 st_tofu_on_path_unused() {
   local home="$ST_ROOT/home-$((ST_N + 1))"
   { st_repo && st_cache "$home" "$PIN_TOFU_VERSION" "${PIN_PYTHON[cfn-lint]}"; } || { st_broken "make a cache"; return; }
@@ -4117,7 +4337,9 @@ st_validators_answer_pins() {
   got="$(cfn_lint_version "$CACHE_DIR/venv/bin/cfn-lint")"
   want="${PIN_PYTHON[cfn-lint]}"
   [ "$got" = "$want" ] || wrong+=("cfn-lint answers '${got}', not $want")
-  for name in jsonschema referencing; do
+  got="$(helm_version "$CACHE_DIR/helm/helm")"
+  [ "$got" = "$PIN_HELM_VERSION" ] || wrong+=("helm answers '${got}', not $PIN_HELM_VERSION")
+  for name in jsonschema referencing pyyaml; do
     got="$(python_package_version "$CACHE_DIR/venv/bin/python" "$name")"
     want="${PIN_PYTHON[$name]}"
     [ "$got" = "$want" ] || wrong+=("$name answers '${got}', not $want")
@@ -4128,7 +4350,7 @@ st_validators_answer_pins() {
     ST_RC=1
     ST_OUT="$(printf '%s\n' "${wrong[@]}")"
   fi
-  st_passed "each cached validator answers its pinned version: tofu $PIN_TOFU_VERSION, cfn-lint ${PIN_PYTHON[cfn-lint]}, jsonschema ${PIN_PYTHON[jsonschema]}, referencing ${PIN_PYTHON[referencing]}"
+  st_passed "each cached validator answers its pinned version: tofu $PIN_TOFU_VERSION, helm $PIN_HELM_VERSION, cfn-lint ${PIN_PYTHON[cfn-lint]}, jsonschema ${PIN_PYTHON[jsonschema]}, referencing ${PIN_PYTHON[referencing]}"
 }
 
 # The Azure Resource Manager check, run by arm_check: the cache's Python over the
@@ -4702,7 +4924,10 @@ st_tree() {
   local c="$ST_TREE/$CATALOG_ROOT"
   mkdir -p "$c/recipe/terraform/probe-app/1.0.0" "$c/feature-recipe/terraform/probe-password/1.0.0" \
     "$c/recipe/cloudformation/probe-queue/1.0.0" "$c/recipe/arm/example-app/1.0.0" \
-    "$c/recipe/cloudformation/probe-twice/1.0.0" "$c/feature-recipe/cloudformation/probe-twice/1.0.0" &&
+    "$c/recipe/cloudformation/probe-twice/1.0.0" "$c/feature-recipe/cloudformation/probe-twice/1.0.0" \
+    "$c/recipe/compose/probe-web/1.0.0" "$c/recipe/helm/probe-web/1.0.0" &&
+    st_entity Recipe probe-web compose >"$c/recipe/compose/probe-web/1.0.0/recipe.yaml" &&
+    st_entity Recipe probe-web helm >"$c/recipe/helm/probe-web/1.0.0/recipe.yaml" &&
     st_entity Recipe probe-app terraform >"$c/recipe/terraform/probe-app/1.0.0/recipe.yaml" &&
     st_entity FeatureRecipe probe-password terraform >"$c/feature-recipe/terraform/probe-password/1.0.0/recipe.yaml" &&
     st_entity Recipe probe-queue cloudformation >"$c/recipe/cloudformation/probe-queue/1.0.0/recipe.yaml" &&
@@ -5106,6 +5331,179 @@ st_arm_boundary_attributed() {
   st_found "a fault in a rendered Azure Resource Manager template, attributed through its nested deployment's metadata" \
     "arm|type|arm/arm-template.json/module/properties/template/resources/app/properties/configuration/ingress/targetPort" \
     "recipe/arm/example-app@1.0.0"
+}
+
+# The Compose Specification check and helm lint, run over a rendered boundary as
+# a fixture's check runs them.
+
+# st_compose_file BOUNDARY — a clean Compose file as the compose provider renders
+# one: a service carrying the provenance label.
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+st_compose_file() {
+  mkdir -p "$1/compose" || return 1
+  cat >"$1/compose/docker-compose.yaml" <<'END_OF_COMPOSE'
+services:
+  web:
+    image: registry.example.com/web:1.0.0
+    environment:
+      MODE: production
+    labels:
+      aggrega.ai/recipe-uri: probe-web:1.0.0
+    networks:
+      - main
+networks:
+  main: {}
+END_OF_COMPOSE
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_compose_clean() {
+  { st_tree && st_boundary && st_compose_file "$ST_BOUNDARY"; } || { st_broken "write a Compose file"; return; }
+  st_findings compose_findings
+  if [ "$ST_RC" -eq 0 ] && [ -z "$ST_OUT" ]; then
+    printf '  passed  %s\n' "a Compose file the Compose Specification accepts"
+    return
+  fi
+  ST_OUT="$ST_OUT${ST_ERR:+$'\n'$ST_ERR}"
+  st_failed "a Compose file the Compose Specification accepts" "exit 0 and no finding"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_compose_unknown_key() {
+  { st_tree && st_boundary && st_compose_file "$ST_BOUNDARY" &&
+    sed -i 's/^    image: /    imagee: /' "$ST_BOUNDARY/compose/docker-compose.yaml"; } ||
+    { st_broken "write a Compose file"; return; }
+  st_findings compose_findings
+  st_found "a key the Compose Specification does not declare on a service, attributed through the service's label" \
+    "compose|unevaluatedProperties|compose/docker-compose.yaml/services/web/imagee" "recipe/compose/probe-web@1.0.0"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_compose_wrong_type() {
+  { st_tree && st_boundary && st_compose_file "$ST_BOUNDARY" &&
+    sed -i 's/^    image: .*$/    image: [registry.example.com]/' "$ST_BOUNDARY/compose/docker-compose.yaml"; } ||
+    { st_broken "write a Compose file"; return; }
+  st_findings compose_findings
+  st_found "a value of the wrong type on a service, caught by the Compose Specification" \
+    "compose|type|compose/docker-compose.yaml/services/web/image" "recipe/compose/probe-web@1.0.0"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_compose_not_yaml() {
+  { st_tree && st_boundary && st_compose_file "$ST_BOUNDARY" &&
+    printf 'services: [\n' >"$ST_BOUNDARY/compose/docker-compose.yaml"; } ||
+    { st_broken "write a Compose file"; return; }
+  st_findings compose_findings
+  st_found "a Compose file that is not YAML, attributed to none" "compose|yaml|compose/docker-compose.yaml" "-"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_compose_schema_missing() {
+  local dir="$ST_ROOT/compose-no-schema"
+  { mkdir -p "$dir" && st_compose_file "$dir"; } || { st_broken "write a Compose file"; return; }
+  ST_RC=0
+  ST_OUT="$(cd -- "$dir" && "$CACHE_DIR/venv/bin/python" -I "$HERE/vendor-validate-compose.py" \
+    "$dir/no-schema.json" compose/docker-compose.yaml 2>&1)" || ST_RC=$?
+  st_caught "the Compose Specification check with no schema in the cache" 3 "$PRIME_CMD"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_compose_file_absolute() {
+  { st_boundary && st_compose_file "$ST_BOUNDARY"; } || { st_broken "write a Compose file"; return; }
+  ST_RC=0
+  ST_OUT="$(compose_check "$ST_BOUNDARY" "$ST_BOUNDARY/compose/docker-compose.yaml" 2>&1)" || ST_RC=$?
+  st_caught "a Compose file named by an absolute path, which a finding's id would carry" 2 \
+    "$ST_BOUNDARY/compose/docker-compose.yaml" "relative to"
+}
+
+# st_helm_manifests BOUNDARY — clean manifests as the helm provider renders them:
+# a Deployment carrying the provenance annotation.
+# shellcheck disable=SC2329 # called from the cases, which run by name from ST_CASES
+st_helm_manifests() {
+  mkdir -p "$1/helm" || return 1
+  cat >"$1/helm/web-deployment.yaml" <<'END_OF_MANIFEST'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+  annotations:
+    aggrega.ai/recipe-uri: probe-web:1.0.0
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: main
+          image: registry.example.com/web:1.0.0
+END_OF_MANIFEST
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_helm_clean() {
+  { st_tree && st_boundary && st_helm_manifests "$ST_BOUNDARY"; } || { st_broken "write manifests"; return; }
+  st_findings helm_findings
+  if [ "$ST_RC" -eq 0 ] && [ -z "$ST_OUT" ]; then
+    printf '  passed  %s\n' "manifests helm lint --strict accepts"
+    return
+  fi
+  ST_OUT="$ST_OUT${ST_ERR:+$'\n'$ST_ERR}"
+  st_failed "manifests helm lint --strict accepts" "exit 0 and no finding"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_helm_selector_missing() {
+  { st_tree && st_boundary && st_helm_manifests "$ST_BOUNDARY" &&
+    sed -i '/^  selector:$/,/^      app: web$/d' "$ST_BOUNDARY/helm/web-deployment.yaml"; } ||
+    { st_broken "write manifests"; return; }
+  st_findings helm_findings
+  st_found "a Deployment with no selector, caught by helm lint and attributed through its annotation" \
+    'helm|error|templates/web-deployment.yaml/a Deployment must contain matchLabels or matchExpressions, and "web" does not' \
+    "recipe/helm/probe-web@1.0.0"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_helm_not_yaml() {
+  { st_tree && st_boundary && st_helm_manifests "$ST_BOUNDARY" &&
+    sed -i 's/^kind: Deployment$/kind Deployment/' "$ST_BOUNDARY/helm/web-deployment.yaml"; } ||
+    { st_broken "write manifests"; return; }
+  st_findings helm_findings
+  st_found "a manifest that is not YAML, caught by helm lint and attributed through its annotation" \
+    "helm|error|templates/web-deployment.yaml/unable to parse YAML: error converting YAML to JSON: yaml: line: could not find expected ':'" \
+    "recipe/helm/probe-web@1.0.0"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_helm_id_stable() {
+  local first first_ids label="the same helm finding's id across two runs and after a line moves it down"
+  { st_tree && st_boundary && st_helm_manifests "$ST_BOUNDARY" &&
+    sed -i 's/^kind: Deployment$/kind Deployment/' "$ST_BOUNDARY/helm/web-deployment.yaml"; } ||
+    { st_broken "write manifests"; return; }
+  st_findings helm_findings
+  first="$ST_OUT"
+  first_ids="$(st_ids)"
+  sed -i '1i # a comment that moves every line down' "$ST_BOUNDARY/helm/web-deployment.yaml" || { st_broken "move a line"; return; }
+  st_findings helm_findings
+  if [ "$ST_RC" -eq 1 ] && [ -n "$first" ] && [ "$(st_ids)" = "$first_ids" ]; then
+    printf '  caught  %s\n' "$label"
+    return
+  fi
+  st_failed "$label" "exit 1 and the same id as the first run"
+}
+
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_helm_no_manifest() {
+  { st_tree && st_boundary && mkdir -p "$ST_BOUNDARY/helm"; } || { st_broken "make a boundary"; return; }
+  ST_RC=0
+  ST_OUT="$(helm_findings "$ST_TREE" "$ST_BOUNDARY" 2>&1)" || ST_RC=$?
+  st_caught "a helm directory holding no manifest, which helm has nothing to lint in" 3 "holds no manifest"
 }
 
 # st_fixture_recording GROUP URI — writes in ST_REPO the fixture
