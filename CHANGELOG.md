@@ -4,6 +4,12 @@ This file lists the releases of the Aggrega catalog, each named by the date of i
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2026.12.11] - 2026-12-11
+
+### Added
+
+- Terraform Cloud SQL for MySQL 1.0.1 refuses a `user_labels` label Google Cloud rejects, naming it, instead of failing when Terraform applies.
+
 ## [2026.12.10] - 2026-12-10
 
 ### Fixed
