@@ -2671,8 +2671,8 @@ teaches how an author works with them.
 the target one of `arm`, `cloudformation`, `terraform-aws`, `terraform-azurerm`,
 `terraform-google` and `terraform-cloudflare`, the group naming what it proves.
 A `baseline` fixture holds one instance of a cloud Recipe for its target, with a FeatureRecipe
-attached where a Recipe's slot asks for one. The newest version of each cloud Recipe sits in the
-baseline or in a group fixture such as `managed-engines`.
+attached where a Recipe's slot asks for one, at a version its Manifest names; a later version
+is proven in a group fixture such as `managed-engines`.
 A fixture holds:
 
 - `.aggrega-config.yaml`, whose `workspace.catalog_dirs` names `./catalog` first
