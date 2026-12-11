@@ -2720,7 +2720,14 @@ over each boundary the build rendered:
   mirror and no registry reachable;
 - `cfn-lint` over `cloudformation/cloudformation-stack.json`, with
   `.cfnlintrc.yaml` as its one configuration, in `us-east-1`;
-- `scripts/vendor-validate-arm.py` over `arm/arm-template.json`.
+- `scripts/vendor-validate-arm.py` over `arm/arm-template.json`;
+- `scripts/vendor-validate-compose.py` over `compose/docker-compose.yaml`, which
+  holds the file to the Compose Specification's own JSON Schema at the commit the
+  pin file names; every violation of the schema is a finding;
+- `helm lint --strict` over the manifests `helm/*.yaml`, set as the templates of a
+  chart of their own, since the helm provider renders Kubernetes manifests and not
+  a chart; an error is a finding, and so is a warning, which `--strict` makes an
+  error.
 
 A Release that is not negative and whose boundaries hold none of these roots is
 refused, naming it, since no validator would judge anything it builds.
