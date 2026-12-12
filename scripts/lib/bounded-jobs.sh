@@ -19,6 +19,13 @@
 # result is handed back before the next starts — the order and the timing of a
 # loop over the items.
 #
+# PACING STARTS. A caller that must not add work to a loaded host names a function in
+# BOUNDED_JOBS_ROOM, called in the caller's shell before each command starts; a
+# command starts only when it succeeds. While it fails, the commands running go on
+# and are handed back as they end, and with none running the wait polls once a
+# second. It changes when a command starts and nothing the run prints or records;
+# unset, a command starts as soon as the bound allows.
+#
 # Running more than one at once needs bash 5.1 or later, for `wait -n -p` over the
 # running commands; bounded_jobs_concurrency_available says whether this shell has
 # it, so a caller can refuse a bound above 1 before it starts anything.
@@ -49,8 +56,8 @@ bounded_jobs_concurrency_available() {
 # `CONSUME INDEX ITEM STATUS OUTFILE` in this shell — so CONSUME may add to the
 # caller's variables — where STATUS is RUN's exit status and OUTFILE holds what it
 # wrote to standard output. Each item's files are removed once CONSUME returns. A
-# command that fails does not stop the others. DIR is a directory the caller made
-# and removes. Names local to this function begin with _bj_, so a CONSUME that sets
+# command that fails does not stop the others. BOUNDED_JOBS_ROOM, when set, paces the
+# starts (PACING STARTS, above). DIR is a directory the caller made and removes. Names local to this function begin with _bj_, so a CONSUME that sets
 # a variable of the caller's sets the caller's.
 bounded_jobs() {
   local _bj_bound="$1" _bj_dir="$2" _bj_run="$3" _bj_consume="$4"
@@ -61,6 +68,7 @@ bounded_jobs() {
 
   if [ "$_bj_bound" -le 1 ]; then
     while [ "$_bj_i" -lt "$_bj_n" ]; do
+      until [ -z "${BOUNDED_JOBS_ROOM:-}" ] || "$BOUNDED_JOBS_ROOM"; do sleep 1; done
       _bj_rc=0
       ( "$_bj_run" "$_bj_i" "${_bj_items[_bj_i]}" ) >"$_bj_dir/$_bj_i.out" || _bj_rc=$?
       "$_bj_consume" "$_bj_i" "${_bj_items[_bj_i]}" "$_bj_rc" "$_bj_dir/$_bj_i.out"
@@ -72,10 +80,17 @@ bounded_jobs() {
 
   while [ "$_bj_i" -lt "$_bj_n" ] || [ "${#_bj_index[@]}" -gt 0 ]; do
     if [ "$_bj_i" -lt "$_bj_n" ] && [ "${#_bj_index[@]}" -lt "$_bj_bound" ]; then
-      ( "$_bj_run" "$_bj_i" "${_bj_items[_bj_i]}" ) >"$_bj_dir/$_bj_i.out" 2>"$_bj_dir/$_bj_i.err" &
-      _bj_index[$!]="$_bj_i"
-      _bj_i=$((_bj_i + 1))
-      continue
+      if [ -z "${BOUNDED_JOBS_ROOM:-}" ] || "$BOUNDED_JOBS_ROOM"; then
+        ( "$_bj_run" "$_bj_i" "${_bj_items[_bj_i]}" ) >"$_bj_dir/$_bj_i.out" 2>"$_bj_dir/$_bj_i.err" &
+        _bj_index[$!]="$_bj_i"
+        _bj_i=$((_bj_i + 1))
+        continue
+      fi
+      # No room: with nothing running there is nothing to wait for but the host.
+      if [ "${#_bj_index[@]}" -eq 0 ]; then
+        sleep 1
+        continue
+      fi
     fi
     # Only the commands this function started are waited for, so a process the
     # caller started earlier is never mistaken for one of them.

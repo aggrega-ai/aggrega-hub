@@ -105,6 +105,21 @@
 # among the ways, it stops every build still running and waits for each to end
 # before removing its temporary directory.
 #
+# THE BUILDS SHARE THE HOST. A checkout inside a workspace whose scripts/ holds
+# the host guard (heavy.sh and lib/heavy-guard.sh, two directories up from this
+# script's own) builds as the guard asks of heavy work: the whole build phase
+# holds one of its slots, so that other heavy jobs see the host taken, and no
+# build starts while the one-minute load is at or above the guard's start
+# ceiling or MemAvailable is below its start floor (HEAVY_MAX_LOAD and
+# HEAVY_MIN_START_GB, read through the guard's library with its defaults, never
+# copied here). A build already running is never stopped; the run waits for room,
+# silently, since what a run prints is the same either way, and judges in the
+# same order. The one-minute load lags a burst of starts, so the first builds
+# can overshoot the ceiling by what a build adds; the ceiling then holds the
+# rest back. Where there is no such directory (this repository's own CI, a
+# standalone clone) nothing is read, held or paced, and a run is what it was.
+# No slot within HEAVY_WAIT_MAX seconds is no verdict, exit 3.
+#
 # A LOCK IS READ AS TEXT. The selection matches what a commit changes against
 # the entities and libraries each fixture's lock records, read with awk in the
 # layout aggrega pull writes, so it needs no YAML parser and the rules before any
@@ -585,6 +600,15 @@ THE FIXTURES (--staged, --all)
   each is judged in turn, in the order a run building one at a time takes
   them, so the run prints and decides what that run does. An interrupted
   run stops its builds before removing its temporary directory.
+
+  Inside a workspace whose scripts/ holds the host guard heavy.sh (two
+  directories above this script's), the builds are paced as that guard
+  paces heavy work: the build phase holds one of its slots, and no build
+  starts while the one-minute load is at or above HEAVY_MAX_LOAD or
+  MemAvailable is below HEAVY_MIN_START_GB (the guard's defaults, read from
+  its library). A run waits for room without printing anything, so its
+  output is the same; no slot within HEAVY_WAIT_MAX seconds is no verdict
+  (exit 3). Outside such a workspace nothing is held or paced.
 
   A Release other than a negative one must build: one that halts is
   refused, naming the fixture, the Release and why; a lock out of date
@@ -3036,6 +3060,56 @@ build_bound() {
   echo "$bound"
 }
 
+# host_guard_locate — sets HOST_GUARD_LIB to the host guard's library in the
+# workspace this script sits in (heavy.sh and lib/heavy-guard.sh in the scripts/
+# directory two above this script's own), or to nothing where there is none.
+HOST_GUARD_LIB=""
+HOST_GUARD_HELD=0
+host_guard_locate() {
+  local dir
+  HOST_GUARD_LIB=""
+  dir="$(cd -P -- "$HERE/../../scripts" 2>/dev/null && pwd)" || return 0
+  if [ -f "$dir/heavy.sh" ] && [ -f "$dir/lib/heavy-guard.sh" ]; then
+    HOST_GUARD_LIB="$dir/lib/heavy-guard.sh"
+  fi
+  return 0
+}
+
+# host_guard_room — succeeds when the host has room to start a build by the host
+# guard's reading; no verdict when the guard refuses its own settings.
+# shellcheck disable=SC2329 # called by bounded_jobs, named in BOUNDED_JOBS_ROOM
+host_guard_room() {
+  local rc=0
+  heavy_guard_has_room "$ME" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+  esac
+  no_verdict "the host guard refused its settings (above)"
+}
+
+# host_guard_begin — in a workspace, holds one host-guard slot for the rest of the
+# run and paces every build's start by the host's load and memory (THE BUILDS SHARE THE
+# HOST, at the top); elsewhere does nothing. Once per run.
+host_guard_begin() {
+  local rc=0
+  [ "$HOST_GUARD_HELD" = 0 ] || return 0
+  host_guard_locate
+  [ -n "$HOST_GUARD_LIB" ] || return 0
+  # shellcheck disable=SC1090 # the guard's library, located at run time
+  . "$HOST_GUARD_LIB" || no_verdict "cannot read $HOST_GUARD_LIB"
+  declare -F heavy_guard_hold >/dev/null && declare -F heavy_guard_has_room >/dev/null ||
+    no_verdict "$HOST_GUARD_LIB holds no heavy_guard_hold and heavy_guard_has_room"
+  heavy_guard_hold "$ME" || rc=$?
+  case "$rc" in
+    0) ;;
+    75) no_verdict "the host has no room for the builds: no slot within the guard's wait (above)" ;;
+    *) no_verdict "the host guard refused its settings (above)" ;;
+  esac
+  HOST_GUARD_HELD=1
+  BOUNDED_JOBS_ROOM=host_guard_room
+}
+
 # build_release DIR RELEASE CACHE — replaces this shell with the build of RELEASE
 # in the fixture at DIR, offline, rendering every node twice, everything it prints
 # on standard output. The sources come from CACHE, the fixture's cache in this
@@ -3134,6 +3208,7 @@ queue_fixture() {
 build_fixtures() {
   [ "${#BUILD_FX[@]}" -gt 0 ] || return 0
   mkdir -p "$TMP/build" || no_verdict "cannot make $TMP/build"
+  host_guard_begin
   bounded_jobs "$(build_bound)" "$TMP/build" build_run build_read "${!BUILD_FX[@]}"
 }
 
@@ -3474,6 +3549,7 @@ ST_CASES=(
   st_binary_below_minimum
   st_binary_between_releases
   st_builds_side_by_side
+  st_builds_wait_for_the_host
   st_validators_answer_pins
   st_arm_clean
   st_arm_wrong_type
@@ -4321,6 +4397,73 @@ st_builds_side_by_side() {
     ST_OUT="the builds ended in this order: $(tr '\n' ' ' <"$log/ended")"
     [ -e "$log/met" ] || ST_OUT="the two builds never ran at once; $ST_OUT"
     st_failed "$label" "the two builds to run at once, the positive one ending first"
+    return
+  fi
+  st_passed "$label"
+}
+
+# A workspace's host guard, planted two directories above the scratch repository's
+# scripts (stand-ins for heavy.sh and its library: a hold that logs its label, and a
+# reading of room that says no while a file exists), paces the builds by that
+# reading and holds one slot for the phase. The same two Releases are first built
+# outside any workspace; then in the planted one while the reading says no room,
+# when no build starts, and after it clears, when both do. The paced run prints
+# what the unpaced one prints, line for line but for the seconds, and exits as it
+# does.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_builds_wait_for_the_host() {
+  local home="$ST_ROOT/home-$((ST_N + 1))" log="$ST_ROOT/paced" fx base base_rc n=0 got
+  local label="a workspace's host guard to hold one slot and delay every build until the host has room, the run printing what it prints outside a workspace"
+  { st_repo && st_cache "$home" "$PIN_TOFU_VERSION" "${PIN_PYTHON[cfn-lint]}" &&
+    fx="$ST_REPO/$PROOFS/terraform-google/probe" &&
+    printf 'kind: Release\n' >"$fx/release-second.yaml" &&
+    cp "$fx/release.lock" "$fx/release-second.lock" &&
+    git -C "$ST_REPO" add -- "$PROOFS" &&
+    mkdir -p "$log" &&
+    st_stub_aggrega_side_by_side "$ST_ROOT/bin/aggrega-paced-inner" "$log" &&
+    printf '#!/bin/sh\n[ "$1" != build ] || echo build >>%s/started\nexec %s "$@"\n' \
+      "$log" "$ST_ROOT/bin/aggrega-paced-inner" >"$ST_ROOT/bin/aggrega-paced" &&
+    chmod +x "$ST_ROOT/bin/aggrega-paced"; } || { st_broken "stage two Releases"; return; }
+  st_run --all HOME="$home" AGGREGA_BIN="$ST_ROOT/bin/aggrega-paced"
+  base_rc="$ST_RC"
+  base="$(st_untimed <<<"$ST_OUT")"
+  rm -f "$log/started"
+  if [ "$base_rc" -ne 0 ] || [[ $base != *"/probe/release-second.yaml built in"* ]]; then
+    st_failed "$label" "the run outside a workspace to exit 0 having built both Releases"
+    return
+  fi
+  mkdir -p "$ST_ROOT/scripts/lib" &&
+    : >"$ST_ROOT/scripts/heavy.sh" &&
+    printf '%s\n' \
+      "heavy_guard_hold() { echo \"\$1\" >>'$log/held'; }" \
+      "heavy_guard_has_room() { [ ! -e '$log/no-room' ]; }" >"$ST_ROOT/scripts/lib/heavy-guard.sh" &&
+    : >"$log/no-room" || { st_broken "plant a host guard"; return; }
+  ( cd "$ST_REPO" && ST_RC=0 &&
+    env HOME="$home" AGGREGA_BIN="$ST_ROOT/bin/aggrega-paced" bash "$ST_REPO/scripts/vendor-validate.sh" --all \
+      >"$log/out" 2>&1 <<<"a line no validator reads"; echo $? >"$log/rc" ) &
+  local runner=$!
+  sleep 4
+  if [ -e "$log/started" ] || [ -e "$log/rc" ]; then
+    ST_OUT="a build started or the run ended while the host had no room: $(cat "$log/out" 2>/dev/null)"
+    wait "$runner"
+    rm -rf "$ST_ROOT/scripts"
+    st_failed "$label" "no build to start while the host has no room"
+    return
+  fi
+  rm -f "$log/no-room"
+  wait "$runner"
+  rm -rf "$ST_ROOT/scripts"
+  ST_OUT="$(cat "$log/out")"
+  got="$(st_untimed <<<"$ST_OUT")"
+  n="$(grep -c . "$log/started" 2>/dev/null)"
+  if [ "$(cat "$log/rc")" -ne "$base_rc" ] || [ "$got" != "$base" ]; then
+    ST_OUT="$(diff <(printf '%s\n' "$base") <(printf '%s\n' "$got"))"
+    st_failed "$label" "the output and exit status of the run outside a workspace"
+    return
+  fi
+  if [ "$n" != 2 ] || [ "$(cat "$log/held")" != "$ME" ]; then
+    ST_OUT="builds started: $n; slots held: $(cat "$log/held" 2>/dev/null)"
+    st_failed "$label" "both builds started after the room came and one slot held, labelled $ME"
     return
   fi
   st_passed "$label"

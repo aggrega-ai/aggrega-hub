@@ -2712,7 +2712,11 @@ text. A negative asserts the exact condition it exists for, never "any error".
 in a copy of the index with `aggrega build --offline --verify-determinism`, reading
 sources from the fixture's cache; a Release that is not negative and halts is
 refused, a lock out of date (E0130) names the `aggrega pull` that renews it, and a
-source missing from the cache (E0137) gives no verdict. It then runs each validator
+source missing from the cache (E0137) gives no verdict. Releases are built several at
+once and judged in order; in a workspace whose `scripts/` holds the host guard
+`heavy.sh`, the build phase holds one of its slots and starts no build while the host's
+load or free memory is past the guard's start limits, so a long run leaves other heavy
+jobs room (`vendor-validate.sh --help` states the rule). It then runs each validator
 over each boundary the build rendered:
 
 - `tofu` (OpenTofu), `init -backend=false` then `validate`, over the root
