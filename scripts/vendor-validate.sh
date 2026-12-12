@@ -106,19 +106,19 @@
 # before removing its temporary directory.
 #
 # THE BUILDS SHARE THE HOST. A checkout inside a workspace whose scripts/ holds
-# the host guard (heavy.sh and lib/heavy-guard.sh, two directories up from this
-# script's own) builds as the guard asks of heavy work: the whole build phase
+# a host guard handed in through VENDOR_VALIDATE_HOST_GUARD, the absolute path of
+# a shell library defining heavy_guard_hold LABEL and heavy_guard_has_room LABEL,
+# builds as the guard asks of heavy work: the whole build phase
 # holds one of its slots, so that other heavy jobs see the host taken, and no
-# build starts while the one-minute load is at or above the guard's start
-# ceiling or MemAvailable is below its start floor (HEAVY_MAX_LOAD and
-# HEAVY_MIN_START_GB, read through the guard's library with its defaults, never
-# copied here). A build already running is never stopped; the run waits for room,
+# build starts while the guard says the host has no room, by the guard's own
+# start limits (read through its library, never copied here). A build already running is never stopped; the run waits for room,
 # silently, since what a run prints is the same either way, and judges in the
 # same order. The one-minute load lags a burst of starts, so the first builds
 # can overshoot the ceiling by what a build adds; the ceiling then holds the
-# rest back. Where there is no such directory (this repository's own CI, a
+# rest back. Where the variable is unset (this repository's own CI, a
 # standalone clone) nothing is read, held or paced, and a run is what it was.
-# No slot within HEAVY_WAIT_MAX seconds is no verdict, exit 3.
+# A set variable naming a file that cannot be read, or one lacking either function,
+# is no verdict, exit 3; so is no slot within the guard's wait.
 #
 # A LOCK IS READ AS TEXT. The selection matches what a commit changes against
 # the entities and libraries each fixture's lock records, read with awk in the
@@ -601,14 +601,15 @@ THE FIXTURES (--staged, --all)
   them, so the run prints and decides what that run does. An interrupted
   run stops its builds before removing its temporary directory.
 
-  Inside a workspace whose scripts/ holds the host guard heavy.sh (two
-  directories above this script's), the builds are paced as that guard
-  paces heavy work: the build phase holds one of its slots, and no build
-  starts while the one-minute load is at or above HEAVY_MAX_LOAD or
-  MemAvailable is below HEAVY_MIN_START_GB (the guard's defaults, read from
-  its library). A run waits for room without printing anything, so its
-  output is the same; no slot within HEAVY_WAIT_MAX seconds is no verdict
-  (exit 3). Outside such a workspace nothing is held or paced.
+  With a host guard handed in through VENDOR_VALIDATE_HOST_GUARD, the
+  absolute path of a shell library defining heavy_guard_hold LABEL and
+  heavy_guard_has_room LABEL, the builds are paced as that guard paces
+  heavy work: the build phase holds one of its slots, and no build starts
+  while the guard says the host has no room, by the guard's own start
+  limits. A run waits for room without printing anything, so its output is
+  the same; no slot within the guard's wait is no verdict (exit 3), and so
+  is a variable naming a file that cannot be read or that lacks either
+  function. With the variable unset nothing is held or paced.
 
   A Release other than a negative one must build: one that halts is
   refused, naming the fixture, the Release and why; a lock out of date
@@ -3060,20 +3061,10 @@ build_bound() {
   echo "$bound"
 }
 
-# host_guard_locate — sets HOST_GUARD_LIB to the host guard's library in the
-# workspace this script sits in (heavy.sh and lib/heavy-guard.sh in the scripts/
-# directory two above this script's own), or to nothing where there is none.
-HOST_GUARD_LIB=""
+# HOST_GUARD_LIB is the host guard's library, as VENDOR_VALIDATE_HOST_GUARD hands it
+# in, or nothing where the variable is unset.
+HOST_GUARD_LIB="${VENDOR_VALIDATE_HOST_GUARD-}"
 HOST_GUARD_HELD=0
-host_guard_locate() {
-  local dir
-  HOST_GUARD_LIB=""
-  dir="$(cd -P -- "$HERE/../../scripts" 2>/dev/null && pwd)" || return 0
-  if [ -f "$dir/heavy.sh" ] && [ -f "$dir/lib/heavy-guard.sh" ]; then
-    HOST_GUARD_LIB="$dir/lib/heavy-guard.sh"
-  fi
-  return 0
-}
 
 # host_guard_room — succeeds when the host has room to start a build by the host
 # guard's reading; no verdict when the guard refuses its own settings.
@@ -3088,18 +3079,20 @@ host_guard_room() {
   no_verdict "the host guard refused its settings (above)"
 }
 
-# host_guard_begin — in a workspace, holds one host-guard slot for the rest of the
+# host_guard_begin — given a host guard, holds one host-guard slot for the rest of the
 # run and paces every build's start by the host's load and memory (THE BUILDS SHARE THE
 # HOST, at the top); elsewhere does nothing. Once per run.
 host_guard_begin() {
   local rc=0
   [ "$HOST_GUARD_HELD" = 0 ] || return 0
-  host_guard_locate
   [ -n "$HOST_GUARD_LIB" ] || return 0
-  # shellcheck disable=SC1090 # the guard's library, located at run time
-  . "$HOST_GUARD_LIB" || no_verdict "cannot read $HOST_GUARD_LIB"
+  [ -r "$HOST_GUARD_LIB" ] && [ -f "$HOST_GUARD_LIB" ] ||
+    no_verdict "VENDOR_VALIDATE_HOST_GUARD names $HOST_GUARD_LIB, which cannot be read"
+  # shellcheck disable=SC1090 # the guard's library, named at run time
+  . "$HOST_GUARD_LIB" ||
+    no_verdict "VENDOR_VALIDATE_HOST_GUARD names $HOST_GUARD_LIB, which cannot be read"
   declare -F heavy_guard_hold >/dev/null && declare -F heavy_guard_has_room >/dev/null ||
-    no_verdict "$HOST_GUARD_LIB holds no heavy_guard_hold and heavy_guard_has_room"
+    no_verdict "VENDOR_VALIDATE_HOST_GUARD names $HOST_GUARD_LIB, which defines no heavy_guard_hold and heavy_guard_has_room"
   heavy_guard_hold "$ME" || rc=$?
   case "$rc" in
     0) ;;
@@ -3550,6 +3543,8 @@ ST_CASES=(
   st_binary_between_releases
   st_builds_side_by_side
   st_builds_wait_for_the_host
+  st_host_guard_missing
+  st_host_guard_incomplete
   st_validators_answer_pins
   st_arm_clean
   st_arm_wrong_type
@@ -3720,7 +3715,7 @@ st_run() {
   local form="$1"
   shift
   ST_RC=0
-  ST_OUT="$(cd "$ST_REPO" && env "$@" bash "$ST_REPO/scripts/vendor-validate.sh" "$form" 2>&1 \
+  ST_OUT="$(cd "$ST_REPO" && env -u VENDOR_VALIDATE_HOST_GUARD "$@" bash "$ST_REPO/scripts/vendor-validate.sh" "$form" 2>&1 \
     <<<"a line no validator reads")" || ST_RC=$?
 }
 
@@ -4402,18 +4397,17 @@ st_builds_side_by_side() {
   st_passed "$label"
 }
 
-# A workspace's host guard, planted two directories above the scratch repository's
-# scripts (stand-ins for heavy.sh and its library: a hold that logs its label, and a
-# reading of room that says no while a file exists), paces the builds by that
-# reading and holds one slot for the phase. The same two Releases are first built
-# outside any workspace; then in the planted one while the reading says no room,
+# A host guard handed in through VENDOR_VALIDATE_HOST_GUARD (a stub library: a hold
+# that logs its label, and a reading of room that says no while a file exists),
+# paces the builds by that reading and holds one slot for the phase. The same two
+# Releases are first built with the variable unset; then with it set while the reading says no room,
 # when no build starts, and after it clears, when both do. The paced run prints
 # what the unpaced one prints, line for line but for the seconds, and exits as it
 # does.
 # shellcheck disable=SC2329 # a case, run by name from ST_CASES
 st_builds_wait_for_the_host() {
   local home="$ST_ROOT/home-$((ST_N + 1))" log="$ST_ROOT/paced" fx base base_rc n=0 got
-  local label="a workspace's host guard to hold one slot and delay every build until the host has room, the run printing what it prints outside a workspace"
+  local label="a handed-in host guard to hold one slot and delay every build until the host has room, the run printing what it prints with none"
   { st_repo && st_cache "$home" "$PIN_TOFU_VERSION" "${PIN_PYTHON[cfn-lint]}" &&
     fx="$ST_REPO/$PROOFS/terraform-google/probe" &&
     printf 'kind: Release\n' >"$fx/release-second.yaml" &&
@@ -4432,27 +4426,24 @@ st_builds_wait_for_the_host() {
     st_failed "$label" "the run outside a workspace to exit 0 having built both Releases"
     return
   fi
-  mkdir -p "$ST_ROOT/scripts/lib" &&
-    : >"$ST_ROOT/scripts/heavy.sh" &&
-    printf '%s\n' \
-      "heavy_guard_hold() { echo \"\$1\" >>'$log/held'; }" \
-      "heavy_guard_has_room() { [ ! -e '$log/no-room' ]; }" >"$ST_ROOT/scripts/lib/heavy-guard.sh" &&
+  printf '%s\n' \
+    "heavy_guard_hold() { echo \"\$1\" >>'$log/held'; }" \
+    "heavy_guard_has_room() { [ ! -e '$log/no-room' ]; }" >"$ST_ROOT/guard-stub.sh" &&
     : >"$log/no-room" || { st_broken "plant a host guard"; return; }
   ( cd "$ST_REPO" && ST_RC=0 &&
-    env HOME="$home" AGGREGA_BIN="$ST_ROOT/bin/aggrega-paced" bash "$ST_REPO/scripts/vendor-validate.sh" --all \
+    env HOME="$home" AGGREGA_BIN="$ST_ROOT/bin/aggrega-paced" VENDOR_VALIDATE_HOST_GUARD="$ST_ROOT/guard-stub.sh" \
+      bash "$ST_REPO/scripts/vendor-validate.sh" --all \
       >"$log/out" 2>&1 <<<"a line no validator reads"; echo $? >"$log/rc" ) &
   local runner=$!
   sleep 4
   if [ -e "$log/started" ] || [ -e "$log/rc" ]; then
     ST_OUT="a build started or the run ended while the host had no room: $(cat "$log/out" 2>/dev/null)"
     wait "$runner"
-    rm -rf "$ST_ROOT/scripts"
     st_failed "$label" "no build to start while the host has no room"
     return
   fi
   rm -f "$log/no-room"
   wait "$runner"
-  rm -rf "$ST_ROOT/scripts"
   ST_OUT="$(cat "$log/out")"
   got="$(st_untimed <<<"$ST_OUT")"
   n="$(grep -c . "$log/started" 2>/dev/null)"
@@ -4467,6 +4458,27 @@ st_builds_wait_for_the_host() {
     return
   fi
   st_passed "$label"
+}
+
+# A host guard variable naming a file that is not there is no verdict, naming the
+# variable and the file.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_host_guard_missing() {
+  local home="$ST_ROOT/home-$((ST_N + 1))"
+  { st_repo && st_cache "$home" "$PIN_TOFU_VERSION" "${PIN_PYTHON[cfn-lint]}"; } || { st_broken "make a cache"; return; }
+  st_run --all HOME="$home" AGGREGA_BIN="$ST_ROOT/bin/aggrega-at-minimum" VENDOR_VALIDATE_HOST_GUARD="$ST_ROOT/no-such-guard.sh"
+  st_caught "a host guard variable naming a missing file" 3 "VENDOR_VALIDATE_HOST_GUARD" "$ST_ROOT/no-such-guard.sh"
+}
+
+# A host guard library lacking one of the two functions is no verdict, naming the
+# variable and the file.
+# shellcheck disable=SC2329 # a case, run by name from ST_CASES
+st_host_guard_incomplete() {
+  local home="$ST_ROOT/home-$((ST_N + 1))"
+  { st_repo && st_cache "$home" "$PIN_TOFU_VERSION" "${PIN_PYTHON[cfn-lint]}" &&
+    printf '%s\n' 'heavy_guard_hold() { :; }' >"$ST_ROOT/guard-incomplete.sh"; } || { st_broken "make a cache"; return; }
+  st_run --all HOME="$home" AGGREGA_BIN="$ST_ROOT/bin/aggrega-at-minimum" VENDOR_VALIDATE_HOST_GUARD="$ST_ROOT/guard-incomplete.sh"
+  st_caught "a host guard library lacking heavy_guard_has_room" 3 "VENDOR_VALIDATE_HOST_GUARD" "$ST_ROOT/guard-incomplete.sh"
 }
 
 # The cache this script runs from, not a copy: each validator it holds answers the
