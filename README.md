@@ -8,6 +8,8 @@ The [Publish and sign catalog](.github/workflows/catalog-publish-sign.yml) workf
 
 A build reaches these entities through `hub.aggrega.ai`, the default registry: `aggrega pull`, or a build run with `--auto-pull`, fetches the ones a Release needs into the local cache and pins them in the Release's lockfile. To build against a checkout of this repository instead, list its `aggrega-catalog/` directory under `workspace.catalog_dirs` in your `.aggrega-config.yaml`. [Catalog and Registry](https://aggrega.ai/docs/architecture/13-catalog-and-registry/) describes how a reference is resolved.
 
+[About Aggrega](https://aggrega.ai/about/) says who builds it, how to reach them and how to report a problem.
+
 ## License
 
 The Aggrega standard-library catalog is released under the Apache License, Version 2.0; the full text is in the [`LICENSE`](LICENSE) file.
