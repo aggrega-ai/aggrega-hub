@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: redis-external
+  version: 1.0.0
+  description: >
+    A Redis server that already exists outside this Release, reached as a
+    reference realization: nothing is provisioned and no compute runs. helm emits
+    an ExternalName Service that maps a stable in-cluster name onto the
+    operator-supplied endpoint. The same provides contract the provisioning
+    Recipes publish is published here, so a consumer's wiring is unchanged — only
+    the pointer string behind it differs. protocol is redis-tls while
+    infra.client_tls states that the server serves TLS alone, and redis
+    otherwise; vector_search is published empty, since what the server runs is
+    not a fact this Recipe holds. No credential is delivered by this recipe: the
+    password of the referenced server is a referenceable secret attached to the
+    Component's optional password slot, because the environment-variable name
+    belongs to the consumer rather than to the endpoint. A server this Release
+    does not run takes no value that configures a server, so the build halts
+    naming each of values.maxmemory, values.maxmemory_policy, values.databases,
+    values.appendonly, values.persistence.enabled, infra.overrides.image and an
+    attachment to server_certificate. Reach for this realization where the
+    server already exists outside the Release and nothing is to be
+    provisioned. Reach for the redis Recipe to run a server on the cluster.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: helm
+  implements: core/datastore/redis:1.0.0
+
+  # This Recipe reads one key from infra.overrides:
+  #   host - string (required): the address the existing server answers on, as a
+  #          DNS name or an IP literal. It is a deterministic pointer string
+  #          piped through verbatim; nothing is looked up at build time.
+  #
+  # Port comes from the Component's own infra.port, the key the provisioning
+  # Recipes read, rather than a second spelling under overrides, so one concept
+  # keeps one name. infra.client_tls states what the existing server serves, and
+  # decides the published protocol: the Recipe starts no server and presents no
+  # certificate, so it reads nothing else about TLS. The server's version, its
+  # compute and its storage are the existing server's own; infra.engine_version,
+  # infra.compute, infra.storage and infra.image_serves_vector_search are not
+  # read.
+  #
+  # The address is resolved once here and read from both provides.host and the
+  # workload below, so what a consumer receives and what the emitted Service
+  # aliases cannot drift apart. The presence check is written with optional
+  # because a Release that sets no overrides at all leaves the block absent, and
+  # a bare reference to an absent key halts before the assertion below can
+  # explain what is missing.
+  locals:
+    endpoint: '{{ optional (default dict .infra.overrides) "host" "" }}'
+
+  # vector_search is published empty: whether the existing server runs the Redis
+  # query engine is not a fact this Recipe holds, and a gateway wired to this
+  # instance on its cache_store socket halts the build while it is empty.
+  provides:
+    host: "{{ .locals.endpoint }}"
+    port: "{{ .infra.port }}"
+    protocol: "{{ if .infra.client_tls }}redis-tls{{ else }}redis{{ end }}"
+    vector_search: ""
+
+  # A referenced server has an address or it has nothing: with no address there
+  # is neither anything to alias nor anything to hand a consumer. The build halts
+  # here, where the fix is one line in the Release, rather than emitting a
+  # Service that aliases an empty name and a consumer wired to an empty host.
+  #
+  # The other assertions refuse each setting that configures a server. This
+  # realization does not run the server, so the setting would reach no byte of
+  # the output while the build read as if it had been applied: the existing
+  # server's memory cap, eviction policy, database count, append-only file,
+  # persistent volume and container image belong to whoever runs it, and a
+  # certificate this Recipe was handed would be one it has no server to present
+  # from. None of them is a capability the product lacks; the server is simply
+  # not this Release's.
+  assertions:
+    external_host_supplied: >-
+      {{- if not .locals.endpoint -}}
+      {{- fail "the Manifest selects the referenced realization of Redis, which addresses a server it does not provision, but no address was supplied: set infra.overrides.host on this component in the Release to the DNS name or IP literal the existing server answers on" -}}
+      {{- end -}}
+    no_server_settings: >-
+      {{- with optional .values "maxmemory" "" -}}
+      {{- fail (printf "values.maxmemory is %q, which caps the memory of a Redis server, and this realization reaches a server this Release does not run, so no setting of the server is written: remove values.maxmemory from the Aggregate and set the cap on the existing server, or map this component to redis on helm, which runs the server" (toString .)) -}}
+      {{- end -}}
+      {{- with optional .values "maxmemory_policy" "" -}}
+      {{- fail (printf "values.maxmemory_policy is %q, which sets the eviction policy of a Redis server, and this realization reaches a server this Release does not run, so no setting of the server is written: remove values.maxmemory_policy from the Aggregate and set the policy on the existing server, or map this component to redis on helm, which runs the server" (toString .)) -}}
+      {{- end -}}
+      {{- with optional .values "databases" "" -}}
+      {{- fail (printf "values.databases is %v, which sets the number of logical databases of a Redis server, and this realization reaches a server this Release does not run, so no setting of the server is written: remove values.databases from the Aggregate and set the count on the existing server, or map this component to redis on helm, which runs the server" .) -}}
+      {{- end -}}
+      {{- if .values.appendonly -}}
+      {{- fail "values.appendonly is true, which turns on the append-only file of a Redis server, and this realization reaches a server this Release does not run, so no setting of the server is written: remove values.appendonly from the Aggregate and turn it on at the existing server, or map this component to redis on helm, which runs the server" -}}
+      {{- end -}}
+      {{- if .values.persistence.enabled -}}
+      {{- fail "values.persistence.enabled is true, which gives a Redis server a persistent volume, and this realization reaches a server this Release does not run, so no volume is created: remove values.persistence.enabled from the Aggregate, or map this component to redis on helm, which keeps the data on a persistent volume" -}}
+      {{- end -}}
+    # A number written as the image, 0 included, is refused like any other
+    # value: an assertion reads a 0 as empty, so the key's presence is tested.
+    no_image_runs: >-
+      {{- $o := optional .infra "overrides" dict -}}
+      {{- $image := optional $o "image" "" -}}
+      {{- if or $image (and (hasKey $o "image") (has (kindOf $image) (list "int64" "float64"))) -}}
+      {{- fail (printf "infra.overrides.image is %q, and this realization reaches a server this Release does not run, so no container image runs here: remove infra.overrides.image from the Release, or map this component to redis on helm, which runs the image it names" (toString $image)) -}}
+      {{- end -}}
+    no_certificate_presented: >-
+      {{- if hasKey (default dict .features) "server_certificate" -}}
+      {{- fail "a certificate is attached to the server_certificate slot, and this realization reaches a server this Release does not run, so nothing here presents it: remove the attachment, and set infra.client_tls to true only to state that the existing server serves TLS alone" -}}
+      {{- end -}}
+
+  # form: reference is the no-compute shape: no controller, no containers, no
+  # storage. helm turns it into an ExternalName Service carrying the address, so
+  # a workload inside the cluster may reach the referenced server under a stable
+  # in-cluster name if it prefers that to the address itself.
+  workload: |
+    apiVersion: aggrega.ai/v1beta1
+    kind: Workload
+    form: reference
+    endpoint: "{{ .locals.endpoint }}"
+    port: {{ .infra.port }}
