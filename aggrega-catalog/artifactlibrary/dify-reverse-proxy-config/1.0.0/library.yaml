@@ -1,0 +1,266 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: ArtifactLibrary
+metadata:
+  name: DifyReverseProxyConfig
+  version: 1.0.0
+  description: >
+    The NGINX configuration of Dify's reverse proxy, as one bundle every
+    Recipe running core/ai-agent/dify-reverse-proxy imports, so the routing
+    table is alike whichever target the proxy runs on.
+
+    Config writes the file the official nginx image reads as
+    /etc/nginx/conf.d/default.conf: a server listening on infra.port whose
+    locations follow Dify 1.21.0's own reverse proxy, the API paths to the
+    host and port the api connection delivers, /e/ to the plugin_daemon
+    connection's, every other path to the console connection's, each with
+    the forwarding headers, timeouts and body size Dify's proxy sets.
+
+    The importing Recipe picks the delivery with the local config_delivery:
+    config_map, one ConfigMap holding the file under the key default.conf,
+    for a Kubernetes target; or compose_configs, one compose config named by
+    the local config_name, which the bundle checks.
+spec:
+  artifacts:
+    # The bundle. The server configuration the official nginx image reads from
+    # /etc/nginx/conf.d/default.conf, the one file its http block includes from
+    # that directory, as one bundle every Recipe running
+    # core/ai-agent/dify-reverse-proxy imports, so the routing table and the
+    # connections it is written from are read here once rather than in each
+    # Recipe.
+    #
+    # Where the text comes from. Dify's own reverse proxy at its tag 1.21.0
+    # (https://github.com/langgenius/dify/tree/1.21.0/docker/nginx, commit
+    # 2f409bc9), read from its files; each line quoted below is file:line at
+    # that tag, and a value Dify reads from a variable is the default its
+    # docker/envs/infrastructure/nginx.defaults sets.
+    #
+    #   - The routing table, conf.d/default.conf.template:8-89. Each location
+    #     keeps its path and its target; the API server's paths at :8, :14,
+    #     :29, :35, :41, :60, :67, :73, :79 and :85, each
+    #     "set $api_upstream api:5001;"; the plugin endpoint path at :47-52,
+    #     "set $plugin_daemon_upstream plugin_daemon:5002;" and, at :50,
+    #     "proxy_set_header Dify-Hook-Url $scheme://$host$request_uri;", which
+    #     tells the plugin runtime the address the request was made at; the
+    #     front end at :54, "set $web_upstream web:3000;". Here each target is
+    #     the host and port its connection delivers. $scheme is the scheme this
+    #     proxy is reached over, so behind a route or an ingress terminating
+    #     TLS that header, and X-Forwarded-Proto below, carry http.
+    #   - /socket.io/, at :20-27, proxies to NGINX_SOCKET_IO_UPSTREAM, whose
+    #     default is api_websocket:5001 (nginx.defaults:19), a websocket server
+    #     for real-time collaboration that core/dify does not run. The location
+    #     is not written, so a request there reaches the front end, as any
+    #     path the table does not name does.
+    #   - The certificate-challenge location and the TLS listener (:91-95,
+    #     filled by docker-entrypoint.sh:3-32 when Dify's own proxy answers a
+    #     certificate challenge or terminates TLS itself) are not written: a
+    #     route or an ingress in front of this proxy terminates TLS.
+    #   - The forwarding settings, proxy.conf.template:3-12, which every
+    #     location includes and are written into each one here, since a
+    #     location setting proxy_set_header of its own, as /e/ does, inherits
+    #     none from the server: "proxy_set_header Host $dify_request_host;",
+    #     "proxy_set_header X-Forwarded-For $remote_addr;",
+    #     "proxy_set_header X-Forwarded-Proto $scheme;",
+    #     "proxy_set_header X-Forwarded-Port $dify_request_port;",
+    #     "proxy_http_version 1.1;", "proxy_set_header Connection \"\";",
+    #     "proxy_buffering off;", "proxy_read_timeout ${NGINX_PROXY_READ_TIMEOUT};"
+    #     and "proxy_send_timeout ${NGINX_PROXY_SEND_TIMEOUT};", both 3600s
+    #     (nginx.defaults:16-17).
+    #   - $dify_request_host and $dify_request_port, the two maps those headers
+    #     read, nginx.conf.template:20-29, declared in the http block; this
+    #     file is included inside that block, so they are written at its head.
+    #   - The body size, nginx.conf.template:43,
+    #     "client_max_body_size ${NGINX_CLIENT_MAX_BODY_SIZE};", 100M
+    #     (nginx.defaults:14), written in the server block; the image's own
+    #     http block sets none, and NGINX's default is 1m.
+    #   - server_name, conf.d/default.conf.template:5, "_" (nginx.defaults:5).
+    #   - The rest of nginx.conf.template, worker_processes auto (:4,
+    #     nginx.defaults:13), worker_connections 1024 (:11) and
+    #     keepalive_timeout 65 (:40, nginx.defaults:15), is what the nginx
+    #     image's own /etc/nginx/nginx.conf sets, so it is left to the image.
+    #
+    # Where the delivery differs. Dify's proxy names each target through a
+    # variable and resolves it at request time through Docker's embedded DNS
+    # server, conf.d/default.conf.template:6,
+    # "resolver 127.0.0.11 valid=30s ipv6=off;", so a service recreated with
+    # another address is found again. The compose delivery writes it so,
+    # since a compose network serves that resolver. A Kubernetes cluster has
+    # no resolver at a fixed address, and a Service keeps its address for its
+    # lifetime, so the ConfigMap names each target directly and NGINX resolves
+    # it when it starts.
+    #
+    # The connections. Each socket's connection delivers its target's host
+    # and port on the inject pipe under two names: api as API_HOST and
+    # API_PORT, console as CONSOLE_HOST and CONSOLE_PORT, plugin_daemon as
+    # PLUGIN_DAEMON_HOST and PLUGIN_DAEMON_PORT. The pipe is read as a map, so
+    # a name nothing delivered is told apart from one delivered empty: a
+    # connection on one of these sockets leaving either name undelivered stops
+    # the build naming the inject block to write, rather than writing a
+    # location with an empty target. A socket nothing is wired to stops it
+    # too; in a build the Component's required sockets have it refused before
+    # this bundle renders.
+    # DELIBERATE NEAR-DUPLICATE of the block every Dify Recipe declares in its
+    # workload with its own sockets and names (helm/dify-web's, for one): this
+    # copy is the one both Recipes of this component share, because this
+    # bundle is where the table that reads the connections is written.
+    #
+    # How the file reaches the workload. The importing Recipe chooses through
+    # the local config_delivery. With config_map the bundle emits one
+    # ConfigMap holding the file under the key default.conf, named after the
+    # name the Recipe's provider gives the component followed by -config, the
+    # name the importing Recipe's volume sources; a local cannot read that
+    # name, so the suffix is written here and in that volume, and the two
+    # change together. With compose_configs it emits one compose config,
+    # named by the local config_name, which the importing Recipe declares as
+    # the instance name followed by -config and its volume sources, and the
+    # bundle stops the build when that local is missing or differs. Compose
+    # reads a $ in a config's content as the start of a variable of its own,
+    # so each $ of the file, NGINX's variables among them, is written $$ there,
+    # which Compose reads as one. Any other value, or none, stops the build.
+    #
+    # The template reads the importing Recipe's context: .infra.port,
+    # .context.inject.env, each connection on .context.uses with its socket,
+    # .context.instance_id, .context.rendered_name with config_map, and the
+    # locals named above.
+    Config:
+      # The file is named as a Kubernetes manifest, because with config_map it
+      # is one: kubectl apply reads a directory's .yaml, .yml and .json files
+      # and passes over the rest. A compose stack reads the fragment whatever
+      # its name.
+      dify-reverse-proxy-config.yaml: |
+        {{- $bundle := "DifyReverseProxyConfig#/artifacts/Config" }}
+        {{- $configName := printf "%s-config" .context.instance_id }}
+        {{- $have := toString (optional .locals "config_delivery" "") }}
+        {{- if not $have }}
+        {{- fail (printf "the Recipe importing %s does not declare the local config_delivery, which takes \"config_map\" or \"compose_configs\": whether this bundle delivers the reverse proxy's NGINX configuration as a ConfigMap, for a Kubernetes target, or as a compose config, for the compose target; declare it as one of the two" $bundle) }}
+        {{- else if not (has $have (list "config_map" "compose_configs")) }}
+        {{- fail (printf "the Recipe importing %s declares the local config_delivery as %q, but it takes \"config_map\" or \"compose_configs\": whether this bundle delivers the reverse proxy's NGINX configuration as a ConfigMap, for a Kubernetes target, or as a compose config, for the compose target; declare it as one of the two" $bundle $have) }}
+        {{- end }}
+        {{- $compose := eq $have "compose_configs" }}
+        {{- if $compose }}
+        {{- $have = toString (optional .locals "config_name" "") }}
+        {{- if not $have }}
+        {{- fail (printf "the Recipe importing %s does not declare the local config_name, which is the name of the compose config its workload mounts the reverse proxy's NGINX configuration from, which this bundle emits; declare it as %q" $bundle $configName) }}
+        {{- else if ne $have $configName }}
+        {{- fail (printf "the Recipe importing %s declares the local config_name as %q, but that local is the name of the compose config its workload mounts the reverse proxy's NGINX configuration from, which this bundle emits, and this bundle's side of it is %q; declare it as %q" $bundle $have $configName $configName) }}
+        {{- end }}
+        {{- else if not .context.rendered_name }}
+        {{- fail (printf "the Recipe importing %s declares the local config_delivery as \"config_map\", but its provider reports no rendered name for %q, and the ConfigMap is named after it; declare \"compose_configs\" on the compose target, or import this bundle from a Recipe whose provider names the component" $bundle .context.instance_id) }}
+        {{- end }}
+        {{- /* The connections: the names each socket's connection delivers its target's host and port under, read off
+          the inject pipe as a map, as the comment above sets out. */}}
+        {{- $env := optional (default dict .context.inject) "env" dict }}
+        {{- $reads := dict "api" (dict "API_HOST" "host" "API_PORT" "port") "console" (dict "CONSOLE_HOST" "host" "CONSOLE_PORT" "port") "plugin_daemon" (dict "PLUGIN_DAEMON_HOST" "host" "PLUGIN_DAEMON_PORT" "port") }}
+        {{- $required := list "api" "console" "plugin_daemon" }}
+        {{- $gaps := list }}{{ $wired := list }}
+        {{- range $alias, $edge := .context.uses }}{{ with get $reads $edge.socket }}
+        {{- $wired = append $wired $edge.socket }}{{ $missing := list }}{{ $shape := list }}
+        {{- range $var, $from := . }}{{ if not (hasKey $env $var) }}{{ $missing = append $missing $var }}{{ end }}{{ $shape = append $shape (printf "{ in: %s, from: %s }" $var $from) }}{{ end }}
+        {{- if $missing }}{{ $gaps = append $gaps (printf "the edge %q on its %s socket delivers no %s, so give that edge an inject block naming each from its target's provides — inject: { env: [ %s ] }" $alias $edge.socket (join " or " $missing) (join ", " $shape)) }}{{ end }}
+        {{- end }}{{ end }}
+        {{- range $socket := $required }}{{ if not (has $socket $wired) }}
+        {{- $vars := list }}{{ $shape := list }}{{ range $var, $from := get $reads $socket }}{{ $vars = append $vars $var }}{{ $shape = append $shape (printf "{ in: %s, from: %s }" $var $from) }}{{ end }}
+        {{- $gaps = append $gaps (printf "nothing is wired to its %s socket to deliver %s, so wire one and give its edge an inject block naming each from its target's provides — inject: { env: [ %s ] }" $socket (join " and " $vars) (join ", " $shape)) }}
+        {{- end }}{{ end }}
+        {{- if $gaps }}{{ fail (printf "core/ai-agent/dify-reverse-proxy %q writes its routing table from the hosts and ports its connections deliver on its inject pipe, but %s" .context.instance_id (join "; and " $gaps)) }}{{ end }}
+        {{- /* Each socket's target: on compose the NGINX variable Dify's proxy names it through and the address that
+          variable is set to; on Kubernetes the address itself. */}}
+        {{- $targets := dict }}
+        {{- $_ := set $targets "api" (dict "var" "api_upstream" "address" (printf "%s:%s" (toString (index $env "API_HOST")) (toString (index $env "API_PORT")))) }}
+        {{- $_ := set $targets "console" (dict "var" "web_upstream" "address" (printf "%s:%s" (toString (index $env "CONSOLE_HOST")) (toString (index $env "CONSOLE_PORT")))) }}
+        {{- $_ := set $targets "plugin_daemon" (dict "var" "plugin_daemon_upstream" "address" (printf "%s:%s" (toString (index $env "PLUGIN_DAEMON_HOST")) (toString (index $env "PLUGIN_DAEMON_PORT")))) }}
+        {{- /* The routing table, in the order Dify's proxy writes it; NGINX picks the longest matching prefix whatever
+          the order. */}}
+        {{- $locations := list }}
+        {{- $locations = append $locations (dict "path" "/console/api" "to" "api") }}
+        {{- $locations = append $locations (dict "path" "/api" "to" "api") }}
+        {{- $locations = append $locations (dict "path" "/v1" "to" "api") }}
+        {{- $locations = append $locations (dict "path" "/openapi" "to" "api") }}
+        {{- $locations = append $locations (dict "path" "/files" "to" "api") }}
+        {{- $locations = append $locations (dict "path" "/e/" "to" "plugin_daemon" "hook" true) }}
+        {{- $locations = append $locations (dict "path" "/" "to" "console") }}
+        {{- $locations = append $locations (dict "path" "/mcp" "to" "api") }}
+        {{- $locations = append $locations (dict "path" "/.well-known/oauth-protected-resource" "to" "api") }}
+        {{- $locations = append $locations (dict "path" "/.well-known/oauth-authorization-server" "to" "api") }}
+        {{- $locations = append $locations (dict "path" "/triggers" "to" "api") }}
+        {{- $locations = append $locations (dict "path" "/callbacks/human-input/v2/im/" "to" "api") }}
+        {{- /* The file, one line per entry, each written with NGINX's own $; the envelope below indents it and, on
+          compose, doubles each $. */}}
+        {{- $lines := list }}
+        {{- $lines = append $lines "# Dify's reverse proxy: the routing table of Dify 1.21.0's own NGINX" }}
+        {{- $lines = append $lines "# configuration (docker/nginx), each location forwarding to the service" }}
+        {{- $lines = append $lines "# wired to the proxy's socket of that name." }}
+        {{- $lines = append $lines "" }}
+        {{- $lines = append $lines "# The host and port the forwarding headers carry: the client's Host" }}
+        {{- $lines = append $lines "# header, else the server's name, and the port that header names." }}
+        {{- $lines = append $lines "map $http_host $dify_request_host {" }}
+        {{- $lines = append $lines "    default $http_host;" }}
+        {{- $lines = append $lines `    ""      $host;` }}
+        {{- $lines = append $lines "}" }}
+        {{- $lines = append $lines "" }}
+        {{- $lines = append $lines "map $http_host $dify_request_port {" }}
+        {{- $lines = append $lines `    default "";` }}
+        {{- $lines = append $lines `    ""      $server_port;` }}
+        {{- $lines = append $lines `    ~^(?:\[[^]]+\]|[^:]+):(?<dify_host_port>[0-9]+)$ $dify_host_port;` }}
+        {{- $lines = append $lines "}" }}
+        {{- $lines = append $lines "" }}
+        {{- $lines = append $lines "server {" }}
+        {{- $lines = append $lines (printf "    listen %v;" .infra.port) }}
+        {{- $lines = append $lines "    server_name _;" }}
+        {{- $lines = append $lines "    client_max_body_size 100M;" }}
+        {{- if $compose }}
+        {{- $lines = append $lines "    # Each target is resolved when a request arrives, through the compose" }}
+        {{- $lines = append $lines "    # network's own DNS server, so a service recreated with another address" }}
+        {{- $lines = append $lines "    # is found again." }}
+        {{- $lines = append $lines "    resolver 127.0.0.11 valid=30s ipv6=off;" }}
+        {{- end }}
+        {{- range $locations }}
+        {{- $t := get $targets .to }}
+        {{- $lines = append $lines "" }}
+        {{- $lines = append $lines (printf "    location %s {" .path) }}
+        {{- if $compose }}
+        {{- $lines = append $lines (printf "        set $%s %s;" $t.var $t.address) }}
+        {{- $lines = append $lines (printf "        proxy_pass http://$%s;" $t.var) }}
+        {{- else }}
+        {{- $lines = append $lines (printf "        proxy_pass http://%s;" $t.address) }}
+        {{- end }}
+        {{- if hasKey . "hook" }}
+        {{- $lines = append $lines "        proxy_set_header Dify-Hook-Url $scheme://$host$request_uri;" }}
+        {{- end }}
+        {{- $lines = append $lines "        proxy_set_header Host $dify_request_host;" }}
+        {{- $lines = append $lines "        proxy_set_header X-Forwarded-For $remote_addr;" }}
+        {{- $lines = append $lines "        proxy_set_header X-Forwarded-Proto $scheme;" }}
+        {{- $lines = append $lines "        proxy_set_header X-Forwarded-Port $dify_request_port;" }}
+        {{- $lines = append $lines "        proxy_http_version 1.1;" }}
+        {{- $lines = append $lines `        proxy_set_header Connection "";` }}
+        {{- $lines = append $lines "        proxy_buffering off;" }}
+        {{- $lines = append $lines "        proxy_read_timeout 3600s;" }}
+        {{- $lines = append $lines "        proxy_send_timeout 3600s;" }}
+        {{- $lines = append $lines "    }" }}
+        {{- end }}
+        {{- $lines = append $lines "}" }}
+        {{- /* The envelope: a compose config's content or a ConfigMap key, both block scalars holding the file at one
+          indentation. In the compose fragment the config's content key sits one column deeper than its name, the
+          shallowest place a block scalar of that indentation can hang from; the compose target reads the fragment's
+          configs and writes them into the compose file, so that column reaches no emitted byte. A blank line takes
+          no indentation. */}}
+        {{- $p := "    " }}
+        {{- $dollar := "$" }}
+        {{- if $compose }}{{ $dollar = "$$" }}{{ end }}
+        {{- if $compose -}}
+        configs:
+          {{ $configName }}:
+           content: |
+        {{- else -}}
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: {{ .context.rendered_name }}-config
+        data:
+          default.conf: |
+        {{- end }}
+        {{- range $lines }}
+        {{ if . }}{{ $p }}{{ replace "$" $dollar . }}{{ end }}
+        {{- end }}

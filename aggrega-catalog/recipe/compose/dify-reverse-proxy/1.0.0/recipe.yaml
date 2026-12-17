@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: dify-reverse-proxy
+  version: 1.0.0
+  license: BSD-2-Clause
+  description: >
+    Dify's reverse proxy on Docker Compose via the compose provider's Workload
+    synthesis: one service running the official nginx image on infra.port,
+    reached on the compose network under its service name. A Release setting
+    infra.published_port publishes it on the host's loopback address,
+    127.0.0.1, at that port, so a browser on the machine running the stack
+    opens the whole installation there and any process on that machine can
+    reach it; nothing on the host's other interfaces does. Unset, nothing is
+    published. It holds no state and declares no volume.
+
+    It writes the same routing table as helm/dify-reverse-proxy, from the
+    DifyReverseProxyConfig bundle, as a compose config mounted at
+    /etc/nginx/conf.d/default.conf. As Dify's own proxy does, it names each
+    target through a variable resolved when a request arrives, through the
+    compose network's DNS server, so a service recreated with another address
+    is found again. A connection leaving its host or port undelivered, or a
+    socket left unwired, halts the build naming the inject block to write.
+
+    Its health check opens a TCP connection to infra.port on the container's
+    IPv4 loopback with the nc the image's busybox provides.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: compose
+  implements: core/ai-agent/dify-reverse-proxy:1.0.0
+  # provides.host is the bare service name, the component's instance name, which
+  # every service on the compose network resolves.
+  #
+  # Where the service is reached. infra.port is the port NGINX listens on; a
+  # peer on the compose network reaches it at the service's own name on that
+  # port, which provides.port publishes. infra.published_port, which has no
+  # default, publishes it on the host's loopback address, 127.0.0.1: the
+  # service entry becomes a Loopback entry numbered published_port and naming
+  # the container port http, so the host's published_port forwards to
+  # infra.port. Unset, the entry is ClusterIP and nothing is published on the
+  # host.
+  provides:
+    host: "{{ .context.instance_id }}"
+    port: "{{ .infra.port }}"
+    protocol: "http"
+  # config_delivery tells the bundle below to deliver the configuration as a
+  # compose config, and config_name is that config's name, which the volume
+  # below sources and the bundle checks against its own side.
+  locals:
+    config_delivery: compose_configs
+    config_name: "{{ .context.instance_id }}-config"
+  # The routing table, from the DifyReverseProxyConfig bundle every Recipe of
+  # core/ai-agent/dify-reverse-proxy imports, so the table has one text on
+  # every target: with config_delivery set to compose_configs, one compose
+  # config named config_name, which this target delivers as one file at the
+  # path it is mounted at. The bundle writes each $ of the file $$, since
+  # Compose reads $ in a config's content as the start of a variable of its own
+  # and $$ is how it spells a literal $.
+  artifacts:
+    config:
+      $import: DifyReverseProxyConfig:1.0.0#/artifacts/Config
+  workload: |
+    apiVersion: aggrega.ai/v1beta1
+    kind: Workload
+    # A reverse proxy holds no durable state, so the stateless form, with no
+    # volume beyond its configuration, is correct.
+    form: stateless
+    containers:
+      main:
+        image: "nginx:{{ .infra.engine_version }}"
+        # The image's own start runs nginx in the foreground on its
+        # configuration, which includes every file in /etc/nginx/conf.d; the
+        # routing table is mounted there as default.conf, the one file that
+        # directory holds in the image, from the compose config the bundle
+        # emits. The image's start-up scripts leave a file differing from the
+        # one the image ships as it is.
+        ports:
+          http: {{ .infra.port }}
+        # NGINX documents no health endpoint, and every path the table holds
+        # forwards to a Dify service, so the service's healthcheck opens a TCP
+        # connection to the port the server listens on, with the nc the image's
+        # busybox provides. It is an exec probe naming 127.0.0.1 rather than a
+        # tcp probe: a tcp probe on this target connects to localhost, which
+        # this image resolves to ::1 first, and busybox nc tries that address
+        # alone, while the server listens on IPv4 alone, so the check would
+        # fail for ever on a server that answers. A service keeps one
+        # healthcheck, so one probe is declared.
+        health:
+          ready:
+            exec:
+              - nc
+              - "-z"
+              - 127.0.0.1
+              - "{{ .infra.port }}"
+            periodSeconds: 10
+            timeoutSeconds: 5
+        # The resource quantities are quoted so the rendered value stays a
+        # string whatever the Release supplies.
+        resources:
+          requests:
+            cpu: "{{ .infra.compute.cpu }}"
+            memory: "{{ .infra.compute.memory }}"
+          limits:
+            cpu: "{{ .infra.compute.cpu }}"
+            memory: "{{ .infra.compute.memory }}"
+        volumeMounts:
+          - name: config
+            path: /etc/nginx/conf.d/default.conf
+    volumes:
+      config:
+        configmap:
+          source: "{{ .locals.config_name }}"
+    # Published on the host's loopback address only while infra.published_port
+    # is set: see the comment above provides.
+    services:
+      default:
+    {{- with optional .infra "published_port" 0 }}
+        type: Loopback
+        ports:
+          http: {{ . }}
+    {{- else }}
+        type: ClusterIP
+        ports:
+          http: {{ .infra.port }}
+    {{- end }}
