@@ -1,0 +1,367 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Recipe
+metadata:
+  name: aegra
+  version: 1.0.0
+  description: >
+    Aegra on Kubernetes via the helm provider's Workload synthesis: a
+    Deployment of infra.replicas pods running the Release's image with
+    `aegra serve`, behind a ClusterIP Service on infra.port, ready on /ready
+    and live on /live, the probes Aegra documents for Kubernetes.
+
+    The database connection's host, port, user and database reach Aegra as
+    POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER and POSTGRES_DB, and the
+    credential attached on it as POSTGRES_PASSWORD via a secretKeyRef; with
+    none attached, the development literal `apppass` is written. A cache
+    connection is delivered as REDIS_URL with REDIS_BROKER_ENABLED set to true.
+
+    With infra.replicas above one, which needs a cache, each pod first runs
+    `aegra db upgrade` from the same image and the server runs with
+    RUN_MIGRATIONS_ON_STARTUP set to false; with one, the server applies
+    migrations as it starts. An inject block on a connection or on the
+    component delivers its env and file entries to the graphs' own code.
+    infra.published_port, a Docker Compose setting, is refused by name.
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  capability: helm
+  implements: core/ai-agent/aegra:1.0.0
+  # provides.host is the bare Service name "<rendered_name>-default": the helm
+  # provider names the synthesized ClusterIP Service so, with no namespace
+  # segment. A consumer in the same namespace reaches it under this name; one
+  # in another namespace qualifies it with this one on its own side.
+  provides:
+    host: "{{ .context.rendered_name }}-default"
+    port: "{{ .infra.port }}"
+    protocol: "http"
+  # infra keys read here: image, port, replicas, compute. infra.published_port
+  # publishes the server on the host's loopback address on Docker Compose. A
+  # Kubernetes cluster has no host a Release publishes onto that way, and a
+  # NodePort or LoadBalancer Service would open the port to the network rather
+  # than to one machine, so a set value is refused by name rather than ignored.
+  # infra.routes_authenticated is read by the component's own assertion and
+  # renders nothing here.
+  assertions:
+    published_port_not_on_kubernetes: >-
+      {{- if optional .infra "published_port" 0 -}}
+      {{- fail (printf "the component %q sets infra.published_port: publishing a port on the host is a Docker Compose setting; on Kubernetes reach it with `kubectl port-forward`, or attach `core/public-ingress` to expose it" .metadata.instance_id) -}}
+      {{- end -}}
+    # The compute block's two sub-keys carry defaults, which fill either one a
+    # Release leaves out; a sub-key the Release sets empty would leave the
+    # emitted container without that quantity, so this halts on it, naming
+    # each separately so the reader is told which one is empty.
+    compute_group_complete: >-
+      {{- $compute := optional .infra "compute" dict -}}
+      {{- if not (optional $compute "cpu" "") -}}
+      {{- fail "this Release sets part of infra.compute and leaves compute.cpu empty, so the rendered container would carry no CPU request or limit: set both compute.cpu and compute.memory together, or remove the compute block entirely to take the component's defaults" -}}
+      {{- end -}}
+      {{- if not (optional $compute "memory" "") -}}
+      {{- fail "this Release sets part of infra.compute and leaves compute.memory empty, so the rendered container would carry no memory request or limit: set both compute.cpu and compute.memory together, or remove the compute block entirely to take the component's defaults" -}}
+      {{- end -}}
+  workload: |
+    {{- /*
+      The connections. Aegra reads its database and its cache itself, under the
+      names its own settings define, so the variables below are rendered on
+      every connection, whether or not it writes an inject block. Aegra reads
+      DATABASE_URL in place of the POSTGRES_* variables when it is set, so that
+      name is kept from every inject block too. Each socket takes one
+      connection: Aegra reads one database and one cache, and a second
+      connection on either halts the build, naming both.
+
+      A database connection's target must publish protocol postgres, a user and
+      a database, the four values Aegra is handed beside the host and the port;
+      a target publishing anything else halts the build, naming what it
+      publishes. A cache connection's target publishing redis or valkey is
+      reached at redis://, and one publishing redis-tls or valkey-tls, which
+      accepts TLS alone, at rediss://, where Aegra's Redis client checks the
+      certificate against the image's default trust store; any other protocol
+      halts the build, naming it.
+
+      Replicas. Without a cache Aegra runs each run inside the process that
+      took it, and a second replica never sees that run, so a count above one
+      with no cache connection halts the build. Above one, each pod applies
+      Aegra's migrations before its server starts, in an init container
+      running `aegra db upgrade` from the same image with the same database
+      settings, and the server runs with RUN_MIGRATIONS_ON_STARTUP set to
+      false, as Aegra's own documentation sets out for several pods. Aegra takes
+      no lock around an upgrade, so pods starting together run it at once: on
+      an empty database one creates the schema and the others exit non-zero,
+      and the kubelet runs each failed init container again, which finds the
+      database current and exits zero. With one replica the server applies
+      migrations as it starts, its default.
+
+      Delivery to the graphs' own code. An inject block on a connection
+      dictates names that code reads: each env entry becomes a container
+      variable under the name it gives, read off the inject pipe, and each file
+      entry a read-only file at the absolute path it names, held in one
+      ConfigMap and mounted by subPath, so a path that is not absolute, or one
+      lying beneath another file's path, is refused. The component's own inject
+      block delivers its entries the same way, after the connections'. An arg
+      entry is refused, because the container's command is `aegra serve`,
+      which this recipe writes; any other mechanism is refused too. A dictated
+      variable named like one this recipe delivers itself halts the build,
+      naming both, since the compiler cannot see the names a recipe writes. A
+      refusal about one of the component's own block's entries names the block
+      rather than a connection.
+
+      DELIBERATE NEAR-DUPLICATE of the block reading the connections' inject
+      directives and .context.self_inject that every helm Recipe of an agent
+      built on a framework in this catalog declares, helm/langgraph among
+      them, differing in the names each delivers itself and the refusals its
+      own connections call for. It is part of a workload template, and no
+      catalog kind holds part of one for several Recipes to share.
+    */ -}}
+    {{- $pipe := default dict .context.inject }}
+    {{- $env := optional $pipe "env" dict }}
+    {{- $pipeFiles := optional $pipe "file" dict }}
+    {{- $ownEnv := dict }}
+    {{- $ownFile := dict }}
+    {{- range $mechanism, $names := default dict .context.self_inject }}
+    {{- range $name, $key := $names }}
+    {{- if eq $mechanism "env" }}{{ $_ := set $ownEnv $name true }}{{ end }}
+    {{- if eq $mechanism "file" }}{{ $_ := set $ownFile $name true }}{{ end }}
+    {{- end }}
+    {{- end }}
+    {{- $db := "" }}
+    {{- $cache := "" }}
+    {{- $cacheScheme := "redis" }}
+    {{- range $alias, $edge := .context.uses }}
+    {{- $published := default dict $edge.provides }}
+    {{- $proto := toString (optional $published "protocol" "") }}
+    {{- if eq $edge.socket "database" }}
+    {{- with $db }}{{ fail (printf "the database connections %s and %s of %q would both deliver POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER and POSTGRES_DB, and Aegra reads one database: keep one connection on the database socket" . $alias $.context.instance_id) }}{{ end }}
+    {{- $db = $alias }}
+    {{- if ne $proto "postgres" }}
+    {{- fail (printf "the database connection %s of %q reaches %q, which publishes protocol %s, and Aegra keeps its data in PostgreSQL alone: wire a PostgreSQL server, such as core/datastore/postgres, to the database socket" $alias $.context.instance_id $edge.target (default "none" $proto)) }}
+    {{- end }}
+    {{- if not (toString (optional $published "user" "")) }}
+    {{- fail (printf "the database connection %s of %q reaches %q, which publishes no user, and Aegra is handed the role it signs in as in POSTGRES_USER: wire a PostgreSQL server publishing its user" $alias $.context.instance_id $edge.target) }}
+    {{- end }}
+    {{- if not (toString (optional $published "database" "")) }}
+    {{- fail (printf "the database connection %s of %q reaches %q, which publishes no database, and Aegra is handed the database it keeps its data in as POSTGRES_DB: wire a PostgreSQL server publishing its database" $alias $.context.instance_id $edge.target) }}
+    {{- end }}
+    {{- end }}
+    {{- if eq $edge.socket "cache" }}
+    {{- with $cache }}{{ fail (printf "the cache connections %s and %s of %q would both deliver REDIS_URL, and Aegra reads one cache: keep one connection on the cache socket" . $alias $.context.instance_id) }}{{ end }}
+    {{- $cache = $alias }}
+    {{- if has $proto (list "redis-tls" "valkey-tls") }}{{ $cacheScheme = "rediss" }}
+    {{- else if not (has $proto (list "redis" "valkey")) }}
+    {{- fail (printf "the cache connection %s of %q reaches %q, which publishes protocol %s, and Aegra's job queue speaks the Redis protocol, over TLS to a cache publishing redis-tls or valkey-tls: wire a Redis or Valkey server, such as core/datastore/redis, to the cache socket" $alias $.context.instance_id $edge.target (default "none" $proto)) }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- $replicas := int .infra.replicas }}
+    {{- if and (gt $replicas 1) (not $cache) }}
+    {{- fail (printf "infra.replicas is %d on %q, and with no cache connection Aegra runs each run inside the process that took it, so the other replicas would never see it: wire a Redis or Valkey server to the cache socket, or set infra.replicas to 1" $replicas .context.instance_id) }}
+    {{- end }}
+    {{- $migrate := gt $replicas 1 }}
+    {{- $dbCredential := "" }}
+    {{- with $db }}{{ if hasKey (default dict (index $.context.uses .).features) "credential" }}{{ $dbCredential = . }}{{ end }}{{ end }}
+    {{- $taken := dict "PORT" "infra.port, which aegra serve reads under that name" "DATABASE_URL" "the database connection, since Aegra reads that name in place of the POSTGRES_* variables" }}
+    {{- with $db }}
+    {{- range $name := list "POSTGRES_HOST" "POSTGRES_PORT" "POSTGRES_USER" "POSTGRES_DB" "POSTGRES_PASSWORD" }}{{ $_ := set $taken $name (printf "the database connection %s" $db) }}{{ end }}
+    {{- end }}
+    {{- with $cache }}
+    {{- $_ := set $taken "REDIS_URL" (printf "the cache connection %s" .) }}
+    {{- $_ := set $taken "REDIS_BROKER_ENABLED" (printf "the cache connection %s" .) }}
+    {{- end }}
+    {{- if $migrate }}{{ $_ := set $taken "RUN_MIGRATIONS_ON_STARTUP" "infra.replicas, above one" }}{{ end }}
+    {{- $files := dict }}
+    {{- $dictated := dict }}
+    {{- range $alias, $edge := .context.uses }}
+    {{- range $mechanism, $entries := (default dict $edge.inject) }}
+    {{- range $name, $from := $entries }}
+    {{- if eq $mechanism "env" }}
+    {{- $_ := set $dictated $name (printf "the %s connection %s of %q" $edge.socket $alias $.context.instance_id) }}
+    {{- else if eq $mechanism "file" }}
+    {{- $_ := set $files $name (printf "the %s connection %s of %q" $edge.socket $alias $.context.instance_id) }}
+    {{- else if eq $mechanism "arg" }}
+    {{- fail (printf "the %s connection %s of %q dictates the command-line argument %q, and this realization starts the container with `aegra serve`, which it writes itself and to which it adds no argument: dictate the value as an env or a file entry in that inject block instead" $edge.socket $alias $.context.instance_id $name) }}
+    {{- else }}
+    {{- fail (printf "the %s connection %s of %q dictates %q under the delivery mechanism %q, and this realization delivers env and file entries only: dictate the value as an env or a file entry in that inject block instead" $edge.socket $alias $.context.instance_id $name $mechanism) }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- range $name, $v := $ownEnv }}{{ $_ := set $dictated $name (printf "the own inject block of %q" $.context.instance_id) }}{{ end }}
+    {{- range $name, $v := $ownFile }}{{ $_ := set $files $name (printf "the own inject block of %q" $.context.instance_id) }}{{ end }}
+    {{- range $name, $by := $dictated }}
+    {{- with optional $taken $name "" }}
+    {{- fail (printf "%s dictates the variable %s, which this realization already delivers from %s: dictate another name in that inject block" $by $name .) }}
+    {{- end }}
+    {{- end }}
+    {{- range $name, $by := $files }}
+    {{- if not (hasPrefix "/" $name) }}
+    {{- fail (printf "%s dictates a file at %q, and a file is written at an absolute path inside the container: write that path in that inject block starting with /" $by $name) }}
+    {{- end }}
+    {{- end }}
+    {{- range $path, $_ := $files }}
+    {{- range $other, $_ := $files }}
+    {{- if hasPrefix (printf "%s/" $path) $other }}
+    {{- fail (printf "the component %q is handed a file at %q and another at %q beneath it, and one path cannot be both a file and a directory: dictate the two files at paths neither of which lies beneath the other" $.context.instance_id $path $other) }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    apiVersion: aggrega.ai/v1beta1
+    kind: Workload
+    # Interchangeable replicas behind one address: Aegra keeps its state in the
+    # database, and with a cache its queued runs there too.
+    form: stateless
+    replicas: {{ $replicas }}
+    # Aegra's own documentation sets the grace period a few seconds above
+    # WORKER_DRAIN_TIMEOUT, 30 s by default: on SIGTERM a pod waits that long
+    # for its runs in flight to finish and hands the rest back to the queue.
+    terminationGracePeriodSeconds: 40
+    {{- if $migrate }}
+    # Aegra's migrations, applied before the server starts: see the comment at
+    # the top of this template.
+    initContainers:
+      - name: migrations
+        image: "{{ .infra.image }}"
+        command: ["aegra", "db", "upgrade"]
+        variables:
+    {{- with $db }}{{ $edge := index $.context.uses . }}
+          POSTGRES_HOST: "{{ $edge.provides.host }}"
+          POSTGRES_PORT: "{{ $edge.provides.port }}"
+          POSTGRES_USER: {{ toJson (toString $edge.provides.user) }}
+          POSTGRES_DB: {{ toJson (toString $edge.provides.database) }}
+    {{- end }}
+    {{- if not $dbCredential }}
+          POSTGRES_PASSWORD: apppass
+    {{- else }}
+        attachments:
+          POSTGRES_PASSWORD:
+            connection: "{{ $dbCredential }}"
+            from: credential
+            as: env
+    {{- end }}
+        resources:
+          requests:
+            cpu: "{{ .infra.compute.cpu }}"
+            memory: "{{ .infra.compute.memory }}"
+          limits:
+            cpu: "{{ .infra.compute.cpu }}"
+            memory: "{{ .infra.compute.memory }}"
+    {{- end }}
+    containers:
+      main:
+        image: "{{ .infra.image }}"
+        # The command Aegra documents for a container in a pod: its production
+        # server, which reads aegra.json from the image's working directory.
+        command: ["aegra", "serve"]
+        ports:
+          http: {{ .infra.port }}
+        variables:
+          PORT: "{{ .infra.port }}"
+    {{- with $db }}{{ $edge := index $.context.uses . }}
+          POSTGRES_HOST: "{{ $edge.provides.host }}"
+          POSTGRES_PORT: "{{ $edge.provides.port }}"
+          POSTGRES_USER: {{ toJson (toString $edge.provides.user) }}
+          POSTGRES_DB: {{ toJson (toString $edge.provides.database) }}
+    {{- end }}
+    {{- if not $dbCredential }}
+          # No credential on the database connection: the development literal
+          # the standard-library PostgreSQL Recipes start their server with.
+          POSTGRES_PASSWORD: apppass
+    {{- end }}
+    {{- with $cache }}{{ $edge := index $.context.uses . }}
+          REDIS_BROKER_ENABLED: "true"
+          REDIS_URL: "{{ $cacheScheme }}://{{ $edge.provides.host }}:{{ $edge.provides.port }}/0"
+    {{- end }}
+    {{- if $migrate }}
+          RUN_MIGRATIONS_ON_STARTUP: "false"
+    {{- end }}
+    {{- range $alias, $edge := .context.uses }}
+    {{- range $name, $from := (optional (default dict $edge.inject) "env" dict) }}
+          {{ toJson $name }}: {{ toJson (optional $env $name "") }}
+    {{- end }}
+    {{- end }}
+    {{- range $name, $_ := $ownEnv }}
+          {{ toJson $name }}: {{ toJson (optional $env $name "") }}
+    {{- end }}
+    {{- with $dbCredential }}
+        # The password attached on the database connection, delivered via a
+        # secretKeyRef naming that connection; its value renders into no file.
+        attachments:
+          POSTGRES_PASSWORD:
+            connection: "{{ . }}"
+            from: credential
+            as: env
+    {{- end }}
+    {{- if $files }}
+        volumeMounts:
+    {{- $i := 0 }}
+    {{- range $path, $_ := $files }}
+          - name: inject-files
+            path: {{ toJson $path }}
+            subPath: "file-{{ $i }}"
+            readonly: true
+    {{- $i = add $i 1 }}
+    {{- end }}
+    {{- end }}
+        # The probes Aegra's own documentation gives a Kubernetes pod: /ready
+        # answers once the database, the checkpointer and the store are
+        # reachable, and /live once the server serves. It states no
+        # timing, so the probes take Kubernetes' own.
+        health:
+          ready:
+            http: /ready
+          live:
+            http: /live
+        resources:
+          requests:
+            cpu: "{{ .infra.compute.cpu }}"
+            memory: "{{ .infra.compute.memory }}"
+          limits:
+            cpu: "{{ .infra.compute.cpu }}"
+            memory: "{{ .infra.compute.memory }}"
+    {{- if $files }}
+    volumes:
+      inject-files:
+        configmap:
+          source: "{{ .context.rendered_name }}-files"
+    {{- end }}
+    services:
+      default:
+        type: ClusterIP
+        ports:
+          http: {{ .infra.port }}
+  # The ConfigMap holding the file entries the connections and the component's
+  # own inject block dictate, keyed file-0, file-1 and so on in path order, the
+  # keys the workload's mounts read. It is emitted only while either one
+  # dictates a file, so a build with none renders nothing here. The pod mounts
+  # it by name, which resolves only in the pod's own namespace, so it carries
+  # the namespace the Release, or else the Aggregate, declares for the component
+  # through the aggrega.ai/namespace annotation, and none where it declares
+  # none.
+  artifacts:
+    aegra-files.configmap.yaml: |
+      {{- $pipeFiles := optional (default dict .context.inject) "file" dict }}
+      {{- $files := dict }}
+      {{- range $alias, $edge := .context.uses }}
+      {{- range $path, $from := (optional (default dict $edge.inject) "file" dict) }}
+      {{- $_ := set $files $path (optional $pipeFiles $path "") }}
+      {{- end }}
+      {{- end }}
+      {{- range $mechanism, $names := default dict .context.self_inject }}
+      {{- if eq $mechanism "file" }}{{ range $path, $key := $names }}{{ $_ := set $files $path (optional $pipeFiles $path "") }}{{ end }}{{ end }}
+      {{- end }}
+      {{- if $files -}}
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: {{ .context.rendered_name }}-files
+        {{- with optional (optional (default dict .context.annotations) "release" dict) "aggrega.ai/namespace" (optional (optional (default dict .context.annotations) "aggregate" dict) "aggrega.ai/namespace" "") }}
+        namespace: "{{ . }}"
+        {{- end }}
+      data:
+        {{- $i := 0 }}
+        {{- range $path, $v := $files }}
+        file-{{ $i }}: {{ toJson $v }}
+        {{- $i = add $i 1 }}
+        {{- end }}
+      {{- end }}

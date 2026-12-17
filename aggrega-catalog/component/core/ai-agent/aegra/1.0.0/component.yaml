@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Component
+metadata:
+  name: core/ai-agent/aegra
+  version: 1.0.0
+  license: Apache-2.0
+  # Aegra publishes no image of its own: its project template builds one from
+  # the application's graphs, its aegra.json and the aegra-cli package, ending
+  # in `aegra serve`. Every Aegra image therefore runs Python with the aegra
+  # command on its path, which the Recipes rely on for the migration step on
+  # Kubernetes and for the wait and the health check on Docker Compose.
+  description: >
+    Aegra, an open-source server for graphs built with LangGraph, run from an
+    image the Release supplies: Aegra with the application's graphs and its
+    aegra.json built in. Nothing is pinned; the build halts naming
+    `infra.image` until a Release sets it. It serves the API the LangGraph SDK
+    calls, assistants, threads and runs, on `infra.port`, 2026 by default, and
+    publishes its host, port and protocol.
+
+    The required `database` connection reaches PostgreSQL, delivered as
+    POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER, POSTGRES_DB and, from its
+    credential, POSTGRES_PASSWORD, by reference on Kubernetes. The optional
+    `cache` connection reaches Redis or Valkey as REDIS_URL with
+    REDIS_BROKER_ENABLED, the job queue several replicas share; without it each
+    run executes inside the process that took it. A cache that checks a
+    password is not reached.
+
+    On Kubernetes `infra.replicas` replicas run behind a Service, above one only
+    with a cache, each pod applying migrations with `aegra db upgrade` before
+    the server starts. Docker Compose runs one. Aegra's routes answer any
+    caller unless its configuration authenticates them, so core/public-ingress
+    or core/http-route halts the build until `infra.routes_authenticated`
+    affirms it does.
+  labels:
+    component.aggrega.ai/type: server
+    component.aggrega.ai/category: ai-agent
+    # The graphs it serves are the ones core/ai-agent/langgraph runs, and carry
+    # the same value.
+    agent.aggrega.ai/autonomy: autonomous
+    # Every Recipe of this component runs the server as containers the Release
+    # runs itself, so a single posture is its identity. Selector-only: never
+    # stamped onto rendered output.
+    component.aggrega.ai/hosting: self-hosted
+    component.aggrega.ai/upstream-licensing: osi-approved
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  # The image is the Release's own code built on Aegra, so the graphs in it
+  # read variables their author chose. The developer's own inject block on the
+  # component takes env and file entries, the two every Recipe of this
+  # component delivers: each env entry reaches the container under the name the
+  # developer gives it and each file entry at the path it gives. No Recipe
+  # delivers a value of the component's own under a name of its own, so no
+  # default exists for such an entry to replace.
+  inject: [env, file]
+
+  # Aegra reads both connections itself, under the names its own settings
+  # define, so the variables the Recipes deliver for them are no defaults: they
+  # are rendered whether or not the connection writes an inject block. Each
+  # socket still admits one, of env and file entries, for the graphs' own code:
+  # what it dictates is delivered beside Aegra's variables, as variables or as
+  # files at the absolute paths it names, and a dictated name equal to one the
+  # Recipes deliver halts the build, naming both.
+  usesSchema:
+    # The PostgreSQL server holding Aegra's assistants, threads and runs and the
+    # graphs' checkpoints and store. The Recipes deliver its published host,
+    # port, user and database as POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER and
+    # POSTGRES_DB, the variables Aegra reads when DATABASE_URL is unset, and
+    # refuse a target publishing a protocol other than postgres or publishing
+    # no user or no database. Every PostgreSQL realization in this catalog
+    # publishes all four and the protocol.
+    database:
+      selector: "component.aggrega.ai/category=datastore"
+      required: true
+      inject: [env, file]
+      # A statement about this connection's target, authored on the connection:
+      # the server it reaches takes no credential. It changes nothing this
+      # component renders.
+      valueSchema:
+        unauthenticated:
+          type: boolean
+          default: false
+          description: Declares that the database this connection reaches takes no credential, so a connection carrying none is intended rather than an omission. It changes nothing this component renders.
+      # The password Aegra presents, held on the connection it is presented on
+      # and shared with the server, which holds the same password in a slot of
+      # its own. Optional and transparent (inject: [env]), so a synthesized
+      # Workload references it as an env secret on helm and the compose Recipe
+      # reads it off the inject pipe; secret-kind-pinned but family-agnostic.
+      # Unattached, the Recipes write the development literal the
+      # standard-library PostgreSQL Recipes start their server with, so the
+      # stack runs with no external secret. To replace it, attach
+      # core/random-password on the connection, and the same credential on the
+      # server by core/referenced-secret.
+      featuresSchema:
+        credential:
+          selector: "feature.aggrega.ai/kind=secret"
+          sensitive: true
+          inject: [env]
+          description: "Optional password Aegra presents to the database this connection reaches, shared with that database. When attached, the Recipe delivers it as POSTGRES_PASSWORD (a Kubernetes secretKeyRef on helm, the inject pipe on compose); unattached, both Recipes write the development literal `apppass`, which this catalog publishes, so every Release that leaves the slot unattached shares that password."
+    # The Redis or Valkey server Aegra's job queue and its event broadcast run
+    # on. The selector admits a store whose engine label is kv; the Recipes
+    # reach one publishing protocol redis or valkey at redis://<host>:<port>/0,
+    # and one publishing redis-tls or valkey-tls, which accepts TLS alone, at
+    # rediss://, checking its certificate against the image's default trust
+    # store; any other protocol, such as Memcached's, halts the build naming
+    # it. Wired, the Recipes deliver that URL as REDIS_URL and
+    # REDIS_BROKER_ENABLED as true, and each replica takes runs off the shared
+    # queue; unwired, they deliver neither, and Aegra runs each run inside the
+    # process that took it, which holds for one replica only. Aegra reads a
+    # cache password only inside REDIS_URL, and the connection declares no
+    # credential slot, so a cache that checks a password is not reached: wire
+    # one that checks none, such as core/datastore/redis or
+    # core/datastore/valkey with nothing attached to its password slot.
+    cache:
+      selector: "component.aggrega.ai/category=datastore, datastore.aggrega.ai/engine=kv"
+      inject: [env, file]
+
+  schema:
+    values:
+      $ref: "BaseComponents#/schemas/BaseAgentParameter"
+    infra:
+      # The image is the Release's own: Aegra with the application's graphs
+      # and aegra.json, built as Aegra's project template builds it. Aegra
+      # publishes no image a Release could take unchanged, so there is no
+      # default.
+      image:
+        type: string
+        required: true
+        description: Container image running Aegra with the application's graphs and its aegra.json built in, as Aegra's project template builds it. The Recipes start it with `aegra serve`, the command Aegra documents for a container.
+      # Aegra's own default port, which the Recipes deliver as PORT, the
+      # variable `aegra serve` reads for it, and the port of the container, the
+      # Service and the published address.
+      port:
+        type: integer
+        min: 1024
+        max: 65535
+        default: 2026
+        description: Port the server listens on, delivered to it as PORT, and the port the component publishes; on Kubernetes the port of its Service.
+      # The port a person or a client on the machine running a Docker Compose
+      # stack reaches the server on. It is a key of its own, with no default,
+      # because port carries a default that fills it before any Recipe reads
+      # it: a Recipe cannot tell a Release that set port from one that left it,
+      # so publishing on port would publish on every build. Unset, nothing is
+      # published on the host. A Kubernetes realization refuses the key by
+      # name rather than ignore it.
+      published_port:
+        type: integer
+        min: 1024
+        max: 65535
+        description: Port published on the host's loopback address, 127.0.0.1, on Docker Compose, forwarding to infra.port inside the container; any process on this machine can reach it there. Unset, nothing is published. Kubernetes realizations refuse it; reach the Service with kubectl port-forward, or attach core/public-ingress.
+      # More than one replica shares runs through the cache's job queue, so
+      # the Kubernetes Recipe refuses a count above one with no cache wired,
+      # and the Docker Compose Recipe, which runs one container, refuses any
+      # count above one.
+      replicas:
+        type: integer
+        min: 1
+        default: 1
+        description: Replica count on Kubernetes. Above one, the cache connection must be wired, since without it each run executes inside the process that took it and the other replicas never see it, and each pod applies Aegra's migrations with `aegra db upgrade` before its server starts, which then runs with its own start-up migrations off. Docker Compose runs one container and refuses a count above one.
+      # The operator's word that Aegra authenticates the requests its routes
+      # take. Aegra's authentication is set in the aegra.json built into the
+      # image, which the build cannot see, so the Release affirms it, as
+      # core/ai-agent/mastra and core/ai-agent/google-adk take the same
+      # affirmation, and the component's assertion reads it before a
+      # core/public-ingress or core/http-route attachment publishes the routes
+      # through an ingress or a gateway.
+      routes_authenticated:
+        type: boolean
+        default: false
+        description: Operator affirmation that Aegra authenticates every request its routes take, through the authentication handler its aegra.json names. While false, its default, a core/public-ingress or core/http-route attachment on this component halts the build, because Aegra's routes answer any caller unless one is configured. An attachment is matched by those two Feature names, so one of a Feature that extends either under another name is not refused, though it may publish the routes as well. It changes nothing this component renders.
+      # The container's CPU and memory, as a Kubernetes request and limit and as
+      # a Docker Compose limit and reservation.
+      compute:
+        cpu:
+          type: string
+          default: 500m
+        memory:
+          type: string
+          default: 1Gi
+
+    # provides — Public API Contract
+    # Keys exported to consumers via `uses` topology edges: where a client
+    # reaches Aegra's API, served at the root of that address.
+    provides:
+      host:
+        type: string
+        required: true
+        description: DNS name a client reaches the server at, the Service's name on Kubernetes and the service's name on the compose network.
+      port:
+        type: integer
+        required: true
+        description: TCP port the server is reached on, following infra.port.
+      protocol:
+        type: string
+        description: URL scheme to reach `host` and `port` over, `http`, which a client composes its base URL on.
+
+  # A connection to a target its catalog labels a managed service
+  # (component.aggrega.ai/hosting: managed) carries a credential, or says on the
+  # connection that its target takes none. The rule reads the target's labels,
+  # the connection's unauthenticated value and its credential slot, all known
+  # before a Recipe binds, so it holds whichever Recipe renders this component;
+  # a self-hosted target draws nothing. The list names every socket of this
+  # component that declares unauthenticated.
+  #
+  # Aegra's routes answer any caller unless its aegra.json names an
+  # authentication handler, so a core/public-ingress or core/http-route
+  # attachment, which publishes them through an ingress or a gateway, halts the
+  # build until the Release affirms in infra.routes_authenticated that Aegra
+  # authenticates every request its routes take. The rule reads each
+  # attachment's type, whether the Aggregate or the Release wrote it and
+  # whether or not it carries a version, and the affirmation in infra, all
+  # known before a Recipe binds, so it holds whichever Recipe binds. It
+  # compares the type, its version removed, with those two Feature names,
+  # because an attachment as an assertion reads it carries its type, resolved
+  # version and values and nothing of what the Feature extends.
+  assertions:
+    managed_target_needs_a_credential: >-
+      {{- range $socket := list "database" -}}
+      {{- range $alias, $connection := (optional $.uses $socket dict) -}}
+      {{- $managed := eq (optional $connection.labels "component.aggrega.ai/hosting" "") "managed" -}}
+      {{- $optedOut := optional $connection.values "unauthenticated" false -}}
+      {{- if and $managed (not (hasKey $connection.features "credential")) (not $optedOut) -}}
+      {{- fail (printf "the %s connection %s of %q reaches %q, whose component.aggrega.ai/hosting label is managed, with no credential: attach one under credential on that connection, or set unauthenticated: true in its values" $socket $alias $.metadata.instance_id $connection.target) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
+    published_routes_are_authenticated: >-
+      {{- range $name, $feature := .features -}}
+      {{- $type := first (splitList ":" $feature.type) -}}
+      {{- if and (has $type (list "core/public-ingress" "core/http-route")) (not (optional $.infra "routes_authenticated" false)) -}}
+      {{- fail (printf "%q publishes its routes through its %s attachment %s, and Aegra's routes answer any caller unless its aegra.json names an authentication handler: set infra.routes_authenticated to true on it in the Release, once Aegra authenticates every request its routes take, or remove the attachment" $.metadata.instance_id $type $name) -}}
+      {{- end -}}
+      {{- end -}}
