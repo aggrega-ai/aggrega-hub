@@ -1,0 +1,353 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Cognitio S.r.l.
+
+apiVersion: aggrega.ai/v1beta1
+kind: Component
+metadata:
+  name: core/ai-agent/dify-plugin-daemon
+  version: 1.1.0
+  license: Apache-2.0
+  description: >
+    The Dify plugin runtime — the service that installs and runs the plugins a
+    Dify installation's model providers and tools are delivered as. Every model
+    call and every tool invocation an application makes is dispatched through it,
+    so an installation with no plugin runtime can edit a workflow but cannot run
+    one. It keeps its own plugin catalogue and installation records in a
+    dedicated database on the PostgreSQL backend wired through the `backend`
+    uses-socket, coordinates through the Redis-compatible cache wired through
+    `cache`, and calls back into the API server over the internal API on the
+    `api` socket to resolve workspace and credential context. It verifies each
+    package's signature before running it.
+
+    Each replica prepares the environments of the plugins it runs on a volume
+    of its own. Installed packages live on that volume too, so one replica
+    runs, unless an S3-API object store is wired through `package_store`: then
+    every replica reads installed packages from the store's bucket, launches
+    what another replica installed and takes a lock in the cache before
+    preparing an environment, and infra.replicas sets how many run. The
+    runtime's own README says its community edition does not scale out
+    smoothly with the number of replicas.
+
+    Exports its host, port and protocol to consumers via the uses topology. It
+    serves its own metrics in the Prometheus format at /metrics/ on that port,
+    on by default and asking no key, and its Recipe publishes where: one
+    address as `metrics_endpoint`, or, while more than one replica runs, the
+    Service a scraper discovers every replica behind.
+  labels:
+    component.aggrega.ai/type: stateful-server
+    component.aggrega.ai/category: ai-agent
+    # Every Recipe of this component runs the plugin runtime as containers in
+    # the Release's own cluster, so a single posture is its identity.
+    # Selector-only: never stamped onto rendered output.
+    component.aggrega.ai/hosting: self-hosted
+    component.aggrega.ai/upstream-licensing: osi-approved
+  maintainers:
+    - name: Massimiliano Ferrero
+      email: m.ferrero@cognitio.it
+spec:
+  # Self-inject allowlist: the component may inject resolved uses-edge values
+  # into the env delivery mechanism.
+  inject: [env]
+
+  usesSchema:
+    # The PostgreSQL backend holding the runtime's plugin catalogue and
+    # installation records, in a database of its own alongside the platform's.
+    backend:
+      selector: "component.aggrega.ai/category=datastore"
+      inject: [env]
+      required: true
+      # A statement about this connection's target, authored on the connection:
+      # the backend it reaches takes no credential. It changes nothing this
+      # component renders.
+      valueSchema:
+        unauthenticated:
+          type: boolean
+          default: false
+          description: Declares that the backend this connection reaches takes no credential, so a connection carrying none is intended rather than an omission. It changes nothing this component renders.
+      # Optional backend password, held on the connection it is presented on and
+      # shared with the backend. When attached, supplies the PostgreSQL password
+      # via the credential subsystem; when unattached, the Recipe falls back to
+      # its inline development default.
+      # To replace the Recipe's development default, attach core/random-password
+      # on the connection: the cluster generates it, and the backend takes the
+      # same credential by core/referenced-secret.
+      featuresSchema:
+        credential:
+          selector: "feature.aggrega.ai/kind=secret"
+          sensitive: true
+          inject: [env]
+          description: "Optional password the runtime presents to the backend this connection reaches, shared with that backend. When attached, supplies the backend password via the credential subsystem; unattached, the Recipe uses the development literal `apppass`, which this catalog publishes, so every Release that leaves the slot unattached shares that password."
+    # The Redis-compatible cache the runtime coordinates through. A cache
+    # publishing protocol valkey-tls or redis-tls is reached over TLS, the runtime checking
+    # its certificate and the name dialed against the authority in server_ca
+    # where one is attached, and against the image's system roots where not; a
+    # cache publishing another value served over TLS halts the build, naming
+    # the connection.
+    cache:
+      selector: "component.aggrega.ai/category=datastore"
+      inject: [env]
+      required: true
+      # The authority the runtime checks the cache's certificate against, for a
+      # cache whose certificate an authority the image does not already trust
+      # signs; secret-kind-pinned and sensitive as every secret-kind slot is,
+      # delivered as a file.
+      featuresSchema:
+        server_ca:
+          selector: "feature.aggrega.ai/kind=secret"
+          sensitive: true
+          inject: [file]
+          description: "Optional authority the runtime checks the cache's certificate against while the cache publishes protocol valkey-tls or redis-tls, where the image does not already trust the authority that signs it. Its Secret holds ca.crt. The Recipe mounts the whole Secret read-only and points the runtime's cache client at the file. The build halts on a server_ca publishing no Secret name, and on one wired to a cache served without TLS. Fill it with core/referenced-secret."
+      valueSchema:
+        db_index:
+          type: integer
+          min: 0
+          max: 15
+          default: 0
+          description: Redis logical-database index the runtime uses on this connection.
+    # The API server the runtime calls over the internal API to resolve
+    # workspace and credential context for a plugin invocation.
+    api:
+      selector: "component.aggrega.ai/category=ai-agent"
+      inject: [env]
+      required: true
+      # A statement about this connection's target, authored on the connection:
+      # the API server it reaches takes no credential. It changes nothing this
+      # component renders.
+      valueSchema:
+        unauthenticated:
+          type: boolean
+          default: false
+          description: Declares that the API server this connection reaches takes no credential, so a connection carrying none is intended rather than an omission. It changes nothing this component renders.
+      # Optional internal-API key, held on the connection it is presented on. The
+      # runtime presents this key on every call back into the API server's
+      # internal API, and the server admits the call only when the value matches
+      # its own inner_api_key slot, which the task worker declares too, so the
+      # same credential is attached on this connection and on both of those
+      # slots, or on none of them. Unattached, the Recipe uses a pinned
+      # development literal.
+      # To replace the Recipe's development default, attach core/random-password
+      # on the API server: the cluster generates it, and the others take the same
+      # credential by core/referenced-secret.
+      featuresSchema:
+        credential:
+          selector: "feature.aggrega.ai/kind=secret"
+          sensitive: true
+          inject: [env]
+          description: "Optional credential the runtime presents on every call back into the internal API of the API server this connection reaches, which the server compares against its own. The API server and the task worker hold the same key in their inner_api_key slots, so the credential is attached to all three or to none: attaching it to some of them leaves the rest carrying a different value, which renders cleanly and is refused when the call is made. Unattached, the Recipe uses the pinned development literal `dify-plugin-inner-api-key`, suitable for evaluation only and published in this catalog, so every Release that leaves the slot unattached shares it."
+    # The object store the replicas share installed plugins through, reached
+    # over the S3 API. Wired, the runtime keeps installed packages, uploaded
+    # package files, plugin assets and the data plugins store under prefixes
+    # of the bucket the store publishes, instead of on its volume. Every
+    # replica lists the installed packages there every 30 s and launches what
+    # it does not yet run, so a plugin installed through one replica runs on
+    # all of them, and a request for a plugin a replica does not yet run is
+    # forwarded to one that does, at that pod's own address on the dispatch
+    # port. Each replica still unpacks every plugin and prepares its
+    # environment in a working directory on its own volume, which is never
+    # shared: replicas preparing one directory at once undo each other's work.
+    # A lock in the cache keeps two replicas from preparing the same plugin at
+    # once. Packages installed onto the volume before a store is wired are not
+    # in its bucket, and the runtime launches only what the bucket lists. The
+    # selector admits a storage resource, an object store, and refuses a
+    # backup controller, which the catalog files under storage too but types
+    # server; the Recipe halts on a store publishing a protocol other than s3.
+    package_store:
+      selector: "component.aggrega.ai/type=resource,component.aggrega.ai/category=storage"
+      inject: [env]
+      required: false
+      # How the runtime addresses the bucket, set by the operator on the
+      # connection.
+      infraSchema:
+        force_path_style:
+          type: boolean
+          default: true
+          description: Address the bucket as a path segment of the store's endpoint rather than as a prefix of its host name. Self-hosted S3-compatible stores, SeaweedFS among them, take the path form; a store reached in virtual-hosted style takes false.
+      # The access key the runtime signs every request to the store with, both
+      # halves held on the connection it is presented on. Both are required:
+      # the runtime signs with the pair as given and has no default, so a
+      # connection missing either halts the build naming the slot. Transparent
+      # (inject: [env]) so the Workload delivers each from its Secret.
+      featuresSchema:
+        access_key_id:
+          selector: "feature.aggrega.ai/kind=secret"
+          sensitive: true
+          inject: [env]
+          required: true
+          description: "Access key identifier the runtime signs every request to the object store this connection reaches with, beside secret_access_key on the same connection. Required on every package_store connection, with no default. For a self-hosted store it is the identifier of the account the store's own access_key_id slot holds; for a managed one, the key of a principal the bucket admits."
+        secret_access_key:
+          selector: "feature.aggrega.ai/kind=secret"
+          sensitive: true
+          inject: [env]
+          required: true
+          description: "Secret access key paired with this connection's access_key_id, which the runtime signs every request to the object store with. Required on every package_store connection, with no default. For a self-hosted store it is the secret of the account the store's own secret_access_key slot holds; for a managed one, the secret of the key access_key_id names."
+
+  featuresSchema:
+    # Optional plugin-runtime key slot. The runtime admits a call only from a
+    # caller presenting this key, and the API server and the task worker present
+    # it on every call they make, each on its own connection to the runtime, so
+    # the same credential is attached to this slot and to both of those
+    # connections, or to none of them. Unattached, the Recipe uses a pinned
+    # development literal.
+    # To replace the Recipe's development default, attach core/random-password: the
+    # cluster generates it, and the connections presenting it take it by
+    # core/referenced-secret.
+    plugin_daemon_key:
+      selector: "feature.aggrega.ai/kind=secret"
+      sensitive: true
+      inject: [env]
+      description: "Optional credential the runtime requires of every caller, and which the API server and the task worker present on every call they make, each on its own connection to the runtime. The same credential is attached here and on both connections, or on none: attaching it to some of them leaves the rest carrying a different value, which renders cleanly and is refused when the call is made. Unattached, the Recipe uses the pinned development literal `dify-plugin-daemon-server-key`, suitable for evaluation only and published in this catalog, so every Release that leaves the slot unattached shares it."
+
+  schema:
+    values:
+      # Developer Intent — filled by the Developer in the Aggregate.
+      plugin_database:
+        type: string
+        default: dify_plugin
+        description: Name of the database the runtime keeps its plugin catalogue in. It sits on the same backend as the platform's own database and is separate from it, so an installation that reuses one server for both keeps the two schemas apart.
+      verify_signature:
+        type: boolean
+        default: true
+        description: Whether a plugin package must carry a valid signature before the runtime will install it. Left at the default, an unsigned package is refused, which is what stops arbitrary code entering the installation through the plugin path. Set it false only for an installation that develops its own unsigned plugins.
+      max_package_size:
+        type: integer
+        min: 1
+        default: 52428800
+        description: Largest plugin package, in bytes, the runtime accepts for installation.
+      max_execution_timeout:
+        type: integer
+        min: 1
+        default: 600
+        description: How long, in seconds, one plugin invocation may run before the runtime stops it.
+    infra:
+      # Operational Sizing — filled by the Operator in the Release. Developer
+      # never sees this.
+      port:
+        type: integer
+        min: 1024
+        max: 65535
+        default: 5002
+        description: HTTP listen port the plugin-dispatch API is served on.
+      engine_version:
+        type: string
+        default: "0.6.10-local"
+        description: Dify plugin-runtime container image tag. The runtime is released on its own cadence, so this tag moves independently of the API server's.
+      # How many plugin runtimes run. Above one they share installed packages
+      # through the package_store connection, so the Kubernetes realization
+      # halts on a count above one with nothing wired there, naming the socket,
+      # and the Docker Compose realization, which runs one runtime, refuses any
+      # count above one. Each replica unpacks every installed plugin and
+      # prepares its environment on its own volume, so a replica starting up
+      # prepares every installed plugin before it runs it.
+      replicas:
+        type: integer
+        min: 1
+        default: 1
+        description: Number of plugin runtimes on Kubernetes. Above one, an S3-API object store must be wired through package_store; the replicas share installed packages through its bucket and a lock in the cache, while each prepares plugin environments on its own volume. Docker Compose runs one and refuses a count above one. The runtime's own README says its community edition does not scale out smoothly with the number of replicas.
+      compute:
+        cpu:
+          type: string
+          default: 500m
+        memory:
+          type: string
+          default: 1Gi
+      storage:
+        type: object
+        properties:
+          size:
+            type: string
+            default: 5Gi
+            description: Size of each replica's persistent volume, holding the environments it prepares for the plugins it runs and, with no package_store connection, the installed plugin packages.
+          type:
+            type: string
+            description: >
+              Storage class the persistent volume is provisioned from. Leave it
+              unset to take the cluster's default storage class; set it to name
+              another class the cluster offers.
+      overrides:
+        type: object
+        additionalProperties: true
+        description: Provider-specific overrides. Accepts any nested structure. Each Recipe documents which keys it reads.
+    provides:
+      # Public API Contract — keys exported to consumers via uses topology edges.
+      host:
+        type: string
+        required: true
+        description: >
+          In-cluster DNS name of the Service fronting the plugin runtime. The
+          API server dials this name to dispatch a model call or a tool
+          invocation.
+      port:
+        type: integer
+        required: true
+        description: >
+          TCP port that Service accepts dispatch requests on. It follows the
+          port an operator set in the Release, so a consumer reads it rather
+          than assuming a default.
+      protocol:
+        type: string
+        description: URL scheme to reach `host` and `port` over, which a consumer composes its base URL on.
+      # Where a Prometheus server scrapes the runtime's own metrics. The runtime
+      # serves them in the Prometheus format on the port it serves dispatch on,
+      # on by default, and asks no key for them: the key it requires of every
+      # caller guards its plugin, invocation and profiling routes, and the
+      # metrics route is outside them. The route is /metrics/, with its
+      # trailing slash. A Recipe publishes exactly one of two shapes and
+      # leaves the other empty:
+      #   - metrics_endpoint, one address, where one address reaches the whole
+      #     runtime: the Kubernetes realization while infra.replicas is 1, and
+      #     Docker Compose, which runs one runtime;
+      #   - metrics_service, metrics_service_port and metrics_path, where the
+      #     Kubernetes realization runs more than one replica: its Service
+      #     balances across them, so one address would reach a single replica
+      #     per scrape, and a scraper instead discovers every endpoint behind
+      #     that Service.
+      # The Recipe spells the address out in full from its own host and port,
+      # because a provides entry cannot read another. None of the keys carries
+      # a namespace: a scraper reads where the target runs from its own
+      # connection.
+      metrics_endpoint:
+        type: string
+        description: >
+          The full address Prometheus scrapes this component's metrics at —
+          scheme, host, port and path, `http://<host>:<port>/metrics/` on the
+          dispatch port. Empty where the component serves none reachable, and
+          while the Kubernetes realization runs more than one replica, which
+          then publishes `metrics_service` instead.
+      metrics_service:
+        type: string
+        description: >
+          Name of the Service every replica's metrics sit behind, for a scraper
+          that discovers each endpoint of that Service rather than scraping
+          one address. Set by the Kubernetes realization while infra.replicas
+          is above one, beside `metrics_service_port` and `metrics_path`; empty
+          otherwise.
+      metrics_service_port:
+        type: string
+        description: >
+          Name of the port of `metrics_service` that carries the metrics,
+          `http`. Set and empty together with `metrics_service`.
+      metrics_path:
+        type: string
+        description: >
+          Path the metrics are served at, `/metrics/`, published beside
+          `metrics_service`. Empty where the runtime publishes
+          `metrics_endpoint`, which carries its own path.
+
+  # A connection to a target its catalog labels a managed service
+  # (component.aggrega.ai/hosting: managed) carries a credential, or says on the
+  # connection that its target takes none. The rule reads the target's labels,
+  # the connection's unauthenticated value and its credential slot, all known
+  # before a Recipe binds, so it holds whichever Recipe renders this component;
+  # a self-hosted target draws nothing. The list names every socket of this
+  # component that declares unauthenticated.
+  assertions:
+    managed_target_needs_a_credential: >-
+      {{- range $socket := list "backend" "api" -}}
+      {{- range $alias, $connection := (optional $.uses $socket dict) -}}
+      {{- $managed := eq (optional $connection.labels "component.aggrega.ai/hosting" "") "managed" -}}
+      {{- $optedOut := optional $connection.values "unauthenticated" false -}}
+      {{- if and $managed (not (hasKey $connection.features "credential")) (not $optedOut) -}}
+      {{- fail (printf "the %s connection %s of %q reaches %q, whose component.aggrega.ai/hosting label is managed, with no credential: attach one under credential on that connection, or set unauthenticated: true in its values" $socket $alias $.metadata.instance_id $connection.target) -}}
+      {{- end -}}
+      {{- end -}}
+      {{- end -}}
