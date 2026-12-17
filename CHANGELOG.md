@@ -4,6 +4,22 @@ This file lists the releases of the Aggrega catalog, each named by the date of i
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2026.12.17] - 2026-12-17
+
+### Added
+
+- core/ai-agent/aegra runs a graph server for your LangGraph application, with PostgreSQL and an optional Redis, on Kubernetes and Docker Compose.
+- core/egress-allowlist admits address ranges for the whole component, with exceptions, such as the internet for a forward proxy.
+- Dify's plugin runtime runs several replicas on Kubernetes, sharing installed plugins through an S3-API object store.
+
+### Fixed
+
+- arm/server-app-service 1.2.0 delivers a core/referenced-secret attachment as a Key Vault reference app setting, and halts while infra.overrides.identity_ids is unset.
+- terraform/server-app-service 1.2.0 delivers a core/referenced-secret attachment as a Key Vault reference app setting, instead of ignoring it.
+- arm/redis-azure-managed 1.1.0 builds a Release that gives the cache no infra.overrides, instead of failing with a template type error.
+- Dify's API server on Kubernetes gets the time its first start needs before its liveness check counts.
+- Dify's published app links follow the console's address, and plugin endpoint and trigger addresses follow the public base URL, on every target.
+
 ## [2026.12.11] - 2026-12-11
 
 ### Added
