@@ -4,6 +4,14 @@ This file lists the releases of the Aggrega catalog, each named by the date of i
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2026.12.18] - 2026-12-18
+
+### Added
+
+- core/ai-agent/dify-reverse-proxy serves a Dify installation on one hostname, routing the console, the APIs and plugin endpoints.
+- helm/redis-external reaches an existing Redis server, and Dify's components reach a cache that asks for a password, on Kubernetes.
+- Dify's Compose Recipes deliver a cache password; its cloud Recipes refuse one by name, since the container services cannot compose the broker's address.
+
 ## [2026.12.17] - 2026-12-17
 
 ### Added
