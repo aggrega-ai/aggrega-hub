@@ -4244,18 +4244,15 @@ resource for the scope that carries it" below sets out how.
 A published Aggregate exposes an enable/disable parameter per optional component
 so a Release can toggle that component's presence per environment. The
 convention: declare a boolean parameter such as `enable_cache` in the Aggregate's
-`parameters`, and have the component's presence expression reference it. A
+`parameters`, and have the component's `active` expression reference it. A
 Release then flips the component on or off by fulfilling the parameter,
 without editing the Aggregate's topology.
 
-Per-component presence toggling is documentation-only today; it becomes
-authorable in a future iteration when the optional-component capability ships.
-Author the Aggregate's `parameters` with the enable-flag in place now so the
-intent is captured; the `active:` expression that consumes it takes the following
-shape once the capability lands:
+`active` is a boolean, or a string template over `.parameters` that resolves to
+a boolean; it defaults to true. A component whose `active` resolves to false is
+absent from the compiled topology.
 
 ```yaml
-# authorable once the optional-component capability ships
 spec:
   parameters:
     enable_cache:
@@ -4263,15 +4260,23 @@ spec:
       default: true
   components:
     cache:
-      type: core/datastore/valkey:1.0.0
-      # active: "{{ .parameters.enable_cache }}"
-      #   the active expression gates whether this component
-      #   enters the graph; authorable in a future iteration
+      type: core/datastore/memcached
+      active: "{{ .parameters.enable_cache }}"
 ```
 
-Until the capability ships, declare the enable-parameter as the intended
-convention and document which component it is meant to gate; do not author the
-`active:` expression itself yet.
+A Release of that Aggregate sets the parameter under `spec.parameters`:
+
+```yaml
+spec:
+  aggregate: aggregate
+  parameters:
+    enable_cache: false
+```
+
+Built for the Docker Compose target, `enable_cache: false` writes no `cache`
+service and no file for the boundary; `enable_cache: true` writes the `cache`
+service. Document which component each enable-parameter gates,
+so a Release author knows what the flag turns off.
 
 ### Reference-realization Recipes
 
