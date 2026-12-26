@@ -4,6 +4,12 @@ This file lists the releases of the Aggrega catalog, each named by the date of i
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2026.12.26] - 2026-12-26
+
+### Added
+
+- Dify's API server and worker share files through an S3-API object store on the `file_storage` connection, which knowledge bases and streamed workflows need.
+
 ## [2026.12.18] - 2026-12-18
 
 ### Added
