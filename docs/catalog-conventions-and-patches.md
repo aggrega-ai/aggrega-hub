@@ -6136,20 +6136,50 @@ are admitted to every component.
 
 A component this build does not render gets no policy, and the components that
 use it no rule for it; it halts the build only where a caller or an entry of the
-attachment names it. Where the build renders none of them, no policy is written,
-and any workload the host still renders halts the build, named, since no policy
-would cover its pods. A component declaring no port gets an ingress policy
-admitting nothing, and halts the build only where a caller, a component beside
-it or an entry of the attachment names it. A caller whose own Recipe declares
-components is admitted by the pods of those whose `uses` names the socket it
-connects through, and halts the build where all of them are switched off.
+attachment names it. Where the build renders none of them, it halts, naming any
+workload the host still renders, which belongs to none of them. A component
+declaring no port gets an ingress policy admitting nothing, and halts the build
+only where a caller, a component beside it or an entry of the attachment names
+it, or where a caller of the whole host, or a source naming no component, finds
+no component declaring one. A caller whose own Recipe declares components is
+admitted by the pods of those whose `uses` names the socket it connects through,
+and halts the build where all of them are switched off.
 
-Policies add up, so a component whose controller selects by labels that another
-component's pods also carry halts the build, naming both: a chart whose
-workloads share one selector is declared as one component. Where the Recipe
-declares no components, one rule list serves every workload the host renders,
-and a caller connected to one component the host exports halts the build, since
-admitting it to every pod would be wider than its connection.
+**A selector that also takes another component's pods halts the build.** A chart
+may tell its components apart by pod labels while its controllers select by a
+label they all share. The build halts, naming both workloads and the component
+that would be opened as well, where that would open more than is declared:
+between the host's own components, since policies add up; for a caller, where
+the selector also takes a component of the caller that does not use the
+connection; for a target, where it also takes one no connection of the host
+reaches. The way out is a controller selector of its own for each component, or
+declaring the two as one component.
+
+Two components of a caller that both use the connection may share a selector, as
+may two of a target that are both connected to, as long as every workload the
+selector takes gives render facts. A custom kind, or an item of a `kind: List`,
+gives none, so one in the other component halts the build although that
+component is connected. Two components of a target sharing a selector are each
+admitted on the ports of both, since the rule for either selects the pods of
+both.
+
+What the build does not check is admitted with no message:
+
+- **Bare Pods of a caller or a target.** No controller owns them, so they are
+  selected by the identity labels the build stamps, which every bare Pod of that
+  component of the Aggregate carries.
+- **Pods of a caller or a target that come from another render.** Where its
+  Recipe takes one component from its chart and writes another under
+  `artifacts:`, neither's selectors are checked against the other's pods. The
+  author of that Recipe writes the labels of the second and keeps them out of
+  the chart's selectors.
+- **Between the host's own components, a workload that both comes from another
+  render and gives no render facts.** The host's other workloads are compared
+  across renders, bare Pods included.
+
+Where the Recipe declares no components, one rule list serves every workload the
+host renders, and a caller connected to one component the host exports halts the
+build, since admitting it to every pod would be wider than its connection.
 
 **Ports are what containers declare.** caller-allowlist admits its peers on the
 ports the host's containers declare; egress-allowlist admits each target on the
