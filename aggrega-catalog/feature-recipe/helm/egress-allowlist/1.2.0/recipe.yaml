@@ -31,7 +31,8 @@ metadata:
     such selector selects; a component rendering no pods; a selector that also
     takes another component's pods; an entry naming no range, or a target or a
     component it cannot; an exception outside its range; and DNS pods named by
-    nothing.
+    nothing. Not checked for a target: bare Pods, and its chart's workloads
+    against those its Recipe adds as artifacts.
   maintainers:
     - name: Massimiliano Ferrero
       email: m.ferrero@cognitio.it
@@ -62,24 +63,35 @@ spec:
   # Rule lists. The attached component gets one rule list, which every policy
   # carries, unless its Recipe declares components: then each component gets
   # its own, built by the same block from that component's render facts and
-  # connections, and each policy carries the list of the component its workload
-  # is in. A component's connections are those whose socket its uses names,
-  # those whose socket no component's uses names, and every one another
+  # connections, and each policy carries the list of the component its
+  # workload is in. A component's connections are those whose socket its uses
+  # names, those whose socket no component's uses names, and every one another
   # attachment draws, whatever its socket is called; its uses also names the
-  # components beside it, whose pods are admitted as a target's are. A component
-  # reported with no pod_template_labels fact is one this build does not render:
-  # it gets no policy, and a component that uses it gets no rule for it, there
-  # being no pods to reach. Where every component is one such, no policy is
-  # written, and a workload the attached component still renders halts, named,
-  # since it belongs to none of them. One reported with an empty list renders no
-  # pods a policy can select, and halts.
+  # components beside it, whose pods are admitted as a target's are. A
+  # component reported with no pod_template_labels fact is one this build does
+  # not render: it gets no policy, and a component that uses it gets no rule
+  # for it, there being no pods to reach. Where every component is one such,
+  # the build halts: naming the workloads the attached component still
+  # renders, which belong to none of them, or, where there is none, for want
+  # of pods to restrict. One reported with an empty list renders no pods a
+  # policy can select, and halts.
   #
   # Two components never share a policy's name, nor a pod: policies add up, so
   # a policy whose selector also matched another component's pods would open to
-  # those what its own list admits. The labels each template carries are
-  # compared with every other component's selectors in its namespace, and a
-  # match halts naming both. The pods of a target are not compared: a connection
-  # to one component of it carries that one's facts alone.
+  # those what its own list admits, and a target's selector that also matched a
+  # component the connection does not reach would admit the connection to that
+  # one as well. Either halts, naming both. What a controller's selector also
+  # takes is read from the provider's report on it; a target's workloads there
+  # that one of the connections to it reaches are meant. Between the attached
+  # component's own components, the labels each template carries are compared
+  # with every other's selectors too, since the report covers no pod selected
+  # by the identity labels and no workload of another render: the provider
+  # reports on a chart's render and on the Recipe's artifacts each on its own.
+  # That comparison reads the facts, so a workload of a kind they do not
+  # describe, in another render, is seen by neither. A target's pods get no
+  # such comparison, in either case: its facts describe the component connected
+  # to alone. So a target's bare Pod, or its pod from another render, that a
+  # selector here also takes is admitted with no message.
   #
   # Names and namespace exactly as core/caller-allowlist's realization places
   # its own: each policy is named from the workload it selects — its name and
@@ -183,18 +195,16 @@ spec:
           {{- $units = append $units (dict "name" $cname "who" (printf "component %q of %q" $cname $host) "facts" $facts "beside" $beside "sockets" $sockets) }}
         {{- end }}
       {{- end }}
-      {{- $whole := not $components }}
-      {{- $hostFacts := default (dict) .context.render_facts }}
+      {{- $whole := not $units }}
       {{- if $whole }}
+        {{- $hostFacts := default (dict) .context.render_facts }}
         {{- $units = list (dict "name" "" "who" (printf "%q" $host) "facts" $hostFacts "beside" (list)) }}
-      {{- end }}
-      {{- /* None of the components is rendered, but a workload is: it belongs to none of them, so no policy would cover it. */}}
-      {{- if not $units }}
+        {{- /* None of the components is rendered, but a workload is: it belongs to none of them, so no rule list is its own. */}}
         {{- $left := list }}
         {{- range (default (list) (get $hostFacts "pod_template_labels")) }}
           {{- $left = append $left (printf "%s %q" (get . "kind") (get . "name")) }}
         {{- end }}
-        {{- if $left }}
+        {{- if and $components $left }}
           {{- fail (printf "core/egress-allowlist attachment %q on %q: this build renders none of the components the Recipe %q is realized with declares, but still renders workloads that belong to none of them (%s), so nothing would restrict their pods; configure %q so that the component each belongs to is rendered, or leave this Feature off %q" $name $host $host (join ", " $left) $host $host) }}
         {{- end }}
       {{- end }}
@@ -395,15 +405,16 @@ spec:
 
       {{- /* One rule list per unit. Whose workloads it selects: the unit's own, then those of each component it uses beside it, then each target's, in alias order. */}}
       {{- $policies := list }}
+      {{- $overlaps := list }}
       {{- $unreached := list }}
       {{- $switchedOff := list }}
       {{- $switchedOffNames := list }}
       {{- range $u := $units }}
-      {{- $owners := list (dict "role" "own" "shown" $u.who "node" $host "facts" $u.facts) }}
+      {{- $owners := list (dict "role" "own" "shown" $u.who "node" $host "part" $u.name "facts" $u.facts) }}
       {{- range $used := $u.beside }}
         {{- range $other := $units }}
           {{- if eq $other.name $used }}
-            {{- $owners = append $owners (dict "role" "beside" "link" (printf "%s uses component %q beside it" $u.who $used) "shown" $other.who "node" $host "facts" $other.facts) }}
+            {{- $owners = append $owners (dict "role" "beside" "link" (printf "%s uses component %q beside it" $u.who $used) "shown" $other.who "node" $host "part" $other.name "facts" $other.facts) }}
           {{- end }}
         {{- end }}
       {{- end }}
@@ -417,7 +428,18 @@ spec:
           {{- $shown = printf "%q" (printf "%s.%s" $edge.target .) }}
           {{- $off = not (hasKey $facts "pod_template_labels") }}
         {{- end }}
-        {{- $owners = append $owners (dict "role" "target" "link" (printf "%s connects to %s through its connection %q" $u.who $shown $alias) "shown" $shown "node" $edge.target "alias" $alias "off" $off "facts" $facts) }}
+        {{- $owners = append $owners (dict "role" "target" "link" (printf "%s connects to %s through its connection %q" $u.who $shown $alias) "shown" $shown "node" $edge.target "part" (get $edge "exported_component") "alias" $alias "off" $off "facts" $facts) }}
+      {{- end }}
+
+      {{- /* The workloads the facts of each owner describe, one set for all the connections of one caller or target: what a selector is meant to take. */}}
+      {{- $described := dict }}
+      {{- range $o := $owners }}
+        {{- $key := printf "%s %s" $o.role $o.node }}
+        {{- $of := default (dict) (get $described $key) }}
+        {{- range (default (list) $o.facts.pod_template_labels) }}
+          {{- $_ := set $of (printf "%s/%s/%s" (get . "kind") (default "" (get . "namespace")) (get . "name")) true }}
+        {{- end }}
+        {{- $_ := set $described $key $of }}
       {{- end }}
 
       {{- $rules := list }}
@@ -425,6 +447,7 @@ spec:
       {{- range $owners }}
         {{- $o := . }}
         {{- $templates := default (list) $o.facts.pod_template_labels }}
+        {{- $meant := get $described (printf "%s %s" $o.role $o.node) }}
         {{- if not $templates }}
           {{- if ne $o.role "target" }}
             {{- fail (printf "core/egress-allowlist attachment %q on %q: %s renders no workload whose pods a policy can select, so nothing it runs could be restricted; this Feature needs a component whose own render emits its pods, not one whose pods a controller creates later or one reached outside the cluster" $name $host $o.shown) }}
@@ -456,9 +479,11 @@ spec:
 
           {{- /* The selector its controller writes, where the render reports exactly one controller for it. */}}
           {{- $found := list }}
+          {{- $also := list }}
           {{- range (default (list) $o.facts.controller_selectors) }}
             {{- if and (eq (get . "kind") $kind) (eq (get . "name") $wname) (eq (get . "namespace") $wns) }}
               {{- $found = append $found (get . "match_labels") }}
+              {{- $also = default (list) (get . "also_selects") }}
             {{- end }}
           {{- end }}
           {{- if gt (len $found) 1 }}
@@ -476,6 +501,7 @@ spec:
           {{- /* Otherwise the build's identity labels, from a template the build stamped. */}}
           {{- $labels := default (dict) (get $tpl "labels") }}
           {{- if not $sel }}
+            {{- $also = list }}
             {{- if hasKey $labels "aggrega.ai/component-id" }}
               {{- range $identity }}
                 {{- if hasKey $labels . }}
@@ -506,6 +532,15 @@ spec:
                     {{- $ports = append $ports (dict "port" (int .container_port) "protocol" $proto) }}
                   {{- end }}
                 {{- end }}
+              {{- end }}
+            {{- end }}
+          {{- end }}
+
+          {{- /* A selector that also takes a workload of another component, none its facts describe, lets that one through as well. */}}
+          {{- if or (eq $o.role "own") (and $ports (eq $o.role "target")) }}
+            {{- range $also }}
+              {{- if or (not (get . "name")) (not (hasKey $meant (printf "%s/%s/%s" (get . "kind") (default "" (get . "namespace")) (get . "name")))) }}
+                {{- $overlaps = append $overlaps (dict "role" $o.role "link" (default "" (get $o "link")) "selector" $sel "kind" $kind "workload" $wname "component" $o.part "alsoKind" (get . "kind") "alsoName" (get . "name") "alsoIn" (get . "component") "node" $o.node) }}
               {{- end }}
             {{- end }}
           {{- end }}
@@ -557,10 +592,22 @@ spec:
               {{- if or (not (hasKey $q.labels $k)) (ne (toString (get $q.labels $k)) (toString $v)) }}{{- $matches = false }}{{- end }}
             {{- end }}
             {{- if $matches }}
-              {{- fail (printf "core/egress-allowlist attachment %q on %q: the labels %s that select the pods of the %s %q, in component %q, also select those of the %s %q, in component %q, so what one may connect to the other could as well; have each workload's controller select by labels no other component's pods carry, or declare the two as one component in the Recipe of %q" $name $host (toJson $p.selector) $p.kind $p.workload $p.unit.name $q.kind $q.workload $q.unit.name $host) }}
+              {{- $overlaps = append $overlaps (dict "role" "own" "link" "" "selector" $p.selector "kind" $p.kind "workload" $p.workload "component" $p.unit.name "alsoKind" $q.kind "alsoName" $q.workload "alsoIn" $q.unit.name "node" $host) }}
             {{- end }}
           {{- end }}
         {{- end }}
+      {{- end }}
+      {{- with $overlaps }}
+        {{- $x := index . 0 }}
+        {{- $lead := "" }}
+        {{- $so := "what one may connect to the other could as well" }}
+        {{- if ne $x.role "own" }}
+          {{- $lead = printf "%s, but " $x.link }}
+          {{- $so = "a connection to one would reach the other as well" }}
+        {{- end }}
+        {{- $in := " it renders" }}
+        {{- if $x.component }}{{- $in = printf ", in component %q," $x.component }}{{- end }}
+        {{- fail (printf "core/egress-allowlist attachment %q on %q: %sthe labels %s that select the pods of the %s %q%s also select those of the %s %q, in component %q, so %s; have each workload's controller select by labels no other component's pods carry, or declare the two as one component in the Recipe of %q" $name $host $lead (toJson $x.selector) $x.kind $x.workload $in $x.alsoKind $x.alsoName $x.alsoIn $so $x.node) }}
       {{- end }}
 
       {{- /* The cluster's DNS pods, on UDP and TCP port 53: the kube-dns pods unless the attachment names others. */}}
