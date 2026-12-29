@@ -6117,10 +6117,10 @@ identity labels the build stamps, taken only from a template carrying
 templates carry none of those labels, so a chart-rendered component is selected
 by its controller's selector. A workload with neither, one emitted into no
 namespace, and two controllers sharing one workload's kind, name and namespace
-each halt the build. Each Feature writes one NetworkPolicy per workload its host
-renders, in that workload's namespace, named from the workload's name and kind
-and the attachment name, so a caller allowlist and an egress allowlist on one
-workload write two policies.
+each halt the build. Each Feature writes one NetworkPolicy per workload the
+host's render facts describe, in that workload's namespace, named from the
+workload's name and kind and the attachment name, so a caller allowlist and an
+egress allowlist on one workload write two policies.
 
 **A Recipe's components are restricted one by one.** Where the host's Recipe
 declares `spec.components`, as a Recipe over a product's own chart does, each
@@ -6165,6 +6165,11 @@ both.
 
 What the build does not check is admitted with no message:
 
+- **A workload of the host that gives no render facts.** A custom kind, such as
+  an Argo Rollout, and an item of a `kind: List` give none, so neither Feature
+  writes a policy for them, and their pods stay open both ways: anyone may
+  connect to them, and they may connect anywhere. The build halts only where the
+  host, or one component its Recipe declares, renders no other workload.
 - **Bare Pods of a caller or a target.** No controller owns them, so they are
   selected by the identity labels the build stamps, which every bare Pod of that
   component of the Aggregate carries.
