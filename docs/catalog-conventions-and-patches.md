@@ -6122,6 +6122,35 @@ renders, in that workload's namespace, named from the workload's name and kind
 and the attachment name, so a caller allowlist and an egress allowlist on one
 workload write two policies.
 
+**A Recipe's components are restricted one by one.** Where the host's Recipe
+declares `spec.components`, as a Recipe over a product's own chart does, each
+component gets a rule list of its own, built from its entry on
+`.context.components`. Its egress admits its own pods, the pods of the
+components its `uses` names beside it, the targets connected through the sockets
+its `uses` names, the cluster's DNS and the address ranges for it; its ingress
+admits its own pods, the components beside it whose `uses` names it, the callers
+connected to it or to the whole host, and the sources for it. Its egress also
+admits any connection another attachment on the host draws, whatever its socket
+is called, and any connection through a socket no component's `uses` names: both
+are admitted to every component.
+
+A component this build does not render gets no policy, and the components that
+use it no rule for it; it halts the build only where a caller or an entry of the
+attachment names it. Where the build renders none of them, no policy is written,
+and any workload the host still renders halts the build, named, since no policy
+would cover its pods. A component declaring no port gets an ingress policy
+admitting nothing, and halts the build only where a caller, a component beside
+it or an entry of the attachment names it. A caller whose own Recipe declares
+components is admitted by the pods of those whose `uses` names the socket it
+connects through, and halts the build where all of them are switched off.
+
+Policies add up, so a component whose controller selects by labels that another
+component's pods also carry halts the build, naming both: a chart whose
+workloads share one selector is declared as one component. Where the Recipe
+declares no components, one rule list serves every workload the host renders,
+and a caller connected to one component the host exports halts the build, since
+admitting it to every pod would be wider than its connection.
+
 **Ports are what containers declare.** caller-allowlist admits its peers on the
 ports the host's containers declare; egress-allowlist admits each target on the
 ports that target's own containers declare, never the port the target provides
@@ -6143,16 +6172,22 @@ sources and the egress side names destinations:
   (`cidr`) or pods (`namespace`, `pod_labels`, or both), admitted on the
   declared callers' ports. An entry naming a range together with pods, or
   naming nothing, halts.
+- An entry of either list may name one component the host exports
+  (`component`), and then applies to that one alone; a name the host does not
+  export halts, listing the exported ones, and so does the key with no value:
+  only leaving it out applies the entry to every component.
 - egress-allowlist admits the cluster's DNS on UDP and TCP port 53, to the pods
   `dns_pods` names with the same `namespace` and `pod_labels` fields. Left
   unset, they are the pods labelled `k8s-app: kube-dns` in `kube-system`; the
   helm FeatureRecipe applies that default, and a value the Release writes
   replaces it whole. A value naming neither field halts.
 - egress-allowlist's `admitted_destinations` lists address ranges, each entry
-  naming one connection by its `target`, the target's instance ID, and one
-  `cidr`; a target reached at several ranges takes one entry per range. An
-  entry with no target, a target the component has no connection to, or an
-  empty range halts, naming the entry.
+  naming one `cidr` and, where the range is for a connection, its `target`, the
+  target's instance ID; a target reached at several ranges takes one entry per
+  range. An entry with no target admits its range for the whole component and
+  satisfies no connection. An entry may list exceptions (`except`), ranges
+  inside its own that stay refused. A target the component has no connection
+  to, an empty range, or an exception outside its range halts, naming the entry.
 
 **A target whose render emits no pods is admitted only by address range.** A
 target the cluster does not run — a hosted model API, a remote agent — renders
@@ -6162,7 +6197,9 @@ destination by its pods, nor any destination by its host name. egress-allowlist
 recognises such a connection by its target's render emitting no pods, never by
 a label, and admits it only through the `admitted_destinations` entries naming
 its target; without one, the build halts, naming every such connection in one
-message. A range carries no port and no connection: it admits its addresses on
+message. Where the connection is to one component its target exports, and this
+build does not render that one, the message says so instead of asking for a
+range. A range carries no port and no connection: it admits its addresses on
 any port, for every connection of the component. The build is ahead-of-time
 and resolves no host name, so nothing checks that a range covers the address
 the target is reached at. Every other outbound connection is refused, the
