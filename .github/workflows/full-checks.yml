@@ -1,7 +1,8 @@
 name: Full checks
-# The title names the repository a run reads beside this one. A scheduled run
-# has no inputs and reads its main.
-run-name: "Full checks: aggrega-cli@${{ inputs.aggrega-cli || 'main' }}"
+# The title names each repository a run reads beside this one. A scheduled run
+# has no inputs: it reads aggrega-cli at main, and the compiler's other modules
+# at the releases its go.mod requires.
+run-name: "Full checks: aggrega-cli@${{ inputs.aggrega-cli || 'main' }} aggrega-pdk@${{ inputs.aggrega-pdk || 'go.mod' }} aggrega-abi@${{ inputs.aggrega-abi || 'go.mod' }} aggrega-schemas@${{ inputs.aggrega-schemas || 'go.mod' }}"
 
 # The checks too long for every push, on GitHub-hosted runners: nightly, when
 # main has moved since the last successful run of this workflow on main, and
@@ -10,6 +11,10 @@ run-name: "Full checks: aggrega-cli@${{ inputs.aggrega-cli || 'main' }}"
 #
 # The aggrega-cli input, of a run started by hand, is the commit or branch of
 # aggrega-cli the run checks out; without one, as on the nightly run, it is main.
+# An aggrega-pdk, aggrega-abi or aggrega-schemas input is the commit or branch the
+# compiler is built against, in place of the release its go.mod requires, through
+# a Go workspace (aggrega-cli's scripts/sibling-workspace.sh); the guests the
+# binary embeds are still built against the releases.
 #
 #   main-moved         reads the commit the last successful run of this
 #                      workflow on main checked and, on a nightly run, skips
@@ -30,11 +35,25 @@ on:
         description: The commit or branch of aggrega-cli the binary is built from
         type: string
         default: main
+      aggrega-pdk:
+        description: The commit or branch of aggrega-pdk the compiler is built against; empty for the release its go.mod requires
+        type: string
+        default: ''
+      aggrega-abi:
+        description: The commit or branch of aggrega-abi the compiler is built against; empty for the release its go.mod requires
+        type: string
+        default: ''
+      aggrega-schemas:
+        description: The commit or branch of aggrega-schemas the compiler is built against; empty for the release its go.mod requires
+        type: string
+        default: ''
 
 permissions: {}
 
+# A run started by hand has a group of its own, so hand runs never cancel or
+# displace one another.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -62,8 +81,12 @@ jobs:
           fi
           workflow="${GITHUB_WORKFLOW_REF%@*}"
           workflow="${workflow##*/}"
-          last="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?branch=main&status=success&per_page=1" \
-            --jq '.workflow_runs[0].head_sha // ""')"
+          # A run counts when it read every other repository at its default: a
+          # scheduled one, or one whose title is this scheduled run's.
+          title="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .display_title)"
+          last="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?branch=main&status=success&per_page=100" \
+            | jq -r --arg title "$title" \
+              '[.workflow_runs[] | select(.event == "schedule" or .display_title == $title)][0].head_sha // ""')"
           if [ "$last" = "$HEAD_SHA" ]; then
             echo "main is at $HEAD_SHA, the commit the last successful run checked: nothing to run"
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -106,11 +129,65 @@ jobs:
           go-version-file: aggrega-cli/go.mod
           cache: false
 
+      - name: Check out aggrega-pdk beside it, when the run names one
+        if: ${{ inputs.aggrega-pdk }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: aggrega-ai/aggrega-pdk
+          ref: ${{ inputs.aggrega-pdk }}
+          path: aggrega-pdk
+          persist-credentials: false
+
+      - name: Check out aggrega-abi beside it, when the run names one
+        if: ${{ inputs.aggrega-abi }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: aggrega-ai/aggrega-abi
+          ref: ${{ inputs.aggrega-abi }}
+          path: aggrega-abi
+          persist-credentials: false
+
+      - name: Check out aggrega-schemas beside it, when the run names one
+        if: ${{ inputs.aggrega-schemas }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: aggrega-ai/aggrega-schemas
+          ref: ${{ inputs.aggrega-schemas }}
+          path: aggrega-schemas
+          persist-credentials: false
+
       - name: Install the Rust toolchains the guests pin
         # aggrega-cli's own installer: a pinned and verified rustup under the
         # runner's temporary directory, installing the release each guest's
         # rust-toolchain.toml names, with its targets.
         run: aggrega-cli/scripts/install-guest-rust-toolchains.sh --github-env "$RUNNER_TEMP/rust"
+
+      - name: Build against the sibling checkouts this run names
+        # aggrega-cli's scripts/sibling-workspace.sh (its --help is the contract)
+        # writes a Go workspace that replaces the module of each one named; the
+        # GOWORK set here is what every later step of the job runs go with.
+        if: ${{ inputs.aggrega-pdk || inputs.aggrega-abi || inputs.aggrega-schemas }}
+        env:
+          PDK: ${{ inputs.aggrega-pdk }}
+          ABI: ${{ inputs.aggrega-abi }}
+          SCHEMAS: ${{ inputs.aggrega-schemas }}
+        run: |
+          set -euo pipefail
+          siblings=()
+          [ -z "$PDK" ] || siblings+=("aggrega-pdk=$GITHUB_WORKSPACE/aggrega-pdk")
+          [ -z "$ABI" ] || siblings+=("aggrega-abi=$GITHUB_WORKSPACE/aggrega-abi")
+          [ -z "$SCHEMAS" ] || siblings+=("aggrega-schemas=$GITHUB_WORKSPACE/aggrega-schemas")
+          work="$(aggrega-cli/scripts/sibling-workspace.sh "$RUNNER_TEMP/workspace" "${siblings[@]}")"
+          echo "GOWORK=$work" >> "$GITHUB_ENV"
+          echo "SIBLINGS=${siblings[*]}" >> "$GITHUB_ENV"
+
+      - name: Show the modules the compiler is built from
+        # Fails when a module of a named repository is read from anywhere else.
+        if: ${{ inputs.aggrega-pdk || inputs.aggrega-abi || inputs.aggrega-schemas }}
+        run: |
+          set -euo pipefail
+          read -ra siblings <<< "$SIBLINGS"
+          aggrega-cli/scripts/sibling-workspace.sh --show "${siblings[@]}"
 
       - name: Build the binary and the guests it embeds
         run: aggrega-cli/scripts/build.sh
